@@ -1,0 +1,36 @@
+# Secrets — never commit environment credentials
+env.env
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+
+# Local documentation — keep in local only
+*.pdf
+*.doc
+*.docx
+docs/
+GPS_ATTENDANCE_SETUP.md
+RECRUITMENT_IMPLEMENTATION.md
+*.md
+!README.md
+
+# Dependencies / modules and build output
+node_modules/
+dist/
+build/
+coverage/
+.vite/
+*.tsbuildinfo
+
+# Logs, uploads, and OS/editor files
+logs/
+*.log
+npm-debug.log*
+uploads/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,21 @@
+import { Router } from 'express';
+import * as controller from '../controllers/growth.controller.js';
+import { requireAuth, requireEmployee, requireRole } from '../middleware/auth.js';
+
+export const growthRouter = Router();
+growthRouter.use(requireAuth);
+growthRouter.get('/performance', controller.getPerformance);
+growthRouter.get('/performance/report', controller.getPerformanceReport);
+growthRouter.post('/performance/goals', requireEmployee, controller.postPerformanceGoals);
+growthRouter.patch('/performance/goals/:id', controller.patchPerformanceGoalsById);
+growthRouter.delete('/performance/goals/:id', controller.deletePerformanceGoalsById);
+growthRouter.post('/performance/:action', controller.postPerformanceByAction);
+growthRouter.get('/learning/courses', controller.getLearningCourses);
+growthRouter.get('/learning/courses/:id', controller.getLearningCourseById);
+growthRouter.post('/learning/courses', requireRole('hr'), controller.postLearningCourses);
+growthRouter.patch('/learning/courses/:id', requireRole('hr'), controller.patchLearningCoursesById);
+growthRouter.delete('/learning/courses/:id', requireRole('hr'), controller.deleteLearningCoursesById);
+growthRouter.post('/learning/courses/:id/assign', requireRole('hr'), controller.postLearningCoursesByIdAssign);
+growthRouter.post('/learning/courses/:id/enroll', requireEmployee, controller.postLearningCoursesByIdEnroll);
+growthRouter.post('/learning/enrollments/:id/complete', controller.postLearningEnrollmentsByIdComplete);
+growthRouter.get('/learning/compliance', controller.getLearningCompliance);
