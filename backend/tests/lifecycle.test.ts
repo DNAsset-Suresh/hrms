@@ -1,6 +1,18 @@
+import { eq, inArray, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
-import { Asset, Employee, Enrollment, Exit, Onboarding, Requisition, Session, User, BenefitEnrollment } from '../src/models/index.js';
+import { getDb } from '../src/config/db.js';
+import {
+  assets,
+  benefitEnrollments,
+  employees,
+  enrollments,
+  exits,
+  onboardings,
+  requisitions,
+  sessions,
+  users,
+} from '../src/db/schema/index.js';
 import { disconnect, getApp, login, person, resetDb, world, PASSWORD, type Agent } from './helpers.js';
 import { addDays, todayIST } from '../src/utils/dates.js';
 
@@ -49,10 +61,14 @@ describe('recruitment and hire', () => {
     const b = await candidateWithAcceptedOffer(r.body._id, 'Bela Candidate', 'bela@example.in');
     const [x, y] = await Promise.all([hr.post(`/talent/candidates/${a}/hire`, { state: 'Karnataka', managerId: w.mgr.id }), hr2.post(`/talent/candidates/${b}/hire`, { state: 'Karnataka', managerId: w.mgr.id })]);
     expect([x.status, y.status].sort()).toEqual([201, 409]);
-    const req = await Requisition.findById(r.body._id).lean();
-    expect(req!.filled).toBe(1);
-    expect(req!.status).toBe('Filled');
-    expect(await Employee.countDocuments({ email: { $in: ['aarav@example.in', 'bela@example.in'] } })).toBe(1);
+    const [reqRow] = await getDb().select().from(requisitions).where(eq(requisitions.id, r.body._id)).limit(1);
+    expect(reqRow!.filled).toBe(1);
+    expect(reqRow!.status).toBe('Filled');
+    const [empCnt] = await getDb()
+      .select({ n: sql<number>`count(*)::int` })
+      .from(employees)
+      .where(inArray(employees.email, ['aarav@example.in', 'bela@example.in']));
+    expect(empCnt?.n).toBe(1);
   });
   it('hires a candidate exactly once and creates every linked record', async () => {
     const r = await hr.post('/talent/requisitions', { title: 'Frontend', dept: 'Engineering', openings: 3 });
@@ -60,12 +76,16 @@ describe('recruitment and hire', () => {
     const res = await Promise.all([hr.post(`/talent/candidates/${c}/hire`, { state: 'Karnataka' }), hr2.post(`/talent/candidates/${c}/hire`, { state: 'Karnataka' })]);
     const ok = res.find((x) => x.status === 201)!;
     expect(res.map((x) => x.status).sort()).toEqual([201, 409]);
-    expect((await Requisition.findById(r.body._id).lean())!.filled).toBe(1);
-    const emp = await Employee.findById(ok.body.employeeId).lean();
+    const [reqRow2] = await getDb().select().from(requisitions).where(eq(requisitions.id, r.body._id)).limit(1);
+    expect(reqRow2!.filled).toBe(1);
+    const [emp] = await getDb().select().from(employees).where(eq(employees.id, ok.body.employeeId)).limit(1);
     expect(emp!.ctcPaise).toBe(150000000);
-    expect(await Onboarding.exists({ employeeId: emp!._id })).toBeTruthy();
-    expect(await BenefitEnrollment.exists({ employeeId: emp!._id })).toBeTruthy();
-    expect(await Enrollment.exists({ employeeId: emp!._id })).toBeTruthy();
+    const [obRow] = await getDb().select({ id: onboardings.id }).from(onboardings).where(eq(onboardings.employeeId, emp!.id)).limit(1);
+    const [benRow] = await getDb().select({ id: benefitEnrollments.id }).from(benefitEnrollments).where(eq(benefitEnrollments.employeeId, emp!.id)).limit(1);
+    const [enrRow] = await getDb().select({ id: enrollments.id }).from(enrollments).where(eq(enrollments.employeeId, emp!.id)).limit(1);
+    expect(obRow).toBeTruthy();
+    expect(benRow).toBeTruthy();
+    expect(enrRow).toBeTruthy();
     // The one-time setup link works once.
     const token = new URL(ok.body.setupUrl).searchParams.get('token');
     const s1 = await request(getApp()).post('/api/v1/auth/setup').send({ token, password: 'Fresh-start-2026a' });
@@ -102,7 +122,8 @@ describe('offboarding and settlement', () => {
     expect((await me.post('/exits/resign', { reason: 'again', proposedLwd: lwd })).status).toBe(409);
     expect((await me.post(`/exits/${r.body._id}/decide`, { decision: 'approve' })).status).toBe(403);
     await mgr.post(`/exits/${r.body._id}/decide`, { decision: 'approve', lwd }).expect(200);
-    expect((await Employee.findById(leaver.id).lean())!.status).toBe('Notice');
+    const [leaverEmp] = await getDb().select().from(employees).where(eq(employees.id, leaver.id)).limit(1);
+    expect(leaverEmp!.status).toBe('Notice');
 
     const asset = await hr.post('/assets', { type: 'Phone', model: 'Pixel', serial: 'PX-9', purchaseDate: '2026-02-01', value: 30000 });
     await hr.post(`/assets/${asset.body._id}/assign`, { employeeId: leaver.id }).expect(200);
@@ -129,24 +150,28 @@ describe('offboarding and settlement', () => {
     // Access revoked: both devices are signed out and login is refused.
     expect((await me.get('/auth/me')).status).toBe(401);
     expect((await other.get('/auth/me')).status).toBe(401);
-    expect(await Session.countDocuments({ userId: leaver.userId })).toBe(0);
+    const [sessCnt] = await getDb().select({ n: sql<number>`count(*)::int` }).from(sessions).where(eq(sessions.userId, leaver.userId));
+    expect(sessCnt?.n).toBe(0);
     const again = await request(getApp()).post('/api/v1/auth/login').send({ email: leaver.email, password: PASSWORD });
     expect(again.status).toBe(401);
 
     const [s1, s2] = await Promise.all([hr.post(`/exits/${r.body._id}/settle`), hr2.post(`/exits/${r.body._id}/settle`)]);
     expect([s1.status, s2.status].sort()).toEqual([200, 409]);
-    const x = await Exit.findById(r.body._id).lean();
+    const [x] = await getDb().select().from(exits).where(eq(exits.id, r.body._id)).limit(1);
     expect(x!.status).toBe('Settled');
     expect((x!.settlement as any).netPaise).toBeTypeOf('number');
-    expect((await Employee.findById(leaver.id).lean())!.status).toBe('Exited');
-    expect((await User.findById(leaver.userId).lean())!.status).toBe('disabled');
+    const [exitedEmp] = await getDb().select().from(employees).where(eq(employees.id, leaver.id)).limit(1);
+    const [disabledUser] = await getDb().select().from(users).where(eq(users.id, leaver.userId)).limit(1);
+    expect(exitedEmp!.status).toBe('Exited');
+    expect(disabledUser!.status).toBe('disabled');
 
     // The snapshot is immutable: later salary changes do not alter it.
     const snap = JSON.stringify(x!.settlement);
-    await Employee.updateOne({ _id: leaver.id }, { ctcPaise: 999900000 });
+    await getDb().update(employees).set({ ctcPaise: 999900000 }).where(eq(employees.id, leaver.id));
     const fin = await hr.get(`/exits/${r.body._id}/settlement`);
     expect(fin.body.final).toBe(true);
     expect(fin.body.netPaise).toBe(JSON.parse(snap).netPaise);
-    expect(await Asset.countDocuments({ assignedTo: leaver.id })).toBe(0);
+    const [assetCnt] = await getDb().select({ n: sql<number>`count(*)::int` }).from(assets).where(eq(assets.assignedTo, leaver.id));
+    expect(assetCnt?.n).toBe(0);
   });
 });

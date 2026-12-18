@@ -146,8 +146,7 @@ describe('GPS attendance validators and environment config', () => {
 
   it('reads GPS accuracy thresholds from environment with defaults', () => {
     const env = loadEnv({
-      MONGODB_URI: 'mongodb://localhost:27017',
-      MONGODB_DB: 'dnasset_test',
+      DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/dnasset_test',
       SESSION_SECRET: 'a'.repeat(32),
       GPS_MAX_ACCURACY_METERS: '120',
       GPS_HARD_MAX_ACCURACY_METERS: '800',

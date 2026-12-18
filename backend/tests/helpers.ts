@@ -1,9 +1,12 @@
-import mongoose from 'mongoose';
+import path from 'node:path';
+import { eq } from 'drizzle-orm';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import request from 'supertest';
 import type { Express } from 'express';
 import { createApp } from '../src/app.js';
-import { connectDb, disconnectDb } from '../src/config/db.js';
-import { BenefitPlan, Course, Settings, StatutoryRuleSet, User } from '../src/models/index.js';
+import { connectDb, disconnectDb, getDb, getPool } from '../src/config/db.js';
+import { loadEnv } from '../src/config/env.js';
+import { benefitPlans, courses, settings, statutoryRuleSets, users } from '../src/db/schema/index.js';
 import { createEmployeeRecords } from '../src/services/employees.js';
 import { hashPassword } from '../src/services/auth.js';
 import { withTxn } from '../src/services/txn.js';
@@ -11,30 +14,62 @@ import { DEFAULT_RULES, DEFAULT_RULES_SOURCE } from '../src/services/statutory.j
 
 export const PASSWORD = 'Test-Pass-2026x';
 let app: Express;
+let migrated = false;
+
 export function getApp() {
   return (app ??= createApp());
 }
 
-/** Drops and recreates the test database. Guarded so it can never touch a non-test database. */
+/** Truncates and reseeds the test database. Guarded so it can never touch a non-test database. */
 export async function resetDb() {
-  await connectDb();
-  const name = mongoose.connection.db!.databaseName;
+  const env = loadEnv();
+  const name = new URL(env.databaseUrl).pathname.replace(/^\//, '');
   if (!name.endsWith('_test')) throw new Error(`Refusing to reset ${name}`);
-  await mongoose.connection.db!.dropDatabase();
-  for (const n of mongoose.modelNames()) await mongoose.model(n).createIndexes();
-  await Settings.create({ _id: 'company' });
-  await StatutoryRuleSet.create({ effectiveFrom: '2024-04-01', rules: DEFAULT_RULES, source: DEFAULT_RULES_SOURCE, verified: false });
-  await BenefitPlan.create({ name: 'Group medical', kind: 'Insurance', employerCostPaise: 100000, auto: true });
-  await Course.create({ title: 'POSH awareness', category: 'Compliance', mode: 'E-learning', hours: 2, mandatory: true });
+  const db = await connectDb();
+  if (!migrated) {
+    await migrate(db, { migrationsFolder: path.resolve(process.cwd(), 'drizzle') });
+    migrated = true;
+  }
+  const pool = getPool();
+  const { rows } = await pool.query<{ tablename: string }>(
+    `SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> '__drizzle_migrations'`,
+  );
+  if (rows.length) {
+    const quoted = rows.map((r) => `"${r.tablename.replace(/"/g, '""')}"`).join(', ');
+    await pool.query(`TRUNCATE TABLE ${quoted} RESTART IDENTITY CASCADE`);
+  }
+  await db.insert(settings).values({ id: 'company' }).onConflictDoNothing();
+  await db.insert(statutoryRuleSets).values({
+    effectiveFrom: '2024-04-01',
+    rules: DEFAULT_RULES,
+    source: DEFAULT_RULES_SOURCE,
+    verified: false,
+  });
+  await db.insert(benefitPlans).values({
+    name: 'Group medical',
+    kind: 'Insurance',
+    employerCostPaise: 100000,
+    auto: true,
+  });
+  await db.insert(courses).values({
+    title: 'POSH awareness',
+    category: 'Compliance',
+    mode: 'E-learning',
+    hours: 2,
+    mandatory: true,
+  });
 }
 
 type P = { name: string; email: string; role: 'hr' | 'manager' | 'employee'; dept?: string; ctc?: number; doj?: string; managerId?: string | null; state?: string; permissions?: string[] };
 export async function person(p: P) {
-  const { emp, user } = await withTxn((session) =>
-    createEmployeeRecords(null, { name: p.name, email: p.email, dept: p.dept || 'Engineering', designation: 'Staff', role: p.role, ctcPaise: (p.ctc ?? 1200000) * 100, doj: p.doj || '2024-01-01', dob: '1990-01-01', state: p.state || 'Karnataka', managerId: p.managerId ?? null } as any, session),
+  const { emp, user } = await withTxn((tx) =>
+    createEmployeeRecords(null, { name: p.name, email: p.email, dept: p.dept || 'Engineering', designation: 'Staff', role: p.role, ctcPaise: (p.ctc ?? 1200000) * 100, doj: p.doj || '2024-01-01', dob: '1990-01-01', state: p.state || 'Karnataka', managerId: p.managerId ?? null } as any, tx),
   );
-  await User.updateOne({ _id: user._id }, { passwordHash: await hashPassword(PASSWORD), status: 'active', permissions: p.permissions || [] });
-  return { id: String(emp._id), userId: String(user._id), code: emp.code, email: p.email };
+  await getDb()
+    .update(users)
+    .set({ passwordHash: await hashPassword(PASSWORD), status: 'active', permissions: p.permissions || [] })
+    .where(eq(users.id, user.id));
+  return { id: emp.id, userId: user.id, code: emp.code, email: p.email };
 }
 
 /** Standard cast: HR (with case access), HR2 (no case access), a manager with two reports, and an outsider. */

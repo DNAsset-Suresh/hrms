@@ -1,5 +1,7 @@
-import type { Types } from 'mongoose';
-import { SalaryRevision } from '../models/index.js';
+import { inArray } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { salaryRevisions } from '../db/schema/index.js';
+import { fromDbDate } from '../db/serialize.js';
 
 export type Rev = { effectiveFrom: string; ctcPaise: number; previousCtcPaise: number };
 
@@ -15,13 +17,27 @@ export function ctcAt(baseCtcPaise: number, revs: Rev[], date: string) {
   return sorted.length ? sorted[0].previousCtcPaise : baseCtcPaise;
 }
 
-export async function revisionsByEmployee(ids: Types.ObjectId[]) {
-  const revs = await SalaryRevision.find({ employeeId: { $in: ids } }, { employeeId: 1, effectiveFrom: 1, ctcPaise: 1, previousCtcPaise: 1 }).lean();
+export async function revisionsByEmployee(ids: string[]) {
+  if (!ids.length) return new Map<string, Rev[]>();
+  const db = getDb();
+  const revs = await db
+    .select({
+      employeeId: salaryRevisions.employeeId,
+      effectiveFrom: salaryRevisions.effectiveFrom,
+      ctcPaise: salaryRevisions.ctcPaise,
+      previousCtcPaise: salaryRevisions.previousCtcPaise,
+    })
+    .from(salaryRevisions)
+    .where(inArray(salaryRevisions.employeeId, ids));
   const map = new Map<string, Rev[]>();
   for (const r of revs) {
     const k = String(r.employeeId);
     if (!map.has(k)) map.set(k, []);
-    map.get(k)!.push({ effectiveFrom: r.effectiveFrom!, ctcPaise: r.ctcPaise, previousCtcPaise: r.previousCtcPaise });
+    map.get(k)!.push({
+      effectiveFrom: fromDbDate(r.effectiveFrom),
+      ctcPaise: r.ctcPaise,
+      previousCtcPaise: r.previousCtcPaise,
+    });
   }
   return map;
 }

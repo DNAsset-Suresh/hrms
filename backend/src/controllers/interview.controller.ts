@@ -1,12 +1,16 @@
 import type { RequestHandler } from 'express';
+import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { candidateCoolingHistory, candidates, employees, interviews, requisitions, users } from '../db/schema/index.js';
+import { INTERVIEW_MODES, INTERVIEW_RECOMMENDATIONS, INTERVIEW_ROUNDS } from '../db/schema/common.js';
+import { fromDbDate, withId } from '../db/serialize.js';
 import { ctx } from '../middleware/context.js';
-import { Candidate, Employee, Interview, INTERVIEW_MODES, INTERVIEW_RECOMMENDATIONS, INTERVIEW_ROUNDS, User } from '../models/index.js';
 import { isHR } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { sendRecruitmentEmail } from '../services/email.js';
 import { createNotification } from '../services/notifications.js';
-import { getSettings } from '../services/settings.js';
 import { computeCoolingFieldsOnReject } from '../services/recruitmentCooling.js';
+import { getSettings } from '../services/settings.js';
 import { badRequest, forbidden, notFound } from '../utils/errors.js';
 import { dateStr, objectId, parse, reqStr, str, z } from '../validators/common.js';
 
@@ -25,9 +29,42 @@ const scheduleSchema = z.object({
   remarks: str(1000).optional(),
 });
 
+function serializeInterview(
+  iv: typeof interviews.$inferSelect,
+  cand?: Record<string, any> | null,
+  reqDoc?: Record<string, any> | null,
+  mgr?: Record<string, any> | null,
+) {
+  return {
+    ...withId(iv),
+    date: fromDbDate(iv.date),
+    emailStatus: {
+      candidate: iv.emailStatusCandidate,
+      manager: iv.emailStatusManager,
+      lastSentAt: iv.emailLastSentAt,
+    },
+    hrDecision: iv.hrDecisionStatus
+      ? {
+          status: iv.hrDecisionStatus,
+          decidedAt: iv.hrDecisionAt,
+          decidedByName: iv.hrDecisionByName,
+          remarks: iv.hrDecisionRemarks,
+          notificationSentAt: iv.hrDecisionNotificationSentAt,
+        }
+      : undefined,
+    candidateId: cand ? withId(cand as any) : iv.candidateId,
+    requisitionId: reqDoc ? withId(reqDoc as any) : iv.requisitionId,
+    assignedManagerId: mgr ? withId(mgr as any) : iv.assignedManagerId,
+  };
+}
+
 async function notifyAllHR(title: string, message: string, interviewId: string) {
-  const hrUsers = await User.find({ role: 'hr', status: 'active' }).select('employeeId').lean();
-  const empIds = Array.from(new Set(hrUsers.map((u: any) => u.employeeId).filter(Boolean).map(String)));
+  const db = getDb();
+  const hrUsers = await db
+    .select({ employeeId: users.employeeId })
+    .from(users)
+    .where(and(eq(users.role, 'hr'), eq(users.status, 'active')));
+  const empIds = Array.from(new Set(hrUsers.map((u) => u.employeeId).filter((x): x is string => Boolean(x))));
   for (const employeeId of empIds) {
     await createNotification({
       recipientEmployeeId: employeeId,
@@ -45,49 +82,72 @@ async function notifyAllHR(title: string, message: string, interviewId: string) 
 /** POST /api/v1/talent/interviews (HR-only) */
 export const postInterview: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const b = parse(scheduleSchema, req.body);
 
-  const [cand, mgr, settings] = await Promise.all([
-    Candidate.findById(b.candidateId).populate('requisitionId', 'code title dept'),
-    Employee.findById(b.assignedManagerId).select('name email code dept designation').lean(),
+  const [candRow, mgr, settings] = await Promise.all([
+    db
+      .select({
+        cand: candidates,
+        req: { id: requisitions.id, code: requisitions.code, title: requisitions.title, dept: requisitions.dept },
+      })
+      .from(candidates)
+      .leftJoin(requisitions, eq(candidates.requisitionId, requisitions.id))
+      .where(eq(candidates.id, b.candidateId))
+      .limit(1)
+      .then((r) => r[0] ?? null),
+    db
+      .select({ id: employees.id, name: employees.name, email: employees.email, code: employees.code, dept: employees.dept, designation: employees.designation })
+      .from(employees)
+      .where(eq(employees.id, b.assignedManagerId))
+      .limit(1)
+      .then((r) => r[0] ?? null),
     getSettings(),
   ]);
-  if (!cand) throw notFound('Candidate');
+  if (!candRow?.cand) throw notFound('Candidate');
   if (!mgr) throw notFound('Assigned manager');
 
-  const reqDoc: any = cand.requisitionId;
+  const cand = candRow.cand;
+  const reqDoc = candRow.req!;
   const company = settings.company || 'DNAsset';
 
-  // Soft scheduling conflict check
-  const conflict = await Interview.findOne({
-    assignedManagerId: b.assignedManagerId,
-    date: b.date,
-    startTime: b.startTime,
-    status: { $in: ['Scheduled', 'Rescheduled'] },
-  }).lean();
+  const [conflictRow] = await db
+    .select({ id: interviews.id })
+    .from(interviews)
+    .where(
+      and(
+        eq(interviews.assignedManagerId, b.assignedManagerId),
+        eq(interviews.date, b.date),
+        eq(interviews.startTime, b.startTime),
+        inArray(interviews.status, ['Scheduled', 'Rescheduled']),
+      ),
+    )
+    .limit(1);
 
-  const iv = await Interview.create({
-    candidateId: cand._id,
-    requisitionId: reqDoc._id,
-    assignedManagerId: mgr._id,
-    scheduledBy: c.userId,
-    round: b.round,
-    date: b.date,
-    startTime: b.startTime,
-    durationMins: b.durationMins,
-    timezone: 'Asia/Kolkata',
-    mode: b.mode,
-    meetingLink: b.meetingLink || '',
-    location: b.location || '',
-    instructions: b.instructions || '',
-    hrContact: b.hrContact || '',
-    remarks: b.remarks || '',
-    status: 'Scheduled',
-  });
+  const [iv] = await db
+    .insert(interviews)
+    .values({
+      candidateId: cand.id,
+      requisitionId: reqDoc.id,
+      assignedManagerId: mgr.id,
+      scheduledBy: c.userId,
+      round: b.round,
+      date: b.date,
+      startTime: b.startTime,
+      durationMins: b.durationMins,
+      timezone: 'Asia/Kolkata',
+      mode: b.mode,
+      meetingLink: b.meetingLink || '',
+      location: b.location || '',
+      instructions: b.instructions || '',
+      hrContact: b.hrContact || '',
+      remarks: b.remarks || '',
+      status: 'Scheduled',
+    })
+    .returning();
 
   if (cand.stage === 'Applied' || cand.stage === 'Screening') {
-    cand.stage = 'Interview';
-    await cand.save();
+    await db.update(candidates).set({ stage: 'Interview', updatedAt: new Date() }).where(eq(candidates.id, cand.id));
   }
 
   const venue = b.mode === 'Online' ? b.meetingLink || 'Link to be shared' : b.mode === 'Offline' ? b.location || 'Office' : 'Telephone';
@@ -106,67 +166,110 @@ export const postInterview: RequestHandler = async (req, res) => {
       : Promise.resolve({ ok: false, status: 'not_configured' }),
   ]);
 
-  iv.emailStatus = {
-    candidate: candMail.status,
-    manager: mgrMail.status,
-    lastSentAt: new Date(),
-  };
-  await iv.save();
+  const [updatedIv] = await db
+    .update(interviews)
+    .set({
+      emailStatusCandidate: candMail.status,
+      emailStatusManager: mgrMail.status,
+      emailLastSentAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .where(eq(interviews.id, iv.id))
+    .returning();
 
   await createNotification({
-    recipientEmployeeId: mgr._id,
+    recipientEmployeeId: mgr.id,
     type: 'hr_update',
     title: 'Interview Assigned',
     message: `${b.round} interview with ${cand.name} (${reqDoc.title}) on ${b.date} at ${b.startTime}.`,
     relatedEntity: 'Interview',
-    relatedId: String(iv._id),
+    relatedId: iv.id,
     actionUrl: '/',
-    dedupeKey: `interview_assigned:${iv._id}`,
+    dedupeKey: `interview_assigned:${iv.id}`,
   });
 
-  await audit(req, 'Interview scheduled', 'Interview', iv._id, {
+  await audit(req, 'Interview scheduled', 'Interview', iv.id, {
     candidate: cand.name,
     manager: mgr.name,
     date: b.date,
     startTime: b.startTime,
-    conflictDetected: !!conflict,
+    conflictDetected: !!conflictRow,
   });
 
   res.status(201).json({
-    ...iv.toObject(),
-    conflictWarning: conflict ? `Manager already has an interview scheduled on ${b.date} at ${b.startTime}.` : undefined,
+    ...serializeInterview(updatedIv ?? iv),
+    conflictWarning: conflictRow ? `Manager already has an interview scheduled on ${b.date} at ${b.startTime}.` : undefined,
   });
 };
 
 /** GET /api/v1/talent/interviews (HR-only) */
 export const getInterviews: RequestHandler = async (_req, res) => {
-  const items = await Interview.find()
-    .sort({ date: -1, startTime: -1 })
-    .limit(500)
-    .populate('candidateId', 'name email phone stage currentDesignation currentCompany experienceLabel skills education notes')
-    .populate('requisitionId', 'code title dept')
-    .populate('assignedManagerId', 'name code dept designation email')
-    .lean();
-  res.json({ items });
+  const db = getDb();
+  const rows = await db
+    .select({
+      iv: interviews,
+      cand: {
+        id: candidates.id,
+        name: candidates.name,
+        email: candidates.email,
+        phone: candidates.phone,
+        stage: candidates.stage,
+        currentDesignation: candidates.currentDesignation,
+        currentCompany: candidates.currentCompany,
+        experienceLabel: candidates.experienceLabel,
+        skills: candidates.skills,
+        education: candidates.education,
+        notes: candidates.notes,
+      },
+      req: { id: requisitions.id, code: requisitions.code, title: requisitions.title, dept: requisitions.dept },
+      mgr: { id: employees.id, name: employees.name, code: employees.code, dept: employees.dept, designation: employees.designation, email: employees.email },
+    })
+    .from(interviews)
+    .leftJoin(candidates, eq(interviews.candidateId, candidates.id))
+    .leftJoin(requisitions, eq(interviews.requisitionId, requisitions.id))
+    .leftJoin(employees, eq(interviews.assignedManagerId, employees.id))
+    .orderBy(desc(interviews.date), desc(interviews.startTime))
+    .limit(500);
+  res.json({ items: rows.map(({ iv, cand, req, mgr }) => serializeInterview(iv, cand, req, mgr)) });
 };
 
 /** GET /api/v1/talent/interviews/assigned (Manager sees own assigned; HR sees all) */
 export const getAssignedInterviews: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   if (!isHR(c) && !c.employeeId) return res.json({ items: [] });
-  const filter = isHR(c) ? {} : { assignedManagerId: c.employeeId };
-  const items = await Interview.find(filter)
-    .sort({ date: 1, startTime: 1 })
-    .limit(200)
-    .populate('candidateId', 'name email phone stage currentDesignation currentCompany experienceLabel skills education notes')
-    .populate('requisitionId', 'code title dept')
-    .populate('assignedManagerId', 'name code dept designation email')
-    .lean();
-  res.json({ items });
+  const rows = await db
+    .select({
+      iv: interviews,
+      cand: {
+        id: candidates.id,
+        name: candidates.name,
+        email: candidates.email,
+        phone: candidates.phone,
+        stage: candidates.stage,
+        currentDesignation: candidates.currentDesignation,
+        currentCompany: candidates.currentCompany,
+        experienceLabel: candidates.experienceLabel,
+        skills: candidates.skills,
+        education: candidates.education,
+        notes: candidates.notes,
+      },
+      req: { id: requisitions.id, code: requisitions.code, title: requisitions.title, dept: requisitions.dept },
+      mgr: { id: employees.id, name: employees.name, code: employees.code, dept: employees.dept, designation: employees.designation, email: employees.email },
+    })
+    .from(interviews)
+    .leftJoin(candidates, eq(interviews.candidateId, candidates.id))
+    .leftJoin(requisitions, eq(interviews.requisitionId, requisitions.id))
+    .leftJoin(employees, eq(interviews.assignedManagerId, employees.id))
+    .where(isHR(c) ? undefined : eq(interviews.assignedManagerId, c.employeeId!))
+    .orderBy(asc(interviews.date), asc(interviews.startTime))
+    .limit(200);
+  res.json({ items: rows.map(({ iv, cand, req, mgr }) => serializeInterview(iv, cand, req, mgr)) });
 };
 
 /** PATCH /api/v1/talent/interviews/:id (HR-only reschedule / cancel) */
 export const patchInterview: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
   const b = parse(
     z.object({
@@ -185,48 +288,55 @@ export const patchInterview: RequestHandler = async (req, res) => {
     }),
     req.body,
   );
-  const iv = await Interview.findById(id).populate('candidateId', 'name email').populate('assignedManagerId', 'name email');
-  if (!iv) throw notFound('Interview');
+  const [existing] = await db.select().from(interviews).where(eq(interviews.id, id)).limit(1);
+  if (!existing) throw notFound('Interview');
 
-  if (b.round !== undefined) iv.round = b.round;
-  if (b.assignedManagerId !== undefined) iv.assignedManagerId = b.assignedManagerId as any;
-  if (b.date !== undefined) iv.date = b.date;
-  if (b.startTime !== undefined) iv.startTime = b.startTime;
-  if (b.durationMins !== undefined) iv.durationMins = b.durationMins;
-  if (b.mode !== undefined) iv.mode = b.mode;
-  if (b.meetingLink !== undefined) iv.meetingLink = b.meetingLink;
-  if (b.location !== undefined) iv.location = b.location;
-  if (b.instructions !== undefined) iv.instructions = b.instructions;
-  if (b.remarks !== undefined) iv.remarks = b.remarks;
-  if (b.status !== undefined) iv.status = b.status;
-  if (b.cancelReason !== undefined) iv.cancelReason = b.cancelReason;
-  await iv.save();
+  const patch: Partial<typeof interviews.$inferInsert> = { updatedAt: new Date() };
+  if (b.round !== undefined) patch.round = b.round;
+  if (b.assignedManagerId !== undefined) patch.assignedManagerId = b.assignedManagerId;
+  if (b.date !== undefined) patch.date = b.date;
+  if (b.startTime !== undefined) patch.startTime = b.startTime;
+  if (b.durationMins !== undefined) patch.durationMins = b.durationMins;
+  if (b.mode !== undefined) patch.mode = b.mode;
+  if (b.meetingLink !== undefined) patch.meetingLink = b.meetingLink;
+  if (b.location !== undefined) patch.location = b.location;
+  if (b.instructions !== undefined) patch.instructions = b.instructions;
+  if (b.remarks !== undefined) patch.remarks = b.remarks;
+  if (b.status !== undefined) patch.status = b.status;
+  if (b.cancelReason !== undefined) patch.cancelReason = b.cancelReason;
 
-  const cand: any = iv.candidateId;
-  const mgr: any = iv.assignedManagerId;
-  if (b.status === 'Cancelled' || b.status === 'Rescheduled') {
-    const subj = b.status === 'Cancelled' ? `Interview Cancelled` : `Interview Rescheduled (${iv.date} ${iv.startTime})`;
-    const body = b.status === 'Cancelled'
-      ? `The interview for ${cand.name} on ${iv.date} at ${iv.startTime} has been cancelled.${iv.cancelReason ? ` Reason: ${iv.cancelReason}` : ''}`
-      : `The interview for ${cand.name} has been rescheduled to ${iv.date} at ${iv.startTime} (Asia/Kolkata).`;
+  const [iv] = await db.update(interviews).set(patch).where(eq(interviews.id, id)).returning();
+  const [cand, mgr] = await Promise.all([
+    db.select({ id: candidates.id, name: candidates.name, email: candidates.email }).from(candidates).where(eq(candidates.id, iv.candidateId)).limit(1).then((r) => r[0] ?? null),
+    db.select({ id: employees.id, name: employees.name, email: employees.email }).from(employees).where(eq(employees.id, iv.assignedManagerId)).limit(1).then((r) => r[0] ?? null),
+  ]);
+
+  const ivDate = fromDbDate(iv.date);
+  if ((b.status === 'Cancelled' || b.status === 'Rescheduled') && cand?.email) {
+    const subj = b.status === 'Cancelled' ? 'Interview Cancelled' : `Interview Rescheduled (${ivDate} ${iv.startTime})`;
+    const body =
+      b.status === 'Cancelled'
+        ? `The interview for ${cand.name} on ${ivDate} at ${iv.startTime} has been cancelled.${iv.cancelReason ? ` Reason: ${iv.cancelReason}` : ''}`
+        : `The interview for ${cand.name} has been rescheduled to ${ivDate} at ${iv.startTime} (Asia/Kolkata).`;
     await Promise.all([
       sendRecruitmentEmail({ to: cand.email, subject: subj, bodyText: body }),
       mgr?.email ? sendRecruitmentEmail({ to: mgr.email, subject: subj, bodyText: body }) : Promise.resolve(),
     ]);
   }
 
-  await audit(req, `Interview updated (${iv.status})`, 'Interview', iv._id, b);
-  res.json(iv.toObject());
+  await audit(req, `Interview updated (${iv.status})`, 'Interview', iv.id, b);
+  res.json(serializeInterview(iv, cand, null, mgr));
 };
 
 /** POST /api/v1/talent/interviews/:id/feedback (Assigned manager or HR) */
 export const postInterviewFeedback: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const id = parse(objectId, req.params.id);
-  const iv = await Interview.findById(id).populate('candidateId', 'name rating').populate('assignedManagerId', 'name');
+  const [iv] = await db.select().from(interviews).where(eq(interviews.id, id)).limit(1);
   if (!iv) throw notFound('Interview');
 
-  if (!isHR(c) && String((iv.assignedManagerId as any)?._id || iv.assignedManagerId) !== String(c.employeeId)) {
+  if (!isHR(c) && String(iv.assignedManagerId) !== String(c.employeeId)) {
     throw forbidden('Only the assigned interviewer or HR can submit feedback for this interview.');
   }
   if (iv.status === 'Cancelled') throw badRequest('Cannot submit feedback for a cancelled interview.');
@@ -254,13 +364,18 @@ export const postInterviewFeedback: RequestHandler = async (req, res) => {
     req.body,
   );
 
+  const [mgr, cand] = await Promise.all([
+    db.select({ id: employees.id, name: employees.name }).from(employees).where(eq(employees.id, iv.assignedManagerId)).limit(1).then((r) => r[0] ?? null),
+    db.select({ id: candidates.id, name: candidates.name, rating: candidates.rating }).from(candidates).where(eq(candidates.id, iv.candidateId)).limit(1).then((r) => r[0] ?? null),
+  ]);
+
   const vals = Object.values(b.ratings);
   const overallRating = Math.round((vals.reduce((s, n) => s + n, 0) / vals.length) * 10) / 10;
 
-  iv.feedback = {
+  const feedback = {
     submittedAt: new Date(),
     submittedByUserId: c.userId,
-    submittedByName: (iv.assignedManagerId as any)?.name || c.role,
+    submittedByName: mgr?.name || c.role,
     ratings: b.ratings,
     overallRating,
     strengths: b.strengths,
@@ -270,32 +385,38 @@ export const postInterviewFeedback: RequestHandler = async (req, res) => {
     recommendedSalary: b.recommendedSalary || 0,
     recommendation: b.recommendation,
     comments: b.comments,
-  } as any;
-  iv.status = b.recommendation === 'Candidate Did Not Attend' ? 'No Show' : 'Completed';
-  await iv.save();
+  };
+  const nextStatus = b.recommendation === 'Candidate Did Not Attend' ? 'No Show' : 'Completed';
+  const [updated] = await db
+    .update(interviews)
+    .set({ feedback, status: nextStatus, updatedAt: new Date() })
+    .where(eq(interviews.id, id))
+    .returning();
 
-  const cand: any = await Candidate.findById((iv.candidateId as any)?._id || iv.candidateId);
   if (cand) {
-    cand.rating = Math.min(5, Math.max(0, Math.round(overallRating)));
-    await cand.save();
+    await db
+      .update(candidates)
+      .set({ rating: Math.min(5, Math.max(0, Math.round(overallRating))), updatedAt: new Date() })
+      .where(eq(candidates.id, cand.id));
   }
 
   await notifyAllHR(
     'Interview Feedback Submitted',
-    `${iv.feedback?.submittedByName || 'Manager'} submitted feedback for ${cand?.name || 'candidate'}: ${b.recommendation} (${overallRating}/5).`,
-    String(iv._id),
+    `${feedback.submittedByName || 'Manager'} submitted feedback for ${cand?.name || 'candidate'}: ${b.recommendation} (${overallRating}/5).`,
+    updated.id,
   );
-  await audit(req, 'Interview feedback submitted', 'Interview', iv._id, {
+  await audit(req, 'Interview feedback submitted', 'Interview', updated.id, {
     recommendation: b.recommendation,
     overallRating,
   });
 
-  res.json(iv.toObject());
+  res.json(serializeInterview(updated, cand, null, mgr));
 };
 
 /** POST /api/v1/talent/interviews/:id/decision (HR-only final decision & optional email) */
 export const postInterviewDecision: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const id = parse(objectId, req.params.id);
   const b = parse(
     z.object({
@@ -308,46 +429,56 @@ export const postInterviewDecision: RequestHandler = async (req, res) => {
     req.body,
   );
 
-  const iv = await Interview.findById(id).populate('candidateId').populate('requisitionId', 'code title');
+  const [iv] = await db.select().from(interviews).where(eq(interviews.id, id)).limit(1);
   if (!iv) throw notFound('Interview');
 
-  if (b.status === 'Rejected' && !b.remarks?.trim() && !iv.feedback?.comments?.trim()) {
+  if (b.status === 'Rejected' && !b.remarks?.trim() && !(iv.feedback as any)?.comments?.trim()) {
     throw badRequest('Please enter rejection remarks before marking a candidate Rejected.');
   }
 
-  const cand: any = iv.candidateId;
-  const reqDoc: any = iv.requisitionId;
-  const settings = await getSettings();
+  const [[cand], [reqDoc], settings] = await Promise.all([
+    db.select().from(candidates).where(eq(candidates.id, iv.candidateId)).limit(1),
+    db.select({ id: requisitions.id, code: requisitions.code, title: requisitions.title }).from(requisitions).where(eq(requisitions.id, iv.requisitionId)).limit(1),
+    getSettings(),
+  ]);
   const company = settings.company || 'DNAsset';
+  const now = new Date();
 
-  iv.hrDecision = {
-    status: b.status,
-    decidedAt: new Date(),
-    decidedByName: c.role === 'hr' ? 'HR Admin' : 'Admin',
-    remarks: b.remarks || '',
-    ...(b.sendEmail ? { notificationSentAt: new Date() } : {}),
-  } as any;
-  await iv.save();
+  const [updatedIv] = await db
+    .update(interviews)
+    .set({
+      hrDecisionStatus: b.status,
+      hrDecisionAt: now,
+      hrDecisionByName: c.role === 'hr' ? 'HR Admin' : 'Admin',
+      hrDecisionRemarks: b.remarks || '',
+      hrDecisionNotificationSentAt: b.sendEmail ? now : iv.hrDecisionNotificationSentAt,
+      updatedAt: now,
+    })
+    .where(eq(interviews.id, id))
+    .returning();
 
+  let updatedCand = cand;
   if (cand) {
-    if (b.status === 'Selected') cand.stage = 'Offer';
-    else if (b.status === 'Rejected') {
-      cand.stage = 'Rejected';
-      const rejReason = (b.remarks || '').trim() || iv.feedback?.comments?.trim() || 'Rejected after interview';
-      const { setFields, unsetFields, historyEntry } = await computeCoolingFieldsOnReject({
-        candidateId: String(cand._id),
+    if (b.status === 'Selected') {
+      [updatedCand] = await db.update(candidates).set({ stage: 'Offer', updatedAt: new Date() }).where(eq(candidates.id, cand.id)).returning();
+    } else if (b.status === 'Rejected') {
+      const rejReason = (b.remarks || '').trim() || (iv.feedback as any)?.comments?.trim() || 'Rejected after interview';
+      const { setFields, historyEntry } = await computeCoolingFieldsOnReject({
+        candidateId: cand.id,
         requisition: reqDoc,
         reason: rejReason,
       });
-      Object.assign(cand, setFields);
-      for (const k of Object.keys(unsetFields || {})) {
-        (cand as any)[k] = undefined;
-      }
+      [updatedCand] = await db
+        .update(candidates)
+        .set({ stage: 'Rejected', ...setFields, updatedAt: new Date() })
+        .where(eq(candidates.id, cand.id))
+        .returning();
       if (historyEntry) {
-        cand.coolingHistory = [...(cand.coolingHistory || []), historyEntry];
+        await db.insert(candidateCoolingHistory).values(historyEntry);
       }
-    } else if (b.status === 'Next Round') cand.stage = 'Interview';
-    await cand.save();
+    } else if (b.status === 'Next Round') {
+      [updatedCand] = await db.update(candidates).set({ stage: 'Interview', updatedAt: new Date() }).where(eq(candidates.id, cand.id)).returning();
+    }
   }
 
   let emailResult: any = null;
@@ -367,19 +498,20 @@ export const postInterviewDecision: RequestHandler = async (req, res) => {
     });
   }
 
-  await audit(req, `HR decision: ${b.status}`, 'Interview', iv._id, {
+  await audit(req, `HR decision: ${b.status}`, 'Interview', updatedIv.id, {
     candidate: cand?.name,
     sendEmail: !!b.sendEmail,
   });
 
-  res.json({ interview: iv.toObject(), emailResult });
+  res.json({ interview: serializeInterview(updatedIv, updatedCand, reqDoc, null), emailResult });
 };
 
 /** DELETE /api/v1/talent/interviews/:id (HR-only) */
 export const deleteInterview: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
-  const iv = await Interview.findByIdAndDelete(id);
+  const [iv] = await db.delete(interviews).where(eq(interviews.id, id)).returning();
   if (!iv) throw notFound('Interview');
-  await audit(req, 'Interview deleted', 'Interview', id, { date: iv.date, round: iv.round });
+  await audit(req, 'Interview deleted', 'Interview', id, { date: fromDbDate(iv.date), round: iv.round });
   res.json({ ok: true });
 };

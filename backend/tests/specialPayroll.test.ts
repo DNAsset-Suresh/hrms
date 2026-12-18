@@ -1,5 +1,7 @@
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { PayrollLine, PayrollRun } from '../src/models/index.js';
+import { getDb } from '../src/config/db.js';
+import { payrollLines, payrollRuns } from '../src/db/schema/index.js';
 import { disconnect, login, resetDb, world, type Agent } from './helpers.js';
 
 let w: Awaited<ReturnType<typeof world>>;
@@ -68,7 +70,7 @@ describe('Off-cycle & Supplemental Payroll', () => {
       .expect(200);
     expect(paid.body.status).toBe('Paid');
 
-    const lines = await PayrollLine.find({ runId }).lean();
+    const lines = await getDb().select().from(payrollLines).where(eq(payrollLines.runId, runId));
     expect(lines).toHaveLength(1);
 
     // 5. Employee payslip RBAC: e1 sees own off-cycle payslip; e2 gets 404
@@ -134,7 +136,7 @@ describe('Off-cycle & Supplemental Payroll', () => {
       .expect(200);
 
     // Locked regular payroll remains unchanged
-    const regAfter = await PayrollRun.findById(reg.body._id).lean();
+    const [regAfter] = await getDb().select().from(payrollRuns).where(eq(payrollRuns.id, reg.body._id)).limit(1);
     expect(regAfter?.status).toBe('Locked');
     expect(regAfter?.kind).toBe('Regular');
 

@@ -1,14 +1,13 @@
 import type { Request } from 'express';
-import type { Types } from 'mongoose';
-import type { ModulePermissions, Role } from '../models/common.js';
+import type { ModulePermissions, Role } from '../db/schema/common.js';
 
 export type AuthContext = {
-  userId: Types.ObjectId;
-  sessionId: Types.ObjectId;
+  userId: string;
+  sessionId: string;
   role: Role;
   email: string;
   displayName: string;
-  employeeId: Types.ObjectId | null;
+  employeeId: string | null;
   permissions: string[];
   modulePermissions?: ModulePermissions;
   isSuperAdmin: boolean;

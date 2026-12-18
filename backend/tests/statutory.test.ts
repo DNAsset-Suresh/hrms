@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import { describe, expect, it } from 'vitest';
 import { calculateLine } from '../src/services/payrollEngine.js';
 import {
@@ -99,7 +98,7 @@ describe('Statutory rules & calculations (DNAsset Chennai)', () => {
       kind: 'present' as const,
     }));
     const emp = {
-      _id: new mongoose.Types.ObjectId(),
+      id: '00000000-0000-4000-8000-000000000099',
       code: 'EMP0099',
       name: 'Test Employee',
       dept: 'Engineering',

@@ -1,15 +1,19 @@
 import type { Request } from 'express';
-import { Employee, PayrollLine, PayrollRun } from '../models/index.js';
+import { and, asc, eq, inArray, ne } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { employees, payrollLines, payrollRunApprovalHistory, payrollRuns } from '../db/schema/index.js';
+import { withId } from '../db/serialize.js';
 import { ctx } from '../middleware/context.js';
-import { audit } from './audit.js';
-import { computeForEmployee } from './payroll.js';
-import { type EmpForPay } from './payrollEngine.js';
-import { esiFor, monthlyTdsFor, pfFor, professionalTax, rulesFor, structureFor } from './statutory.js';
-import { getSettings } from './settings.js';
-import { ctcAt, revisionsByEmployee } from './compensation.js';
 import { daysInMonth, monthEnd } from '../utils/dates.js';
 import { badRequest, conflict, notFound } from '../utils/errors.js';
 import { roundRupee } from '../utils/money.js';
+import { audit } from './audit.js';
+import { ctcAt, revisionsByEmployee } from './compensation.js';
+import { computeForEmployee } from './payroll.js';
+import { type EmpForPay } from './payrollEngine.js';
+import { getSettings } from './settings.js';
+import { esiFor, monthlyTdsFor, pfFor, professionalTax, rulesFor, structureFor } from './statutory.js';
+import { withTxn } from './txn.js';
 
 export const OFFCYCLE_TYPES = [
   'Missed Salary',
@@ -40,15 +44,15 @@ function nextCode(prefix: 'OC' | 'SUP', period: string) {
   return `${prefix}-${ym}-${rand}`;
 }
 
-async function getPriorStatsForPeriod(employeeId: any, period: string) {
-  const lines = await PayrollLine.find({
-    employeeId,
-    period,
-    status: { $in: ['Locked', 'Paid', 'Approved', 'Processing', 'Pending Approval'] },
-  }).lean();
-  const regularLine = lines.find((l: any) => !l.kind || l.kind === 'Regular');
-  const offcycleLines = lines.filter((l: any) => l.kind === 'Off-cycle');
-  const offcyclePaidPaise = offcycleLines.reduce((s: number, l: any) => s + (l.netPaise || 0), 0);
+async function getPriorStatsForPeriod(employeeId: string, period: string) {
+  const db = getDb();
+  const lines = await db
+    .select()
+    .from(payrollLines)
+    .where(and(eq(payrollLines.employeeId, employeeId), eq(payrollLines.period, period), inArray(payrollLines.status, [...ACTIVE_OR_PAID])));
+  const regularLine = lines.find((l) => !l.kind || l.kind === 'Regular');
+  const offcycleLines = lines.filter((l) => l.kind === 'Off-cycle');
+  const offcyclePaidPaise = offcycleLines.reduce((s, l) => s + (l.netPaise || 0), 0);
   return {
     regularPaid: !!regularLine,
     regularNetPaise: regularLine?.netPaise || 0,
@@ -56,6 +60,15 @@ async function getPriorStatsForPeriod(employeeId: any, period: string) {
     offcyclePaidPaise,
     offcycleCount: offcycleLines.length,
   };
+}
+
+function empTaxProfile(emp: EmpForPay) {
+  return (
+    emp.taxProfile ?? {
+      regime: (emp.taxRegime === 'Old' ? 'Old' : 'New') as 'New' | 'Old',
+      declaredDeductionsPaise: emp.taxDeclaredDeductionsPaise ?? 0,
+    }
+  );
 }
 
 export async function previewOffcycle(input: {
@@ -67,29 +80,29 @@ export async function previewOffcycle(input: {
   extraDeductionsPaise?: number;
   applyStatutory?: boolean;
 }) {
-  const emp = (await Employee.findById(input.employeeId).lean()) as EmpForPay | null;
-  if (!emp) throw notFound('Employee');
+  const db = getDb();
+  const [empRow] = await db.select().from(employees).where(eq(employees.id, input.employeeId)).limit(1);
+  if (!empRow) throw notFound('Employee');
+  const emp = empRow as unknown as EmpForPay;
   const [settings, rules, prior, revsMap] = await Promise.all([
     getSettings(),
     rulesFor(monthEnd(input.period)),
-    getPriorStatsForPeriod(emp._id, input.period),
-    revisionsByEmployee([emp._id]),
+    getPriorStatsForPeriod(emp.id, input.period),
+    revisionsByEmployee([emp.id]),
   ]);
 
   const computed = await computeForEmployee(emp, input.period, {
-    preloaded: { settings, rules, revs: revsMap.get(String(emp._id)) || [] },
+    preloaded: { settings, rules, revs: revsMap.get(emp.id) || [] },
   });
   const baseLine = computed?.line;
   const fullMonth = structureFor(
     rules.rules,
-    ctcAt(emp.ctcPaise, revsMap.get(String(emp._id)) || [], monthEnd(input.period)),
+    ctcAt(emp.ctcPaise, revsMap.get(emp.id) || [], monthEnd(input.period)),
     settings.payroll as any,
   );
 
   const defaultBasic = baseLine?.earnings?.basic ?? fullMonth.basic;
-  const defaultAllowances = baseLine
-    ? baseLine.earnings.hra + baseLine.earnings.special
-    : fullMonth.hra + fullMonth.special;
+  const defaultAllowances = baseLine ? baseLine.earnings.hra + baseLine.earnings.special : fullMonth.hra + fullMonth.special;
 
   const basic = input.basicPaise !== undefined ? roundRupee(input.basicPaise) : defaultBasic;
   const allowances = input.allowancesPaise !== undefined ? roundRupee(input.allowancesPaise) : defaultAllowances;
@@ -110,7 +123,7 @@ export async function previewOffcycle(input: {
           projectedAnnualGrossPaise: fullMonth.gross * 12,
           month: pm,
           tdsDeductedYtdPaise: 0,
-          taxProfile: emp.taxProfile,
+          taxProfile: empTaxProfile(emp),
         })
       : 0;
   const extraDed = Math.max(0, roundRupee(input.extraDeductionsPaise || 0));
@@ -130,7 +143,7 @@ export async function previewOffcycle(input: {
   }
 
   return {
-    employee: { id: String(emp._id), code: emp.code, name: emp.name, dept: emp.dept, designation: emp.designation, state: emp.state },
+    employee: { id: emp.id, code: emp.code, name: emp.name, dept: emp.dept, designation: emp.designation, state: emp.state },
     period: input.period,
     prior,
     daysInPeriod: baseLine?.daysInPeriod ?? daysInMonth(Number(input.period.slice(0, 4)), pm),
@@ -166,25 +179,31 @@ export async function createOffcycleRun(
   },
 ) {
   const c = ctx(req);
-  const emp = (await Employee.findById(input.employeeId).lean()) as EmpForPay | null;
-  if (!emp) throw notFound('Employee');
+  const db = getDb();
+  const [empRow] = await db.select().from(employees).where(eq(employees.id, input.employeeId)).limit(1);
+  if (!empRow) throw notFound('Employee');
 
-  const prior = await getPriorStatsForPeriod(emp._id, input.period);
+  const prior = await getPriorStatsForPeriod(empRow.id, input.period);
   if (prior.regularPaid && input.paymentType === 'Missed Salary') {
-    throw conflict(`Cannot create a Missed Salary payment: Regular payroll for ${input.period} was already processed for ${emp.name}. Use Arrears or Correction instead.`);
+    throw conflict(`Cannot create a Missed Salary payment: Regular payroll for ${input.period} was already processed for ${empRow.name}. Use Arrears or Correction instead.`);
   }
 
-  const dupRun = await PayrollRun.findOne({
-    kind: 'Off-cycle',
-    period: input.period,
-    paymentType: input.paymentType,
-    status: { $in: ACTIVE_OR_PAID },
-  }).lean();
-  if (dupRun) {
-    const dupLine = await PayrollLine.findOne({ runId: dupRun._id, employeeId: emp._id }).lean();
-    if (dupLine) {
-      throw conflict(`An active or paid ${input.paymentType} off-cycle run (${dupRun.runCode || dupRun.period}) already exists for ${emp.name} in ${input.period}.`);
-    }
+  const [dup] = await db
+    .select({ runCode: payrollRuns.runCode, period: payrollRuns.period })
+    .from(payrollLines)
+    .innerJoin(payrollRuns, eq(payrollLines.runId, payrollRuns.id))
+    .where(
+      and(
+        eq(payrollRuns.kind, 'Off-cycle'),
+        eq(payrollRuns.period, input.period),
+        eq(payrollRuns.paymentType, input.paymentType),
+        inArray(payrollRuns.status, [...ACTIVE_OR_PAID]),
+        eq(payrollLines.employeeId, empRow.id),
+      ),
+    )
+    .limit(1);
+  if (dup) {
+    throw conflict(`An active or paid ${input.paymentType} off-cycle run (${dup.runCode || dup.period}) already exists for ${empRow.name} in ${input.period}.`);
   }
 
   const prev = await previewOffcycle(input);
@@ -192,87 +211,99 @@ export async function createOffcycleRun(
 
   const initialStatus = input.submitForApproval ? 'Pending Approval' : 'Draft';
   const runCode = nextCode('OC', input.period);
-  const run = await PayrollRun.create({
-    period: input.period,
-    kind: 'Off-cycle',
-    status: initialStatus,
-    runCode,
-    title: `${input.paymentType} · ${emp.name}`,
-    paymentType: input.paymentType,
-    paymentDate: input.paymentDate,
-    amountMode: input.basicPaise !== undefined || input.allowancesPaise !== undefined ? 'Partial' : 'Full',
-    reason: input.reason,
-    hrNotes: input.hrNotes || '',
-    ruleSetId: prev.rules.id,
-    ruleSnapshot: prev.rules.rules,
-    totals: {
-      employees: 1,
-      gross: prev.grossPaise,
-      deductions: prev.totalDeductionsPaise,
-      net: prev.netPaise,
-      reimbursements: 0,
-    },
-    calculatedAt: new Date(),
-    calculatedBy: c.userId,
-    approvalHistory: [
-      {
+  const amountMode = input.basicPaise !== undefined || input.allowancesPaise !== undefined ? 'Partial' : 'Full';
+  const title = `${input.paymentType} · ${empRow.name}`;
+
+  return withTxn(async (tx) => {
+    const now = new Date();
+    const [run] = await tx
+      .insert(payrollRuns)
+      .values({
+        period: input.period,
+        kind: 'Off-cycle',
+        status: initialStatus,
+        runCode,
+        title,
+        paymentType: input.paymentType,
+        paymentDate: input.paymentDate,
+        amountMode,
+        reason: input.reason,
+        hrNotes: input.hrNotes || '',
+        ruleSetId: prev.rules.id ?? null,
+        ruleSnapshot: prev.rules.rules,
+        totals: {
+          employees: 1,
+          gross: prev.grossPaise,
+          deductions: prev.totalDeductionsPaise,
+          net: prev.netPaise,
+          reimbursements: 0,
+        },
+        calculatedAt: now,
+        calculatedBy: c.userId,
+      })
+      .returning();
+
+    const [hist] = await tx
+      .insert(payrollRunApprovalHistory)
+      .values({
+        runId: run.id,
         action: input.submitForApproval ? 'Submitted for Approval' : 'Created Draft',
-        by: c.userId,
+        byUserId: c.userId,
         byName: c.displayName,
-        at: new Date(),
+        at: now,
         note: input.reason,
+      })
+      .returning();
+
+    await tx.insert(payrollLines).values({
+      runId: run.id,
+      period: input.period,
+      kind: 'Off-cycle',
+      runCode,
+      title: run.title,
+      paymentType: input.paymentType,
+      paymentDate: input.paymentDate,
+      amountMode: run.amountMode,
+      outstandingBalancePaise: prev.remainingBalancePaise,
+      status: initialStatus,
+      employeeId: empRow.id,
+      snapshot: {
+        code: empRow.code,
+        name: empRow.name,
+        dept: empRow.dept,
+        designation: empRow.designation,
+        state: empRow.state,
+        pan: empRow.pan || '',
+        uan: empRow.uan || '',
+        esic: empRow.esic || '',
+        bankAccount: empRow.bankAccount || '',
+        ifsc: empRow.ifsc || '',
       },
-    ],
-  });
+      daysInPeriod: prev.daysInPeriod,
+      eligibleDays: prev.eligibleDays,
+      lopDays: prev.lopDays,
+      paidDays: prev.paidDays,
+      earnings: prev.earnings,
+      grossPaise: prev.grossPaise,
+      reimbursementPaise: 0,
+      deductions: prev.deductions,
+      employer: prev.employer,
+      totalDeductionsPaise: prev.totalDeductionsPaise,
+      netPaise: prev.netPaise,
+      warnings: prev.warnings,
+    });
 
-  await PayrollLine.create({
-    runId: run._id,
-    period: input.period,
-    kind: 'Off-cycle',
-    runCode,
-    title: run.title,
-    paymentType: input.paymentType,
-    paymentDate: input.paymentDate,
-    amountMode: run.amountMode,
-    outstandingBalancePaise: prev.remainingBalancePaise,
-    status: initialStatus,
-    employeeId: emp._id,
-    snapshot: {
-      code: emp.code,
-      name: emp.name,
-      dept: emp.dept,
-      designation: emp.designation,
-      state: emp.state,
-      pan: emp.pan || '',
-      uan: emp.uan || '',
-      esic: emp.esic || '',
-      bankAccount: emp.bankAccount || '',
-      ifsc: emp.ifsc || '',
-    },
-    daysInPeriod: prev.daysInPeriod,
-    eligibleDays: prev.eligibleDays,
-    lopDays: prev.lopDays,
-    paidDays: prev.paidDays,
-    earnings: prev.earnings,
-    grossPaise: prev.grossPaise,
-    reimbursementPaise: 0,
-    deductions: prev.deductions,
-    employer: prev.employer,
-    totalDeductionsPaise: prev.totalDeductionsPaise,
-    netPaise: prev.netPaise,
-    warnings: prev.warnings,
-  });
+    await audit(req, 'Off-cycle payroll created', 'PayrollRun', run.id, {
+      runCode,
+      employeeId: empRow.id,
+      period: input.period,
+      paymentType: input.paymentType,
+      netPaise: prev.netPaise,
+      status: initialStatus,
+    }, tx);
 
-  await audit(req, 'Off-cycle payroll created', 'PayrollRun', run._id, {
-    runCode,
-    employeeId: String(emp._id),
-    period: input.period,
-    paymentType: input.paymentType,
-    netPaise: prev.netPaise,
-    status: initialStatus,
+    return { ...withId(run), approvalHistory: [withId(hist)] };
   });
-
-  return run.toObject();
 }
 
 export async function previewSupplemental(input: {
@@ -280,31 +311,36 @@ export async function previewSupplemental(input: {
   period: string;
   earningType: string;
   amountType: 'Fixed' | 'Percentage';
-  amountValue: number; // rupees if Fixed, percent if Percentage
+  amountValue: number;
   extraDeductionsPaise?: number;
   applyTds?: boolean;
 }) {
   if (!input.employeeIds.length) throw badRequest('Select at least one employee.');
-  const emps = (await Employee.find({ _id: { $in: input.employeeIds }, status: { $ne: 'Exited' } }).lean()) as EmpForPay[];
+  const db = getDb();
+  const emps = (await db
+    .select()
+    .from(employees)
+    .where(and(inArray(employees.id, input.employeeIds), ne(employees.status, 'Exited')))) as unknown as EmpForPay[];
   if (!emps.length) throw badRequest('No eligible employees found.');
 
   const [settings, rules, revsMap] = await Promise.all([
     getSettings(),
     rulesFor(monthEnd(input.period)),
-    revisionsByEmployee(emps.map((e) => e._id)),
+    revisionsByEmployee(emps.map((e) => e.id)),
   ]);
   const [, pm] = input.period.split('-').map(Number);
 
   const lines = emps.map((emp) => {
     const fullMonth = structureFor(
       rules.rules,
-      ctcAt(emp.ctcPaise, revsMap.get(String(emp._id)) || [], monthEnd(input.period)),
+      ctcAt(emp.ctcPaise, revsMap.get(emp.id) || [], monthEnd(input.period)),
       settings.payroll as any,
     );
     const gross =
       input.amountType === 'Percentage'
         ? roundRupee((fullMonth.gross * input.amountValue) / 100)
         : roundRupee(input.amountValue * 100);
+    const taxProfile = empTaxProfile(emp);
     const tds =
       input.applyTds !== false && gross > 0
         ? Math.max(
@@ -314,14 +350,14 @@ export async function previewSupplemental(input: {
               projectedAnnualGrossPaise: fullMonth.gross * 12 + gross,
               month: pm,
               tdsDeductedYtdPaise: 0,
-              taxProfile: emp.taxProfile,
+              taxProfile,
             }) -
               monthlyTdsFor({
                 rules: rules.rules,
                 projectedAnnualGrossPaise: fullMonth.gross * 12,
                 month: pm,
                 tdsDeductedYtdPaise: 0,
-                taxProfile: emp.taxProfile,
+                taxProfile,
               }),
           )
         : 0;
@@ -329,7 +365,7 @@ export async function previewSupplemental(input: {
     const totalDeductions = tds + extraDed;
     const net = Math.max(0, gross - totalDeductions);
     return {
-      employeeId: String(emp._id),
+      employeeId: emp.id,
       emp,
       grossPaise: gross,
       deductions: { pf: 0, esi: 0, pt: 0, tds, extra: extraDed },
@@ -383,20 +419,25 @@ export async function createSupplementalRun(
   },
 ) {
   const c = ctx(req);
+  const db = getDb();
   const prev = await previewSupplemental(input);
 
-  // Duplicate supplemental payment guard for same employee + earningType + period
-  const existingRuns = await PayrollRun.find({
-    kind: 'Supplemental',
-    period: input.period,
-    paymentType: input.earningType,
-    status: { $in: ACTIVE_OR_PAID },
-  }).lean();
-  if (existingRuns.length) {
-    const dupLine = await PayrollLine.findOne({
-      runId: { $in: existingRuns.map((r) => r._id) },
-      employeeId: { $in: prev.rawLines.map((l) => l.emp._id) },
-    }).lean();
+  const empIds = prev.rawLines.map((l) => l.emp.id);
+  if (empIds.length) {
+    const [dupLine] = await db
+      .select({ snapshot: payrollLines.snapshot })
+      .from(payrollLines)
+      .innerJoin(payrollRuns, eq(payrollLines.runId, payrollRuns.id))
+      .where(
+        and(
+          eq(payrollRuns.kind, 'Supplemental'),
+          eq(payrollRuns.period, input.period),
+          eq(payrollRuns.paymentType, input.earningType),
+          inArray(payrollRuns.status, [...ACTIVE_OR_PAID]),
+          inArray(payrollLines.employeeId, empIds),
+        ),
+      )
+      .limit(1);
     if (dupLine) {
       throw conflict(`A ${input.earningType} supplemental payment already exists for ${(dupLine.snapshot as any)?.name || 'an employee'} in ${input.period}.`);
     }
@@ -404,89 +445,101 @@ export async function createSupplementalRun(
 
   const initialStatus = input.submitForApproval ? 'Pending Approval' : 'Draft';
   const runCode = nextCode('SUP', input.period);
-  const run = await PayrollRun.create({
-    period: input.period,
-    kind: 'Supplemental',
-    status: initialStatus,
-    runCode,
-    title: input.title,
-    paymentType: input.earningType,
-    paymentDate: input.paymentDate,
-    amountMode: input.amountType,
-    reason: input.reason,
-    hrNotes: input.hrNotes || '',
-    ruleSetId: prev.rules.id,
-    ruleSnapshot: prev.rules.rules,
-    totals: {
-      employees: prev.totals.employees,
-      gross: prev.totals.gross,
-      deductions: prev.totals.deductions,
-      net: prev.totals.net,
-      reimbursements: 0,
-    },
-    calculatedAt: new Date(),
-    calculatedBy: c.userId,
-    approvalHistory: [
-      {
-        action: input.submitForApproval ? 'Submitted for Approval' : 'Created Draft',
-        by: c.userId,
-        byName: c.displayName,
-        at: new Date(),
-        note: input.reason,
-      },
-    ],
-  });
 
-  await PayrollLine.insertMany(
-    prev.rawLines.map((l) => ({
-      runId: run._id,
-      period: input.period,
-      kind: 'Supplemental',
+  return withTxn(async (tx) => {
+    const now = new Date();
+    const [run] = await tx
+      .insert(payrollRuns)
+      .values({
+        period: input.period,
+        kind: 'Supplemental',
+        status: initialStatus,
+        runCode,
+        title: input.title,
+        paymentType: input.earningType,
+        paymentDate: input.paymentDate,
+        amountMode: input.amountType,
+        reason: input.reason,
+        hrNotes: input.hrNotes || '',
+        ruleSetId: prev.rules.id ?? null,
+        ruleSnapshot: prev.rules.rules,
+        totals: {
+          employees: prev.totals.employees,
+          gross: prev.totals.gross,
+          deductions: prev.totals.deductions,
+          net: prev.totals.net,
+          reimbursements: 0,
+        },
+        calculatedAt: now,
+        calculatedBy: c.userId,
+      })
+      .returning();
+
+    const [hist] = await tx
+      .insert(payrollRunApprovalHistory)
+      .values({
+        runId: run.id,
+        action: input.submitForApproval ? 'Submitted for Approval' : 'Created Draft',
+        byUserId: c.userId,
+        byName: c.displayName,
+        at: now,
+        note: input.reason,
+      })
+      .returning();
+
+    if (prev.rawLines.length) {
+      await tx.insert(payrollLines).values(
+        prev.rawLines.map((l) => ({
+          runId: run.id,
+          period: input.period,
+          kind: 'Supplemental',
+          runCode,
+          title: input.title,
+          paymentType: input.earningType,
+          paymentDate: input.paymentDate,
+          amountMode: input.amountType,
+          status: initialStatus,
+          employeeId: l.emp.id,
+          snapshot: {
+            code: l.emp.code,
+            name: l.emp.name,
+            dept: l.emp.dept,
+            designation: l.emp.designation,
+            state: l.emp.state,
+            pan: l.emp.pan || '',
+            uan: l.emp.uan || '',
+            esic: l.emp.esic || '',
+            bankAccount: l.emp.bankAccount || '',
+            ifsc: l.emp.ifsc || '',
+          },
+          daysInPeriod: 0,
+          eligibleDays: 0,
+          lopDays: 0,
+          paidDays: 0,
+          earnings: { basic: 0, hra: 0, special: 0, bonus: l.grossPaise },
+          grossPaise: l.grossPaise,
+          reimbursementPaise: 0,
+          deductions: l.deductions,
+          employer: { pfWage: 0, epf: 0, eps: 0, esi: 0 },
+          totalDeductionsPaise: l.totalDeductionsPaise,
+          netPaise: l.netPaise,
+          warnings: [],
+        })),
+      );
+    }
+
+    await audit(req, 'Supplemental payroll created', 'PayrollRun', run.id, {
       runCode,
       title: input.title,
-      paymentType: input.earningType,
-      paymentDate: input.paymentDate,
-      amountMode: input.amountType,
+      earningType: input.earningType,
+      period: input.period,
+      employees: prev.totals.employees,
+      netPaise: prev.totals.net,
       status: initialStatus,
-      employeeId: l.emp._id,
-      snapshot: {
-        code: l.emp.code,
-        name: l.emp.name,
-        dept: l.emp.dept,
-        designation: l.emp.designation,
-        state: l.emp.state,
-        pan: l.emp.pan || '',
-        uan: l.emp.uan || '',
-        esic: l.emp.esic || '',
-        bankAccount: l.emp.bankAccount || '',
-        ifsc: l.emp.ifsc || '',
-      },
-      daysInPeriod: 0,
-      eligibleDays: 0,
-      lopDays: 0,
-      paidDays: 0,
-      earnings: { basic: 0, hra: 0, special: 0, bonus: l.grossPaise },
-      grossPaise: l.grossPaise,
-      reimbursementPaise: 0,
-      deductions: l.deductions,
-      employer: { pfWage: 0, epf: 0, eps: 0, esi: 0 },
-      totalDeductionsPaise: l.totalDeductionsPaise,
-      netPaise: l.netPaise,
-      warnings: [],
-    })),
-  );
+    }, tx);
 
-  await audit(req, 'Supplemental payroll created', 'PayrollRun', run._id, {
-    runCode,
-    title: input.title,
-    earningType: input.earningType,
-    period: input.period,
-    employees: prev.totals.employees,
-    netPaise: prev.totals.net,
-    status: initialStatus,
+    return { ...withId(run), approvalHistory: [withId(hist)] };
   });
-
-  return run.toObject();
 }
 
 export async function transitionSpecialRun(
@@ -496,66 +549,94 @@ export async function transitionSpecialRun(
   opts: { note?: string; paymentRef?: string; paymentDate?: string; simulateFail?: boolean } = {},
 ) {
   const c = ctx(req);
-  const run = await PayrollRun.findOne({ _id: id, kind: { $in: ['Off-cycle', 'Supplemental'] } });
-  if (!run) throw notFound('Payroll run');
+  return withTxn(async (tx) => {
+    const [run] = await tx
+      .select()
+      .from(payrollRuns)
+      .where(and(eq(payrollRuns.id, id), inArray(payrollRuns.kind, ['Off-cycle', 'Supplemental'])))
+      .limit(1);
+    if (!run) throw notFound('Payroll run');
 
-  if (action === 'submit') {
-    if (!['Draft', 'Rejected'].includes(run.status)) throw conflict('Only Draft or Rejected runs can be submitted.');
-    run.status = 'Pending Approval';
-    run.rejectionReason = '';
-    run.approvalHistory.push({ action: 'Submitted for Approval', by: c.userId, byName: c.displayName, at: new Date(), note: opts.note || '' });
-  } else if (action === 'approve') {
-    if (run.status !== 'Pending Approval') throw conflict('Only runs Pending Approval can be approved.');
-    run.status = 'Approved';
-    run.approvalHistory.push({ action: 'Approved', by: c.userId, byName: c.displayName, at: new Date(), note: opts.note || '' });
-  } else if (action === 'reject') {
-    if (run.status !== 'Pending Approval') throw conflict('Only runs Pending Approval can be rejected.');
-    if (!opts.note?.trim()) throw badRequest('Provide a reason when rejecting.');
-    run.status = 'Rejected';
-    run.rejectionReason = opts.note.trim();
-    run.approvalHistory.push({ action: 'Rejected', by: c.userId, byName: c.displayName, at: new Date(), note: opts.note.trim() });
-  } else if (action === 'process') {
-    if (!['Approved', 'Failed', 'Processing'].includes(run.status)) {
-      throw conflict('Only Approved or Failed runs can be processed for payment.');
+    const now = new Date();
+    const runPatch: Partial<typeof payrollRuns.$inferInsert> = { updatedAt: now };
+    let histAction = '';
+    let histNote = '';
+
+    if (action === 'submit') {
+      if (!['Draft', 'Rejected'].includes(run.status)) throw conflict('Only Draft or Rejected runs can be submitted.');
+      runPatch.status = 'Pending Approval';
+      runPatch.rejectionReason = '';
+      histAction = 'Submitted for Approval';
+      histNote = opts.note || '';
+    } else if (action === 'approve') {
+      if (run.status !== 'Pending Approval') throw conflict('Only runs Pending Approval can be approved.');
+      runPatch.status = 'Approved';
+      histAction = 'Approved';
+      histNote = opts.note || '';
+    } else if (action === 'reject') {
+      if (run.status !== 'Pending Approval') throw conflict('Only runs Pending Approval can be rejected.');
+      if (!opts.note?.trim()) throw badRequest('Provide a reason when rejecting.');
+      runPatch.status = 'Rejected';
+      runPatch.rejectionReason = opts.note.trim();
+      histAction = 'Rejected';
+      histNote = opts.note.trim();
+    } else if (action === 'process') {
+      if (!['Approved', 'Failed', 'Processing'].includes(run.status)) {
+        throw conflict('Only Approved or Failed runs can be processed for payment.');
+      }
+      if (opts.simulateFail) {
+        const failMsg = opts.note || 'Payment gateway / bank transfer failed. Retry safely without duplicating payroll.';
+        runPatch.status = 'Failed';
+        runPatch.failureReason = failMsg;
+        histAction = 'Payment Failed';
+        histNote = failMsg;
+      } else {
+        if (!opts.paymentRef?.trim()) throw badRequest('Payment reference (e.g., UTR / Batch ID) is required.');
+        const ref = opts.paymentRef.trim();
+        runPatch.status = 'Paid';
+        runPatch.paymentRef = ref;
+        runPatch.paidAt = now;
+        if (opts.paymentDate) runPatch.paymentDate = opts.paymentDate;
+        runPatch.failureReason = '';
+        histAction = 'Paid';
+        histNote = `Ref: ${ref}`;
+      }
     }
-    if (opts.simulateFail) {
-      run.status = 'Failed';
-      run.failureReason = opts.note || 'Payment gateway / bank transfer failed. Retry safely without duplicating payroll.';
-      run.approvalHistory.push({ action: 'Payment Failed', by: c.userId, byName: c.displayName, at: new Date(), note: run.failureReason });
-    } else {
-      if (!opts.paymentRef?.trim()) throw badRequest('Payment reference (e.g., UTR / Batch ID) is required.');
-      run.status = 'Paid';
-      run.paymentRef = opts.paymentRef.trim();
-      run.paidAt = new Date();
-      if (opts.paymentDate) run.paymentDate = opts.paymentDate;
-      run.failureReason = '';
-      run.approvalHistory.push({
-        action: 'Paid',
-        by: c.userId,
-        byName: c.displayName,
-        at: new Date(),
-        note: `Ref: ${run.paymentRef}`,
-      });
-    }
-  }
 
-  await run.save();
-  await PayrollLine.updateMany(
-    { runId: run._id },
-    {
-      status: run.status,
-      ...(run.status === 'Paid' ? { paymentRef: run.paymentRef, paidAt: run.paidAt, paymentDate: run.paymentDate } : {}),
-    },
-  );
+    const [updated] = await tx.update(payrollRuns).set(runPatch).where(eq(payrollRuns.id, run.id)).returning();
+    await tx.insert(payrollRunApprovalHistory).values({
+      runId: run.id,
+      action: histAction,
+      byUserId: c.userId,
+      byName: c.displayName,
+      at: now,
+      note: histNote,
+    });
 
-  await audit(req, `Special payroll ${action}`, 'PayrollRun', run._id, {
-    kind: run.kind,
-    runCode: run.runCode,
-    status: run.status,
-    paymentRef: run.paymentRef || undefined,
+    await tx
+      .update(payrollLines)
+      .set({
+        status: updated.status,
+        ...(updated.status === 'Paid' ? { paymentRef: updated.paymentRef, paidAt: updated.paidAt, paymentDate: updated.paymentDate } : {}),
+        updatedAt: now,
+      })
+      .where(eq(payrollLines.runId, run.id));
+
+    const hist = await tx
+      .select()
+      .from(payrollRunApprovalHistory)
+      .where(eq(payrollRunApprovalHistory.runId, run.id))
+      .orderBy(asc(payrollRunApprovalHistory.at));
+
+    await audit(req, `Special payroll ${action}`, 'PayrollRun', run.id, {
+      kind: updated.kind,
+      runCode: updated.runCode,
+      status: updated.status,
+      paymentRef: updated.paymentRef || undefined,
+    }, tx);
+
+    return { ...withId(updated), approvalHistory: hist.map((h) => ({ ...withId(h), by: h.byUserId })) };
   });
-
-  return run.toObject();
 }
 
 export async function updateSpecialRun(
@@ -564,38 +645,67 @@ export async function updateSpecialRun(
   patchData: { title?: string; paymentType?: string; paymentDate?: string; reason?: string; hrNotes?: string },
 ) {
   const c = ctx(req);
-  const run = await PayrollRun.findOne({ _id: id, kind: { $in: ['Off-cycle', 'Supplemental'] } });
-  if (!run) throw notFound('Payroll run');
-  if (!['Draft', 'Rejected'].includes(run.status)) {
-    throw conflict('Only Draft or Rejected payroll runs can be edited.');
-  }
-  if (patchData.title !== undefined) run.title = patchData.title;
-  if (patchData.paymentType !== undefined) run.paymentType = patchData.paymentType;
-  if (patchData.paymentDate !== undefined) run.paymentDate = patchData.paymentDate;
-  if (patchData.reason !== undefined) run.reason = patchData.reason;
-  if (patchData.hrNotes !== undefined) run.hrNotes = patchData.hrNotes;
-  run.approvalHistory.push({ action: 'Edited', by: c.userId, byName: c.displayName, at: new Date(), note: '' });
-  await run.save();
-  await PayrollLine.updateMany(
-    { runId: run._id },
-    {
-      ...(patchData.title !== undefined ? { title: patchData.title } : {}),
-      ...(patchData.paymentType !== undefined ? { paymentType: patchData.paymentType } : {}),
-      ...(patchData.paymentDate !== undefined ? { paymentDate: patchData.paymentDate } : {}),
-    },
-  );
-  await audit(req, 'Special payroll updated', 'PayrollRun', run._id, { runCode: run.runCode });
-  return run.toObject();
+  return withTxn(async (tx) => {
+    const [run] = await tx
+      .select()
+      .from(payrollRuns)
+      .where(and(eq(payrollRuns.id, id), inArray(payrollRuns.kind, ['Off-cycle', 'Supplemental'])))
+      .limit(1);
+    if (!run) throw notFound('Payroll run');
+    if (!['Draft', 'Rejected'].includes(run.status)) {
+      throw conflict('Only Draft or Rejected payroll runs can be edited.');
+    }
+
+    const now = new Date();
+    const runPatch: Partial<typeof payrollRuns.$inferInsert> = { updatedAt: now };
+    if (patchData.title !== undefined) runPatch.title = patchData.title;
+    if (patchData.paymentType !== undefined) runPatch.paymentType = patchData.paymentType;
+    if (patchData.paymentDate !== undefined) runPatch.paymentDate = patchData.paymentDate;
+    if (patchData.reason !== undefined) runPatch.reason = patchData.reason;
+    if (patchData.hrNotes !== undefined) runPatch.hrNotes = patchData.hrNotes;
+
+    const [updated] = await tx.update(payrollRuns).set(runPatch).where(eq(payrollRuns.id, run.id)).returning();
+    await tx.insert(payrollRunApprovalHistory).values({
+      runId: run.id,
+      action: 'Edited',
+      byUserId: c.userId,
+      byName: c.displayName,
+      at: now,
+      note: '',
+    });
+
+    if (patchData.title !== undefined || patchData.paymentType !== undefined || patchData.paymentDate !== undefined) {
+      await tx
+        .update(payrollLines)
+        .set({
+          ...(patchData.title !== undefined ? { title: patchData.title } : {}),
+          ...(patchData.paymentType !== undefined ? { paymentType: patchData.paymentType } : {}),
+          ...(patchData.paymentDate !== undefined ? { paymentDate: patchData.paymentDate } : {}),
+          updatedAt: now,
+        })
+        .where(eq(payrollLines.runId, run.id));
+    }
+
+    const hist = await tx
+      .select()
+      .from(payrollRunApprovalHistory)
+      .where(eq(payrollRunApprovalHistory.runId, run.id))
+      .orderBy(asc(payrollRunApprovalHistory.at));
+
+    await audit(req, 'Special payroll updated', 'PayrollRun', run.id, { runCode: run.runCode }, tx);
+    return { ...withId(updated), approvalHistory: hist.map((h) => ({ ...withId(h), by: h.byUserId })) };
+  });
 }
 
 export async function discardSpecialRun(req: Request, id: string) {
-  const run = await PayrollRun.findOneAndDelete({
-    _id: id,
-    kind: { $in: ['Off-cycle', 'Supplemental'] },
-    status: { $in: ['Draft', 'Rejected'] },
-  }).lean();
-  if (!run) throw conflict('Only Draft or Rejected runs can be deleted.');
-  await PayrollLine.deleteMany({ runId: id });
-  await audit(req, 'Special payroll discarded', 'PayrollRun', id, { runCode: run.runCode, kind: run.kind });
-  return { ok: true };
+  return withTxn(async (tx) => {
+    const [run] = await tx
+      .delete(payrollRuns)
+      .where(and(eq(payrollRuns.id, id), inArray(payrollRuns.kind, ['Off-cycle', 'Supplemental']), inArray(payrollRuns.status, ['Draft', 'Rejected'])))
+      .returning();
+    if (!run) throw conflict('Only Draft or Rejected runs can be deleted.');
+    await tx.delete(payrollLines).where(eq(payrollLines.runId, id));
+    await audit(req, 'Special payroll discarded', 'PayrollRun', id, { runCode: run.runCode, kind: run.kind }, tx);
+    return { ok: true };
+  });
 }

@@ -20,7 +20,7 @@ export const reqStr = (max = 200) => str(max).min(1, 'Required.');
 export const dateStr = z.string().refine(isDateOnly, 'Enter a real calendar date (YYYY-MM-DD).');
 export const monthStr = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Use YYYY-MM.');
 export const timeStr = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM (24-hour).');
-export const objectId = z.string().regex(/^[a-f\d]{24}$/i, 'Invalid id.');
+export const objectId = z.string().trim().uuid('Invalid id.');
 /** Rupee amount from the UI converted to integer paise. */
 export const rupeesToPaise = z.coerce.number().finite().min(0, 'Must not be negative.').max(1e10).transform((r) => Math.round(r * 100));
 export const email = z.string().trim().toLowerCase().max(254).email('Enter a valid email address.');

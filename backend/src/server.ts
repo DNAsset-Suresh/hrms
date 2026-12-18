@@ -48,8 +48,8 @@ try {
   initSocket(httpServer);
   httpServer.listen(env.port, () => log('info', `DNAsset HRMS listening on http://localhost:${env.port}`, describeEnv(env)));
   connectDb().then(
-    () => log('info', 'Database connected', { database: env.mongoDb }),
-    (e) => log('error', 'Database connection failed (the API will keep retrying per request)', { name: e?.name, message: e?.message?.replace(/mongodb(\+srv)?:\/\/[^@\s]+@/g, 'mongodb$1://***@') }),
+    () => log('info', 'Database connected', { database: describeEnv(env).database }),
+    (e) => log('error', 'Database connection failed (the API will keep retrying per request)', { name: e?.name, message: e?.message?.replace(/postgres(?:ql)?:\/\/[^@\s]+@/gi, 'postgresql://***@') }),
   );
 } catch (e: any) {
   console.error(`Startup failed: ${e.message}`);

@@ -1,5 +1,7 @@
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Task } from '../src/models/index.js';
+import { getDb } from '../src/config/db.js';
+import { tasks } from '../src/db/schema/index.js';
 import { todayIST } from '../src/utils/dates.js';
 import { disconnect, login, resetDb, world, type Agent } from './helpers.js';
 
@@ -46,7 +48,7 @@ describe('Work Progress Reporting workflow with HR notifications', () => {
     expect(progRes.body.status).toBe('Pending');
 
     // Assigned task status updated
-    const updatedTask = await Task.findById(assignedTaskId).lean();
+    const [updatedTask] = await getDb().select().from(tasks).where(eq(tasks.id, assignedTaskId)).limit(1);
     expect(updatedTask?.status).toBe('In Progress');
 
     // HR receives work_progress notification with employee name, code, task, and View Details URL

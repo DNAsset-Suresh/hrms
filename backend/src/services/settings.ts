@@ -1,11 +1,15 @@
-import { Settings } from '../models/index.js';
+import { eq } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { settings } from '../db/schema/index.js';
+import { withId } from '../db/serialize.js';
 
 export async function getSettings() {
-  let s = await Settings.findById('company').lean();
+  const db = getDb();
+  let [s] = await db.select().from(settings).where(eq(settings.id, 'company')).limit(1);
   if (!s) {
-    await Settings.updateOne({ _id: 'company' }, { $setOnInsert: { _id: 'company' } }, { upsert: true });
-    s = await Settings.findById('company').lean();
+    await db.insert(settings).values({ id: 'company' }).onConflictDoNothing();
+    [s] = await db.select().from(settings).where(eq(settings.id, 'company')).limit(1);
   }
-  return s!;
+  return withId(s!);
 }
 export type CompanySettings = Awaited<ReturnType<typeof getSettings>>;

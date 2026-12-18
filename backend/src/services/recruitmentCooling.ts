@@ -1,4 +1,7 @@
-import { Candidate, Interview, Requisition } from '../models/index.js';
+import { and, desc, eq, gt, ne, or, type SQL } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { candidates, interviews, requisitions } from '../db/schema/index.js';
+import { fromDbDate } from '../db/serialize.js';
 import { getSettings } from './settings.js';
 
 export type CoolingScope = 'all_jobs' | 'same_position';
@@ -79,19 +82,19 @@ export function normalizePhone10(phone?: string): string {
   return digits.length >= 10 ? digits.slice(-10) : '';
 }
 
-export function buildIdentityOrQuery(opts: { email?: string; phone?: string; resumeHash?: string }): any[] {
-  const or: any[] = [];
+export function buildIdentityOrQuery(opts: { email?: string; phone?: string; resumeHash?: string }): SQL[] {
+  const orConds: SQL[] = [];
   if (opts.email && opts.email.includes('@')) {
-    or.push({ email: opts.email.trim().toLowerCase() });
+    orConds.push(eq(candidates.email, opts.email.trim().toLowerCase()));
   }
   const phone10 = normalizePhone10(opts.phone);
   if (phone10) {
-    or.push({ phone: new RegExp(`${phone10}$`) });
+    orConds.push(eq(candidates.phone10, phone10));
   }
   if (opts.resumeHash && opts.resumeHash.trim()) {
-    or.push({ resumeHash: opts.resumeHash.trim() });
+    orConds.push(eq(candidates.resumeHash, opts.resumeHash.trim()));
   }
-  return or;
+  return orConds;
 }
 
 export interface ActiveCoolingResult {
@@ -114,7 +117,7 @@ export interface ActiveCoolingResult {
 
 /**
  * Checks whether a candidate currently has an active cooling-off restriction matching reliable
- * identity fields (email, normalized phone, or resume SHA-256 hash) and configured scope.
+ * identity fields (email, normalized phone10, or resume SHA-256 hash) and configured scope.
  */
 export async function findActiveCoolingCandidate(opts: {
   email?: string;
@@ -128,37 +131,58 @@ export async function findActiveCoolingCandidate(opts: {
   const { policy, company } = await getCoolingPolicy();
   if (!policy.enabled) return null;
 
-  const or = buildIdentityOrQuery(opts);
-  if (!or.length) return null;
+  const orConds = buildIdentityOrQuery(opts);
+  if (!orConds.length) return null;
 
+  const db = getDb();
   const now = new Date();
-  const query: any = {
-    $or: or,
-    coolingPeriodUntil: { $gt: now },
-  };
+  const conds: SQL[] = [or(...orConds)!, gt(candidates.coolingPeriodUntil, now)];
   if (opts.excludeCandidateId) {
-    query._id = { $ne: opts.excludeCandidateId };
+    conds.push(ne(candidates.id, opts.excludeCandidateId));
   }
 
-  const matches = await Candidate.find(query)
-    .select('name email phone stage requisitionId rejectedAt rejectionReason coolingStartedAt coolingPeriodUntil coolingDurationDays coolingScope coolingReason')
-    .populate('requisitionId', 'code title dept')
-    .sort({ coolingPeriodUntil: -1 })
-    .lean();
+  const matches = await db
+    .select({
+      cand: {
+        id: candidates.id,
+        name: candidates.name,
+        email: candidates.email,
+        phone: candidates.phone,
+        stage: candidates.stage,
+        requisitionId: candidates.requisitionId,
+        rejectedAt: candidates.rejectedAt,
+        rejectionReason: candidates.rejectionReason,
+        coolingStartedAt: candidates.coolingStartedAt,
+        coolingPeriodUntil: candidates.coolingPeriodUntil,
+        coolingDurationDays: candidates.coolingDurationDays,
+        coolingScope: candidates.coolingScope,
+        coolingReason: candidates.coolingReason,
+      },
+      req: {
+        id: requisitions.id,
+        code: requisitions.code,
+        title: requisitions.title,
+        dept: requisitions.dept,
+      },
+    })
+    .from(candidates)
+    .leftJoin(requisitions, eq(candidates.requisitionId, requisitions.id))
+    .where(and(...conds))
+    .orderBy(desc(candidates.coolingPeriodUntil));
 
   if (!matches.length) return null;
 
   let targetTitle = (opts.jobTitle || '').trim().toLowerCase();
   if (!targetTitle && opts.requisitionId && policy.scope === 'same_position') {
-    const reqDoc = await Requisition.findById(opts.requisitionId).select('title').lean();
+    const [reqDoc] = await db.select({ title: requisitions.title }).from(requisitions).where(eq(requisitions.id, opts.requisitionId)).limit(1);
     targetTitle = (reqDoc?.title || '').trim().toLowerCase();
   }
 
-  const applicable = matches.find((m: any) => {
+  const applicable = matches.find(({ cand, req }) => {
     if (policy.scope === 'all_jobs') return true;
     if (!opts.requisitionId && !targetTitle) return true;
-    const prevReqId = String(m.requisitionId?._id || m.requisitionId || '');
-    const prevTitle = String(m.requisitionId?.title || '').trim().toLowerCase();
+    const prevReqId = String(req?.id || cand.requisitionId || '');
+    const prevTitle = String(req?.title || '').trim().toLowerCase();
     return Boolean(
       (opts.requisitionId && prevReqId === String(opts.requisitionId)) ||
         (targetTitle && prevTitle && prevTitle === targetTitle),
@@ -167,14 +191,15 @@ export async function findActiveCoolingCandidate(opts: {
 
   if (!applicable) return null;
 
-  const eligibleDate = new Date(applicable.coolingPeriodUntil!);
+  const cand = applicable.cand;
+  const prevReq = applicable.req;
+  const eligibleDate = new Date(cand.coolingPeriodUntil!);
   const rem = remainingCoolingDays(eligibleDate, now);
   const eligibleLabel = formatCoolingDate(eligibleDate);
-  const prevReq: any = applicable.requisitionId;
-  const rejectedLabel = applicable.rejectedAt ? formatCoolingDate(new Date(applicable.rejectedAt)) : 'N/A';
+  const rejectedLabel = cand.rejectedAt ? formatCoolingDate(new Date(cand.rejectedAt)) : 'N/A';
 
   const candidateMessage = renderCoolingNotification(policy.notificationMessage, {
-    candidateName: opts.candidateName || applicable.name,
+    candidateName: opts.candidateName || cand.name,
     company,
     eligibleDate: eligibleLabel,
     remainingDays: rem,
@@ -185,18 +210,18 @@ export async function findActiveCoolingCandidate(opts: {
   const hrMessage = `Cooling-off Active until ${eligibleLabel} (${rem} day${rem === 1 ? '' : 's'} remaining). Previous application: ${prevLabel}, rejected on ${rejectedLabel}.`;
 
   return {
-    candidate: applicable,
+    candidate: { ...cand, _id: cand.id, requisitionId: prevReq ? { ...prevReq, _id: prevReq.id } : cand.requisitionId },
     previousApplication: {
-      candidateId: String(applicable._id),
-      requisitionId: String(prevReq?._id || applicable.requisitionId || ''),
+      candidateId: cand.id,
+      requisitionId: String(prevReq?.id || cand.requisitionId || ''),
       requisitionCode: prevReq?.code || '',
       requisitionTitle: prevReq?.title || '',
-      rejectedAt: applicable.rejectedAt || null,
-      coolingStartedAt: applicable.coolingStartedAt || applicable.rejectedAt || null,
+      rejectedAt: cand.rejectedAt || null,
+      coolingStartedAt: cand.coolingStartedAt || cand.rejectedAt || null,
       eligibleDate,
       remainingDays: rem,
-      durationDays: applicable.coolingDurationDays || policy.durationDays,
-      rejectionReason: applicable.rejectionReason || applicable.coolingReason || '',
+      durationDays: cand.coolingDurationDays || policy.durationDays,
+      rejectionReason: cand.rejectionReason || cand.coolingReason || '',
     },
     candidateMessage,
     hrMessage,
@@ -208,10 +233,11 @@ export async function findActiveCoolingCandidate(opts: {
  */
 export async function computeCoolingFieldsOnReject(opts: {
   candidateId: string;
-  requisition?: { _id?: any; code?: string; title?: string } | null;
+  requisition?: { id?: string; _id?: any; code?: string; title?: string } | null;
   reason: string;
   now?: Date;
 }) {
+  const db = getDb();
   const { policy } = await getCoolingPolicy();
   const rejectedAt = opts.now ?? new Date();
   const reason = (opts.reason || '').trim();
@@ -221,22 +247,22 @@ export async function computeCoolingFieldsOnReject(opts: {
       setFields: {
         rejectedAt,
         rejectionReason: reason,
-      } as Record<string, any>,
-      unsetFields: {
-        coolingPeriodUntil: 1,
-      } as Record<string, any>,
+        coolingPeriodUntil: null,
+      } as Partial<typeof candidates.$inferInsert>,
       historyEntry: null,
     };
   }
 
   let coolingStartedAt = rejectedAt;
   if (policy.startTrigger === 'last_interview_date') {
-    const lastIv = await Interview.findOne({ candidateId: opts.candidateId, status: 'Completed' })
-      .sort({ date: -1, updatedAt: -1 })
-      .select('date startTime')
-      .lean();
+    const [lastIv] = await db
+      .select({ date: interviews.date, startTime: interviews.startTime })
+      .from(interviews)
+      .where(and(eq(interviews.candidateId, opts.candidateId), eq(interviews.status, 'Completed')))
+      .orderBy(desc(interviews.date), desc(interviews.updatedAt))
+      .limit(1);
     if (lastIv?.date) {
-      const parsed = new Date(`${lastIv.date}T${lastIv.startTime || '00:00'}:00+05:30`);
+      const parsed = new Date(`${fromDbDate(lastIv.date)}T${lastIv.startTime || '00:00'}:00+05:30`);
       if (!Number.isNaN(parsed.getTime()) && parsed <= rejectedAt) {
         coolingStartedAt = parsed;
       }
@@ -245,6 +271,7 @@ export async function computeCoolingFieldsOnReject(opts: {
 
   const coolingPeriodUntil = addDays(coolingStartedAt, policy.durationDays);
   const isActive = coolingPeriodUntil > rejectedAt;
+  const reqId = opts.requisition?.id ?? (opts.requisition?._id ? String(opts.requisition._id) : null);
 
   return {
     setFields: {
@@ -257,19 +284,18 @@ export async function computeCoolingFieldsOnReject(opts: {
       coolingReason: reason
         ? `${reason} (${policy.durationDays}-day cooling period)`
         : `${policy.durationDays}-day cooling period`,
-    } as Record<string, any>,
-    unsetFields: {
-      coolingRemovedAt: 1,
-      coolingRemovedBy: 1,
-      coolingRemovalReason: 1,
-    } as Record<string, any>,
+      coolingRemovedAt: null,
+      coolingRemovedBy: null,
+      coolingRemovalReason: '',
+    } as Partial<typeof candidates.$inferInsert>,
     historyEntry: {
+      candidateId: opts.candidateId,
       rejectedAt,
       coolingStartedAt,
       coolingUntil: coolingPeriodUntil,
       durationDays: policy.durationDays,
       scope: policy.scope,
-      requisitionId: opts.requisition?._id || undefined,
+      requisitionId: reqId,
       requisitionCode: opts.requisition?.code || '',
       requisitionTitle: opts.requisition?.title || '',
       reason,

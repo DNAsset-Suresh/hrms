@@ -1,5 +1,7 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Onboarding, Settings } from '../src/models/index.js';
+import { getDb } from '../src/config/db.js';
+import { onboardingTasks, settings } from '../src/db/schema/index.js';
 import { disconnect, login, person, resetDb, world, type Agent } from './helpers.js';
 
 let w: Awaited<ReturnType<typeof world>>;
@@ -49,8 +51,12 @@ describe('Onboarding checklist checkboxes, progress & permissions', () => {
     expect(unchecked.status).toBe(200);
     expect(unchecked.body.progress.done).toBe(0);
 
-    const afterUncheck = await Onboarding.findById(ob._id).lean();
-    expect(afterUncheck?.tasks.find((t: any) => String(t._id) === String(empTask._id))?.doneAt).toBeFalsy();
+    const [afterUncheckTask] = await getDb()
+      .select()
+      .from(onboardingTasks)
+      .where(and(eq(onboardingTasks.onboardingId, String(ob._id)), eq(onboardingTasks.id, String(empTask._id))))
+      .limit(1);
+    expect(afterUncheckTask?.doneAt).toBeFalsy();
   });
 
   it('enforces role-based permissions for HR, Manager, and Employee tasks', async () => {
@@ -86,7 +92,10 @@ describe('Onboarding checklist checkboxes, progress & permissions', () => {
   });
 
   it('allows IT department users to view and complete IT-assigned onboarding tasks (including overdue tasks)', async () => {
-    await Settings.updateOne({ _id: 'company' }, { $addToSet: { departments: 'IT' } });
+    await getDb()
+      .update(settings)
+      .set({ departments: sql`array_append(${settings.departments}, 'IT')` })
+      .where(eq(settings.id, 'company'));
     const itPerson = await person({ name: 'Isha IT', email: 'isha.it@example.in', role: 'employee', dept: 'IT' });
     const itAgent = await login(itPerson.email);
 

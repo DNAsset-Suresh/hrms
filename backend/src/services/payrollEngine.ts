@@ -1,4 +1,3 @@
-import type { Types } from 'mongoose';
 import { esiFor, monthlyTdsFor, pfFor, professionalTax, remainingFinancialMonths, structureFor, type Rules } from './statutory.js';
 import { ctcAt, type Rev } from './compensation.js';
 import type { DayInfo } from './dayStatus.js';
@@ -6,7 +5,8 @@ import { daysInMonth, monthEnd, monthStart } from '../utils/dates.js';
 import { roundRupee } from '../utils/money.js';
 
 export type EmpForPay = {
-  _id: Types.ObjectId;
+  id: string;
+  _id?: string;
   code: string;
   name: string;
   dept: string;
@@ -15,11 +15,13 @@ export type EmpForPay = {
   doj: string;
   lwd?: string | null;
   ctcPaise: number;
-  pan?: string;
-  uan?: string;
-  esic?: string;
-  bankAccount?: string;
-  ifsc?: string;
+  pan?: string | null;
+  uan?: string | null;
+  esic?: string | null;
+  bankAccount?: string | null;
+  ifsc?: string | null;
+  taxRegime?: string | null;
+  taxDeclaredDeductionsPaise?: number | null;
   taxProfile?: { regime?: 'New' | 'Old'; declaredDeductionsPaise?: number };
 };
 
@@ -99,7 +101,10 @@ export function calculateLine(p: PayInput) {
           projectedAnnualGrossPaise: projectedAnnualGross,
           month: m,
           tdsDeductedYtdPaise: p.fyPriorTdsPaise || 0,
-          taxProfile: p.emp.taxProfile,
+          taxProfile: p.emp.taxProfile ?? {
+            regime: p.emp.taxRegime === 'Old' ? 'Old' : 'New',
+            declaredDeductionsPaise: p.emp.taxDeclaredDeductionsPaise ?? 0,
+          },
         })
       : 0;
   const deductions = { pf: gross > 0 ? pf.employee : 0, esi: esi.employee, pt, tds };

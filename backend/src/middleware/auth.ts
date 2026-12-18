@@ -1,9 +1,11 @@
 import type { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
-import { Session, User } from '../models/index.js';
+import { eq } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { sessions, users } from '../db/schema/index.js';
 import { loadEnv } from '../config/env.js';
 import { forbidden, unauthorized } from '../utils/errors.js';
-import type { ModulePermissions, PermissionAction, PermissionModule, Role } from '../models/common.js';
+import type { ModulePermissions, PermissionAction, PermissionModule, Role } from '../db/schema/common.js';
 import './context.js';
 
 export const COOKIE = 'hrms_sid';
@@ -17,28 +19,31 @@ export function hashToken(token: string) {
 export async function loadSession(req: Request, _res: Response, next: NextFunction) {
   const token = req.cookies?.[COOKIE];
   if (typeof token !== 'string' || token.length < 20 || token.length > 200) return next();
-  const s = await Session.findOne({ tokenHash: hashToken(token) });
+  const db = getDb();
+  const [s] = await db.select().from(sessions).where(eq(sessions.tokenHash, hashToken(token))).limit(1);
   if (!s || s.expiresAt < new Date() || Date.now() - s.lastSeenAt.getTime() > IDLE_MS) {
-    if (s) await Session.deleteOne({ _id: s._id });
+    if (s) await db.delete(sessions).where(eq(sessions.id, s.id));
     return next();
   }
-  const u = await User.findById(s.userId).lean();
+  const [u] = await db.select().from(users).where(eq(users.id, s.userId)).limit(1);
   if (!u || u.status !== 'active') {
-    await Session.deleteOne({ _id: s._id });
+    await db.delete(sessions).where(eq(sessions.id, s.id));
     return next();
   }
   // Touch at most once a minute to limit writes.
-  if (Date.now() - s.lastSeenAt.getTime() > 60_000) await Session.updateOne({ _id: s._id }, { lastSeenAt: new Date() });
-  const modPerms = (u as any).modulePermissions as ModulePermissions | undefined;
+  if (Date.now() - s.lastSeenAt.getTime() > 60_000) {
+    await db.update(sessions).set({ lastSeenAt: new Date() }).where(eq(sessions.id, s.id));
+  }
+  const modPerms = (u.modulePermissions ?? undefined) as ModulePermissions | undefined;
   const perms = u.permissions ?? [];
-  const isSuper = u.role === 'hr' && (perms.includes('super_admin') || modPerms === undefined);
+  const isSuper = u.role === 'hr' && (perms.includes('super_admin') || modPerms == null);
   req.auth = {
-    userId: u._id,
-    sessionId: s._id,
+    userId: u.id,
+    sessionId: s.id,
     role: u.role as Role,
     email: u.email,
     displayName: u.displayName,
-    employeeId: (u.employeeId as any) ?? null,
+    employeeId: u.employeeId ?? null,
     permissions: perms,
     modulePermissions: modPerms,
     isSuperAdmin: isSuper,

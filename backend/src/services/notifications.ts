@@ -1,11 +1,13 @@
-import type { Types } from 'mongoose';
-import { Employee, EmployeeDocument, Exit, Notification, Onboarding, Task } from '../models/index.js';
-import type { NotificationType } from '../models/notification.js';
-import { emitNotificationToEmployee } from './socket.js';
+import { and, eq, gte, inArray, isNull, lte, ne, sql } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { employeeDocuments, employees, exits, notifications, onboardings, onboardingTasks, tasks } from '../db/schema/index.js';
+import type { NotificationType } from '../db/schema/common.js';
+import { fromDbDate, isPgErrorCode, withId } from '../db/serialize.js';
 import { addDays, todayIST } from '../utils/dates.js';
+import { emitNotificationToEmployee } from './socket.js';
 
 export type CreateNotificationInput = {
-  recipientEmployeeId: Types.ObjectId | string;
+  recipientEmployeeId: string;
   type: NotificationType;
   title: string;
   message: string;
@@ -18,27 +20,40 @@ export type CreateNotificationInput = {
 
 /**
  * Persists a single notification. Duplicate events carrying the same
- * recipientEmployeeId + dedupeKey are safely ignored (E11000).
+ * recipientEmployeeId + dedupeKey are safely ignored.
  */
 export async function createNotification(input: CreateNotificationInput) {
+  const db = getDb();
   try {
-    const doc = await Notification.create({
-      recipientEmployeeId: input.recipientEmployeeId,
-      type: input.type,
-      title: input.title,
-      message: input.message,
-      relatedEntity: input.relatedEntity || '',
-      relatedId: input.relatedId || '',
-      actionUrl: input.actionUrl || '',
-      metadata: input.metadata || {},
-      ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
-    });
-    const obj = doc.toObject();
-    const unreadCount = await Notification.countDocuments({ recipientEmployeeId: input.recipientEmployeeId, read: false });
+    const inserted = await db
+      .insert(notifications)
+      .values({
+        recipientEmployeeId: input.recipientEmployeeId,
+        type: input.type,
+        title: input.title,
+        message: input.message,
+        relatedEntity: input.relatedEntity || '',
+        relatedId: input.relatedId || '',
+        actionUrl: input.actionUrl || '',
+        metadata: input.metadata || {},
+        dedupeKey: input.dedupeKey || null,
+      })
+      .onConflictDoNothing()
+      .returning();
+
+    const doc = inserted[0];
+    if (!doc) return null;
+
+    const [{ count: unreadCount }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(notifications)
+      .where(and(eq(notifications.recipientEmployeeId, input.recipientEmployeeId), eq(notifications.read, false)));
+
+    const obj = withId(doc);
     emitNotificationToEmployee(String(input.recipientEmployeeId), obj, unreadCount);
     return obj;
   } catch (e: any) {
-    if (e?.code === 11000 && input.dedupeKey) {
+    if (isPgErrorCode(e, '23505') && input.dedupeKey) {
       return null;
     }
     throw e;
@@ -46,16 +61,17 @@ export async function createNotification(input: CreateNotificationInput) {
 }
 
 export async function notifyTaskAssigned(task: {
-  _id: Types.ObjectId | string;
+  id?: string;
+  _id?: string;
   title: string;
-  assignedTo: Types.ObjectId | string;
+  assignedTo: string;
   assignedByName: string;
   assignedByRole: 'hr' | 'manager';
   assignedDate: string;
   dueDate: string;
 }) {
   const roleLabel = task.assignedByRole === 'hr' ? 'HR' : 'Manager';
-  const taskId = String(task._id);
+  const taskId = String(task.id ?? task._id);
   return createNotification({
     recipientEmployeeId: task.assignedTo,
     type: 'task_assigned',
@@ -76,13 +92,14 @@ export async function notifyTaskAssigned(task: {
 }
 
 export async function notifyTaskCompleted(task: {
-  _id: Types.ObjectId | string;
+  id?: string;
+  _id?: string;
   title: string;
   assignedToName: string;
-  assignedByEmployeeId?: Types.ObjectId | string | null;
+  assignedByEmployeeId?: string | null;
 }) {
   if (!task.assignedByEmployeeId) return null;
-  const taskId = String(task._id);
+  const taskId = String(task.id ?? task._id);
   return createNotification({
     recipientEmployeeId: task.assignedByEmployeeId,
     type: 'task_completed',
@@ -100,9 +117,9 @@ export async function notifyTaskCompleted(task: {
 }
 
 export async function notifyOnboardingTaskAssigned(params: {
-  onboardingId: Types.ObjectId | string;
-  taskId: Types.ObjectId | string;
-  employeeId: Types.ObjectId | string;
+  onboardingId: string;
+  taskId: string;
+  employeeId: string;
   taskTitle: string;
   dueDate?: string;
   assignerName: string;
@@ -126,8 +143,8 @@ export async function notifyOnboardingTaskAssigned(params: {
 }
 
 export async function notifyLeaveDecision(params: {
-  leaveId: Types.ObjectId | string;
-  employeeId: Types.ObjectId | string;
+  leaveId: string;
+  employeeId: string;
   leaveType: string;
   from: string;
   to: string;
@@ -164,10 +181,12 @@ export async function broadcastHrAnnouncement(params: {
   senderName: string;
   senderUserId: string;
 }) {
-  const emps = await Employee.find({ status: { $ne: 'Exited' } }, { _id: 1 }).lean();
+  const db = getDb();
+  const emps = await db.select({ id: employees.id }).from(employees).where(ne(employees.status, 'Exited'));
+  if (!emps.length) return { sentCount: 0 };
   const batchId = `${Date.now()}_${params.senderUserId}`;
-  const docs = emps.map((e) => ({
-    recipientEmployeeId: e._id,
+  const rows = emps.map((e) => ({
+    recipientEmployeeId: e.id,
     type: params.kind,
     title: params.title,
     message: params.message,
@@ -175,69 +194,75 @@ export async function broadcastHrAnnouncement(params: {
     relatedId: batchId,
     actionUrl: '/notifications',
     metadata: { senderName: params.senderName, senderRole: 'HR' },
-    dedupeKey: `${params.kind}:${batchId}:${String(e._id)}`,
+    dedupeKey: `${params.kind}:${batchId}:${e.id}`,
   }));
-  if (!docs.length) return { sentCount: 0 };
-  await Notification.insertMany(docs, { ordered: false }).catch(() => undefined);
-  return { sentCount: docs.length };
+  await db.insert(notifications).values(rows).onConflictDoNothing();
+  return { sentCount: rows.length };
 }
 
 /**
  * Idempotently creates deadline reminder notifications for tasks due today or tomorrow
  * (or already overdue) for the given employee. Never duplicates for the same task & date.
  */
-export async function syncTaskDeadlineReminders(employeeId: Types.ObjectId | string) {
+export async function syncTaskDeadlineReminders(employeeId: string) {
+  const db = getDb();
   const today = todayIST();
   const tomorrow = addDays(today, 1);
 
-  const [tasks, ob] = await Promise.all([
-    Task.find({
-      assignedTo: employeeId,
-      status: { $ne: 'Completed' },
-      dueDate: { $lte: tomorrow },
-    }).lean(),
-    Onboarding.findOne({ employeeId }, { tasks: 1 }).lean(),
+  const [taskRows, obRows] = await Promise.all([
+    db
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.assignedTo, employeeId), ne(tasks.status, 'Completed'), lte(tasks.dueDate, tomorrow))),
+    db.select({ id: onboardings.id }).from(onboardings).where(eq(onboardings.employeeId, employeeId)).limit(1),
   ]);
 
-  for (const t of tasks) {
-    const overdue = t.dueDate < today;
+  for (const t of taskRows) {
+    const due = fromDbDate(t.dueDate);
+    const overdue = due < today;
     await createNotification({
       recipientEmployeeId: employeeId,
       type: 'task_reminder',
       title: overdue ? 'Task Deadline Overdue' : 'Task Deadline Reminder',
-      message: `"${t.title}" is ${overdue ? `overdue (deadline ${t.dueDate})` : t.dueDate === today ? 'due today' : `due tomorrow (${t.dueDate})`}.`,
+      message: `"${t.title}" is ${overdue ? `overdue (deadline ${due})` : due === today ? 'due today' : `due tomorrow (${due})`}.`,
       relatedEntity: 'Task',
-      relatedId: String(t._id),
-      actionUrl: `/tasks/${String(t._id)}`,
-      metadata: { taskTitle: t.title, dueDate: t.dueDate },
-      dedupeKey: `task_reminder:${String(t._id)}:${today}`,
+      relatedId: t.id,
+      actionUrl: `/tasks/${t.id}`,
+      metadata: { taskTitle: t.title, dueDate: due },
+      dedupeKey: `task_reminder:${t.id}:${today}`,
     });
   }
 
-  if (ob?.tasks?.length) {
-    for (const ot of ob.tasks as any[]) {
-      if (!ot.doneAt && ot.owner === 'Employee' && ot.dueDate && ot.dueDate <= tomorrow) {
-        const overdue = ot.dueDate < today;
-        await createNotification({
-          recipientEmployeeId: employeeId,
-          type: 'task_reminder',
-          title: overdue ? 'Onboarding Task Overdue' : 'Onboarding Task Reminder',
-          message: `"${ot.title}" is ${overdue ? `overdue (due ${ot.dueDate})` : ot.dueDate === today ? 'due today' : `due tomorrow (${ot.dueDate})`}.`,
-          relatedEntity: 'Onboarding',
-          relatedId: String(ob._id),
-          actionUrl: '/onboarding',
-          metadata: { taskTitle: ot.title, dueDate: ot.dueDate },
-          dedupeKey: `onboarding_reminder:${String(ob._id)}:${String(ot._id)}:${today}`,
-        });
-      }
+  const ob = obRows[0];
+  if (ob) {
+    const obTasks = await db
+      .select()
+      .from(onboardingTasks)
+      .where(and(eq(onboardingTasks.onboardingId, ob.id), isNull(onboardingTasks.doneAt), eq(onboardingTasks.owner, 'Employee'), lte(onboardingTasks.dueDate, tomorrow)));
+
+    for (const ot of obTasks) {
+      const due = fromDbDate(ot.dueDate);
+      if (!due) continue;
+      const overdue = due < today;
+      await createNotification({
+        recipientEmployeeId: employeeId,
+        type: 'task_reminder',
+        title: overdue ? 'Onboarding Task Overdue' : 'Onboarding Task Reminder',
+        message: `"${ot.title}" is ${overdue ? `overdue (due ${due})` : due === today ? 'due today' : `due tomorrow (${due})`}.`,
+        relatedEntity: 'Onboarding',
+        relatedId: ob.id,
+        actionUrl: '/onboarding',
+        metadata: { taskTitle: ot.title, dueDate: due },
+        dedupeKey: `onboarding_reminder:${ob.id}:${ot.id}:${today}`,
+      });
     }
   }
 }
 
 export async function notifyHrWorkReport(params: {
-  reportId: Types.ObjectId | string;
+  reportId: string;
   kind: 'progress' | 'issue';
-  employeeId: Types.ObjectId | string;
+  employeeId: string;
   employeeName: string;
   employeeCode: string;
   taskTitle?: string;
@@ -247,8 +272,12 @@ export async function notifyHrWorkReport(params: {
   description: string;
   submittedAt: Date;
 }) {
-  const hrs = await Employee.find({ role: 'hr', status: { $ne: 'Exited' } }, { _id: 1 }).lean();
-  const recipients = hrs.filter((h) => String(h._id) !== String(params.employeeId));
+  const db = getDb();
+  const hrs = await db
+    .select({ id: employees.id })
+    .from(employees)
+    .where(and(eq(employees.role, 'hr'), ne(employees.status, 'Exited')));
+  const recipients = hrs.filter((h) => h.id !== String(params.employeeId));
   if (!recipients.length) return { sentCount: 0 };
 
   const reportId = String(params.reportId);
@@ -267,7 +296,7 @@ export async function notifyHrWorkReport(params: {
 
   for (const hrEmp of recipients) {
     await createNotification({
-      recipientEmployeeId: hrEmp._id,
+      recipientEmployeeId: hrEmp.id,
       type,
       title,
       message,
@@ -290,8 +319,8 @@ export async function notifyHrWorkReport(params: {
 }
 
 export async function notifyEmployeeReportUpdated(params: {
-  reportId: Types.ObjectId | string;
-  employeeId: Types.ObjectId | string;
+  reportId: string;
+  employeeId: string;
   kind: 'progress' | 'issue';
   status: string;
   reviewerName: string;
@@ -321,87 +350,104 @@ export async function notifyEmployeeReportUpdated(params: {
  * - Document expiry within 30 days (for employee & HR)
  * - Probation review within 15 days (for HR)
  */
-export async function syncHrLifecycleReminders(employeeId: Types.ObjectId | string, isHrRole: boolean) {
+export async function syncHrLifecycleReminders(employeeId: string, isHrRole: boolean) {
+  const db = getDb();
   const today = todayIST();
   const in30 = addDays(today, 30);
   const in15 = addDays(today, 15);
 
-  const ownExpiring = await EmployeeDocument.find({
-    employeeId,
-    expiryDate: { $gte: today, $lte: in30 },
-  })
-    .select('title expiryDate')
-    .lean();
+  const ownExpiring = await db
+    .select({ id: employeeDocuments.id, title: employeeDocuments.title, expiryDate: employeeDocuments.expiryDate })
+    .from(employeeDocuments)
+    .where(and(eq(employeeDocuments.employeeId, employeeId), gte(employeeDocuments.expiryDate, today), lte(employeeDocuments.expiryDate, in30)));
 
   for (const doc of ownExpiring) {
+    const exp = fromDbDate(doc.expiryDate);
     await createNotification({
       recipientEmployeeId: employeeId,
       type: 'hr_update',
       title: 'Document Expiring Soon',
-      message: `Your document "${doc.title}" expires on ${doc.expiryDate}. Please upload a renewed copy.`,
+      message: `Your document "${doc.title}" expires on ${exp}. Please upload a renewed copy.`,
       relatedEntity: 'EmployeeDocument',
-      relatedId: String(doc._id),
-      actionUrl: `/employees/profiles/${String(employeeId)}`,
-      dedupeKey: `doc_expiry_self:${String(doc._id)}:${doc.expiryDate}`,
+      relatedId: doc.id,
+      actionUrl: `/employees/profiles/${employeeId}`,
+      dedupeKey: `doc_expiry_self:${doc.id}:${exp}`,
     });
   }
 
   if (!isHrRole) return;
 
   const [allExpiring, probations] = await Promise.all([
-    EmployeeDocument.find({ expiryDate: { $gte: today, $lte: in30 } })
-      .populate('employeeId', 'code name')
-      .select('employeeId title expiryDate')
-      .lean(),
-    Employee.find({
-      status: { $in: ['Active', 'On Probation'] },
-      probationEndDate: { $gte: today, $lte: in15 },
-      confirmationDate: { $in: ['', null] },
-    })
-      .select('code name probationEndDate')
-      .lean(),
+    db
+      .select({
+        id: employeeDocuments.id,
+        employeeId: employeeDocuments.employeeId,
+        title: employeeDocuments.title,
+        expiryDate: employeeDocuments.expiryDate,
+        empName: employees.name,
+      })
+      .from(employeeDocuments)
+      .leftJoin(employees, eq(employeeDocuments.employeeId, employees.id))
+      .where(and(gte(employeeDocuments.expiryDate, today), lte(employeeDocuments.expiryDate, in30))),
+    db
+      .select({ id: employees.id, code: employees.code, name: employees.name, probationEndDate: employees.probationEndDate })
+      .from(employees)
+      .where(
+        and(
+          inArray(employees.status, ['Active', 'On Probation']),
+          gte(employees.probationEndDate, today),
+          lte(employees.probationEndDate, in15),
+          isNull(employees.confirmationDate),
+        ),
+      ),
   ]);
 
-  for (const doc of allExpiring as any[]) {
-    const empName = doc.employeeId?.name || 'Employee';
-    const empId = doc.employeeId?._id ? String(doc.employeeId._id) : '';
+  for (const doc of allExpiring) {
+    const empName = doc.empName || 'Employee';
+    const empId = doc.employeeId || '';
+    const exp = fromDbDate(doc.expiryDate);
     await createNotification({
       recipientEmployeeId: employeeId,
       type: 'hr_update',
       title: 'Employee Document Expiring',
-      message: `${empName}'s document "${doc.title}" expires on ${doc.expiryDate}.`,
+      message: `${empName}'s document "${doc.title}" expires on ${exp}.`,
       relatedEntity: 'EmployeeDocument',
-      relatedId: String(doc._id),
+      relatedId: doc.id,
       actionUrl: empId ? `/employees/profiles/${empId}` : '/employees/profiles',
-      dedupeKey: `doc_expiry_hr:${String(doc._id)}:${String(employeeId)}:${doc.expiryDate}`,
+      dedupeKey: `doc_expiry_hr:${doc.id}:${employeeId}:${exp}`,
     });
   }
 
-  for (const emp of probations as any[]) {
+  for (const emp of probations) {
+    const probEnd = fromDbDate(emp.probationEndDate);
     await createNotification({
       recipientEmployeeId: employeeId,
       type: 'hr_update',
       title: 'Probation Review Due',
-      message: `${emp.name} (${emp.code}) probation ends on ${emp.probationEndDate}.`,
+      message: `${emp.name} (${emp.code}) probation ends on ${probEnd}.`,
       relatedEntity: 'Employee',
-      relatedId: String(emp._id),
-      actionUrl: `/employees/profiles/${String(emp._id)}`,
-      dedupeKey: `probation_hr:${String(emp._id)}:${String(employeeId)}:${emp.probationEndDate}`,
+      relatedId: emp.id,
+      actionUrl: `/employees/profiles/${emp.id}`,
+      dedupeKey: `probation_hr:${emp.id}:${employeeId}:${probEnd}`,
     });
   }
 }
 
 export async function notifyPolicyPublished(params: {
-  policyId: Types.ObjectId | string;
+  policyId: string;
   title: string;
   version: string;
-  senderUserId: Types.ObjectId | string;
+  senderUserId: string;
 }) {
-  const emps = await Employee.find({ status: { $nin: ['Exited', 'Inactive'] } }, { _id: 1 }).lean();
+  const db = getDb();
+  const emps = await db
+    .select({ id: employees.id })
+    .from(employees)
+    .where(and(ne(employees.status, 'Exited'), ne(employees.status, 'Inactive')));
   const pid = String(params.policyId);
   for (const emp of emps) {
     await createNotification({
-      recipientEmployeeId: emp._id,
+      recipientEmployeeId: emp.id,
       type: 'hr_update',
       title: 'HR Policy Acknowledgement Required',
       message: `Please review and acknowledge "${params.title}" (v${params.version}) in My Workspace.`,
@@ -414,35 +460,38 @@ export async function notifyPolicyPublished(params: {
   return { sentCount: emps.length };
 }
 
-export async function syncExitLwdReminders(employeeId: Types.ObjectId | string, isHr: boolean) {
+export async function syncExitLwdReminders(employeeId: string, isHr: boolean) {
   if (!isHr) return;
+  const db = getDb();
   const today = todayIST();
   const soon = addDays(today, 3);
-  const exits = await Exit.find(
-    {
-      status: 'Approved',
-      processStatus: { $ne: 'Cancelled' },
-      lwd: { $gte: today, $lte: soon },
-    },
-    { code: 1, employeeId: 1, lwd: 1, actualLwd: 1 },
-  )
-    .populate('employeeId', 'name code')
-    .limit(30)
-    .lean();
+  const exitRows = await db
+    .select({
+      id: exits.id,
+      code: exits.code,
+      lwd: exits.lwd,
+      actualLwd: exits.actualLwd,
+      empName: employees.name,
+      empCode: employees.code,
+    })
+    .from(exits)
+    .leftJoin(employees, eq(exits.employeeId, employees.id))
+    .where(and(eq(exits.status, 'Approved'), ne(exits.processStatus, 'Cancelled'), gte(exits.lwd, today), lte(exits.lwd, soon)))
+    .limit(30);
 
-  for (const x of exits as any[]) {
-    const lwd = x.actualLwd || x.lwd;
+  for (const x of exitRows) {
+    const lwd = fromDbDate(x.actualLwd || x.lwd);
     if (!lwd) continue;
-    const empName = x.employeeId?.name ? `${x.employeeId.name} (${x.employeeId.code})` : 'Employee';
+    const empName = x.empName ? `${x.empName} (${x.empCode})` : 'Employee';
     await createNotification({
       recipientEmployeeId: employeeId,
       type: 'exit_update',
       title: 'Approaching Last Working Day',
       message: `${empName} (${x.code}) has last working day on ${lwd}. Ensure clearance and settlement are ready.`,
       relatedEntity: 'Exit',
-      relatedId: String(x._id),
+      relatedId: x.id,
       actionUrl: '/offboarding',
-      dedupeKey: `exit_lwd_hr:${String(x._id)}:${String(employeeId)}:${lwd}`,
+      dedupeKey: `exit_lwd_hr:${x.id}:${employeeId}:${lwd}`,
     });
   }
 }

@@ -1,4 +1,7 @@
-import { StatutoryRuleSet } from '../models/index.js';
+import { desc, lte } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { statutoryRuleSets } from '../db/schema/index.js';
+import { fromDbDate } from '../db/serialize.js';
 import { ceilRupee, roundRupee } from '../utils/money.js';
 import { diffDays } from '../utils/dates.js';
 
@@ -190,11 +193,25 @@ export function evaluateOverallVerification(meta?: Partial<RuleMetaMap> | null):
 }
 
 export async function rulesFor(date: string) {
-  const rs = await StatutoryRuleSet.findOne({ effectiveFrom: { $lte: date } }).sort({ effectiveFrom: -1 }).lean();
+  const db = getDb();
+  const [rs] = await db
+    .select()
+    .from(statutoryRuleSets)
+    .where(lte(statutoryRuleSets.effectiveFrom, date))
+    .orderBy(desc(statutoryRuleSets.effectiveFrom))
+    .limit(1);
   if (rs) {
-    const ruleMeta = (rs as any).ruleMeta ? ({ ...DEFAULT_RULE_META, ...(rs as any).ruleMeta } as RuleMetaMap) : DEFAULT_RULE_META;
-    const verified = (rs as any).ruleMeta ? evaluateOverallVerification(ruleMeta) && !!rs.verified : !!rs.verified;
-    return { id: rs._id, effectiveFrom: rs.effectiveFrom, effectiveTo: (rs as any).effectiveTo || '', verified, source: rs.source, rules: rs.rules as Rules, ruleMeta };
+    const ruleMeta = rs.ruleMeta ? ({ ...DEFAULT_RULE_META, ...rs.ruleMeta } as RuleMetaMap) : DEFAULT_RULE_META;
+    const verified = rs.ruleMeta ? evaluateOverallVerification(ruleMeta) && !!rs.verified : !!rs.verified;
+    return {
+      id: rs.id,
+      effectiveFrom: fromDbDate(rs.effectiveFrom),
+      effectiveTo: fromDbDate(rs.effectiveTo),
+      verified,
+      source: rs.source,
+      rules: rs.rules as Rules,
+      ruleMeta,
+    };
   }
   return {
     id: null,

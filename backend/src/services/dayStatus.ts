@@ -1,5 +1,7 @@
-import type { Types } from 'mongoose';
-import { Attendance, Leave } from '../models/index.js';
+import { and, eq, gte, lte } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { attendances, leaves } from '../db/schema/index.js';
+import { fromDbDate } from '../db/serialize.js';
 import { isWorkingDay, type WorkCalendar } from './calendar.js';
 import { eachDay } from '../utils/dates.js';
 
@@ -14,15 +16,23 @@ import { eachDay } from '../utils/dates.js';
  */
 export type DayInfo = { date: string; lop: number; kind: 'leave' | 'leave-lop' | 'off' | 'present' | 'half' | 'absent' | 'missing' | 'future' };
 
-export async function dayInfos(employeeId: Types.ObjectId, from: string, to: string, cal: WorkCalendar, today: string): Promise<DayInfo[]> {
-  const [leaves, att] = await Promise.all([
-    Leave.find({ employeeId, status: 'Approved', from: { $lte: to }, to: { $gte: from } }).lean(),
-    Attendance.find({ employeeId, date: { $gte: from, $lte: to } }).lean(),
+export async function dayInfos(employeeId: string, from: string, to: string, cal: WorkCalendar, today: string): Promise<DayInfo[]> {
+  const db = getDb();
+  const [leaveRows, att] = await Promise.all([
+    db
+      .select()
+      .from(leaves)
+      .where(and(eq(leaves.employeeId, employeeId), eq(leaves.status, 'Approved'), lte(leaves.from, to), gte(leaves.to, from))),
+    db
+      .select()
+      .from(attendances)
+      .where(and(eq(attendances.employeeId, employeeId), gte(attendances.date, from), lte(attendances.date, to))),
   ]);
-  const attMap = new Map(att.map((a) => [a.date, a]));
+  const attMap = new Map(att.map((a) => [fromDbDate(a.date), a]));
+  const normalizedLeaves = leaveRows.map((l) => ({ ...l, from: fromDbDate(l.from), to: fromDbDate(l.to) }));
   const out: DayInfo[] = [];
   for (const d of eachDay(from, to)) {
-    const lv = leaves.find((l) => l.from <= d && l.to >= d);
+    const lv = normalizedLeaves.find((l) => l.from <= d && l.to >= d);
     const working = isWorkingDay(cal, d);
     if (lv && working) {
       const portion = lv.halfDay ? 0.5 : 1;

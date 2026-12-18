@@ -1,7 +1,9 @@
 import type { Server as HttpServer } from 'node:http';
 import { Server as SocketIOServer } from 'socket.io';
+import { eq } from 'drizzle-orm';
 import { COOKIE, hashToken } from '../middleware/auth.js';
-import { Session, User } from '../models/index.js';
+import { getDb } from '../config/db.js';
+import { sessions, users } from '../db/schema/index.js';
 import { log } from '../utils/logger.js';
 
 const IDLE_MS = 2 * 60 * 60 * 1000;
@@ -45,16 +47,21 @@ export function initSocket(httpServer: HttpServer) {
       if (typeof token !== 'string' || token.length < 20 || token.length > 200) {
         return next(new Error('Unauthorized'));
       }
-      const s = await Session.findOne({ tokenHash: hashToken(token) }).lean();
+      const db = getDb();
+      const [s] = await db.select().from(sessions).where(eq(sessions.tokenHash, hashToken(token))).limit(1);
       if (!s || s.expiresAt < new Date() || Date.now() - new Date(s.lastSeenAt).getTime() > IDLE_MS) {
         return next(new Error('Session expired'));
       }
-      const u = await User.findById(s.userId, { role: 1, employeeId: 1, status: 1 }).lean();
+      const [u] = await db
+        .select({ id: users.id, role: users.role, employeeId: users.employeeId, status: users.status })
+        .from(users)
+        .where(eq(users.id, s.userId))
+        .limit(1);
       if (!u || u.status !== 'active') {
         return next(new Error('Account inactive'));
       }
-      socket.data.userId = String(u._id);
-      socket.data.employeeId = u.employeeId ? String(u.employeeId) : null;
+      socket.data.userId = u.id;
+      socket.data.employeeId = u.employeeId ?? null;
       socket.data.role = u.role;
       next();
     } catch (err) {

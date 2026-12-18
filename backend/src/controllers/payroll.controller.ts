@@ -1,6 +1,18 @@
 import type { RequestHandler } from 'express';
+import { and, asc, desc, eq, gte, inArray, ne, sql, type SQL } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import {
+  complianceFilings,
+  employees,
+  expenses,
+  payrollAdjustments,
+  payrollLines,
+  payrollRunApprovalHistory,
+  payrollRuns,
+  statutoryRuleSets,
+} from '../db/schema/index.js';
+import { fromDbDate, withId } from '../db/serialize.js';
 import { ctx } from '../middleware/context.js';
-import { ComplianceFiling, Employee, PayrollAdjustment, PayrollLine, PayrollRun, StatutoryRuleSet } from '../models/index.js';
 import { isHR, isSelf } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { calculateRun, lockRun } from '../services/payroll.js';
@@ -15,7 +27,16 @@ import {
   transitionSpecialRun,
   updateSpecialRun,
 } from '../services/specialPayroll.js';
-import { DEFAULT_RULE_META, DEFAULT_RULES, DEFAULT_RULES_SOURCE, evaluateOverallVerification, RULE_VERIFICATION_STATUSES, rulesFor, type RuleKey, type RuleMetaMap } from '../services/statutory.js';
+import {
+  DEFAULT_RULE_META,
+  DEFAULT_RULES,
+  DEFAULT_RULES_SOURCE,
+  evaluateOverallVerification,
+  RULE_VERIFICATION_STATUSES,
+  rulesFor,
+  type RuleKey,
+  type RuleMetaMap,
+} from '../services/statutory.js';
 import { monthEnd, shiftMonth, todayIST } from '../utils/dates.js';
 import { badRequest, conflict, notFound, unprocessable } from '../utils/errors.js';
 import { mask } from '../utils/mask.js';
@@ -33,11 +54,35 @@ export function assertPayrollProcessingWindowOpen(date = todayIST()) {
   }
 }
 
+function maskLineSnapshot<T extends { snapshot: Record<string, any> | null }>(l: T) {
+  const snap = l.snapshot || {};
+  return {
+    ...l,
+    snapshot: {
+      ...snap,
+      pan: mask(snap.pan || ''),
+      uan: mask(snap.uan || ''),
+      bankAccount: mask(snap.bankAccount || ''),
+      esic: mask(snap.esic || ''),
+    },
+  };
+}
+
 /** GET /api/v1/payroll/runs */
 export const getRuns: RequestHandler = async (_req, res) => {
+  const db = getDb();
   const today = todayIST();
+  const runs = await db
+    .select()
+    .from(payrollRuns)
+    .where(eq(payrollRuns.kind, 'Regular'))
+    .orderBy(desc(payrollRuns.period))
+    .limit(60);
   res.json({
-    items: await PayrollRun.find({ kind: 'Regular' }, { ruleSnapshot: 0 }).sort({ period: -1 }).limit(60).lean(),
+    items: runs.map((r) => {
+      const { ruleSnapshot: _rs, ...rest } = r;
+      return withId(rest);
+    }),
     processingWindow: { open: isPayrollProcessingWindowOpen(today), today },
   });
 };
@@ -52,19 +97,24 @@ export const postRuns: RequestHandler = async (req, res) => {
 
 /** GET /api/v1/payroll/runs/:id */
 export const getRunsById: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
-  let run = await PayrollRun.findById(id).lean();
+  let [run] = await db.select().from(payrollRuns).where(eq(payrollRuns.id, id)).limit(1);
   if (!run) throw notFound('Payroll run');
   const windowOpen = isPayrollProcessingWindowOpen();
   if (run.status === 'Draft' && windowOpen) {
     await calculateRun(req, run.period);
-    run = (await PayrollRun.findById(id).lean()) || run;
+    run = (await db.select().from(payrollRuns).where(eq(payrollRuns.id, id)).limit(1))[0] || run;
   }
-  const lines = await PayrollLine.find({ runId: run._id }).sort({ 'snapshot.code': 1 }).lean();
+  const lines = await db
+    .select()
+    .from(payrollLines)
+    .where(eq(payrollLines.runId, run.id))
+    .orderBy(sql`${payrollLines.snapshot}->>'code' ASC`);
   res.json({
-    run,
+    run: withId(run),
     processingWindow: { open: windowOpen, today: todayIST() },
-    lines: lines.map((l) => ({ ...l, snapshot: { ...(l.snapshot as any), pan: mask((l.snapshot as any)?.pan), uan: mask((l.snapshot as any)?.uan), bankAccount: mask((l.snapshot as any)?.bankAccount), esic: mask((l.snapshot as any)?.esic) } })),
+    lines: lines.map((l) => maskLineSnapshot(withId(l))),
   });
 };
 
@@ -73,7 +123,8 @@ export const getRunsById: RequestHandler = async (req, res) => {
  */
 export const postRunsByIdRecalculate: RequestHandler = async (req, res) => {
   assertPayrollProcessingWindowOpen();
-  const run = await PayrollRun.findById(parse(objectId, req.params.id)).lean();
+  const db = getDb();
+  const [run] = await db.select({ period: payrollRuns.period }).from(payrollRuns).where(eq(payrollRuns.id, parse(objectId, req.params.id))).limit(1);
   if (!run) throw notFound('Payroll run');
   res.json(await calculateRun(req, run.period));
 };
@@ -86,12 +137,15 @@ export const postRunsByIdLock: RequestHandler = async (req, res) => {
 
 /** DELETE /api/v1/payroll/runs/:id */
 export const deleteRunsById: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
-  const run = await PayrollRun.findOneAndDelete({ _id: id, status: 'Draft' }).lean();
+  const [run] = await db
+    .delete(payrollRuns)
+    .where(and(eq(payrollRuns.id, id), eq(payrollRuns.status, 'Draft')))
+    .returning();
   if (!run) throw conflict('Only draft runs can be discarded.');
-  await PayrollLine.deleteMany({ runId: id, status: 'Draft' });
-  const { Expense } = await import('../models/index.js');
-  await Expense.updateMany({ reservedByRunId: id }, { reservedByRunId: null });
+  await db.delete(payrollLines).where(and(eq(payrollLines.runId, id), eq(payrollLines.status, 'Draft')));
+  await db.update(expenses).set({ reservedByRunId: null, updatedAt: new Date() }).where(eq(expenses.reservedByRunId, id));
   await audit(req, 'Payroll draft discarded', 'PayrollRun', id, { period: run.period });
   res.json({ ok: true });
 };
@@ -99,23 +153,61 @@ export const deleteRunsById: RequestHandler = async (req, res) => {
 // ---- Adjustments (the only way to correct locked payroll) ----
 /** GET /api/v1/payroll/adjustments */
 export const getAdjustments: RequestHandler = async (_req, res) => {
-  res.json({ items: await PayrollAdjustment.find().sort({ createdAt: -1 }).limit(300).populate('employeeId', 'code name').lean() });
+  const db = getDb();
+  const rows = await db
+    .select({
+      adj: payrollAdjustments,
+      emp: { id: employees.id, code: employees.code, name: employees.name },
+    })
+    .from(payrollAdjustments)
+    .leftJoin(employees, eq(payrollAdjustments.employeeId, employees.id))
+    .orderBy(desc(payrollAdjustments.createdAt))
+    .limit(300);
+  res.json({
+    items: rows.map(({ adj, emp }) => ({
+      ...withId(adj),
+      employeeId: emp ? { id: emp.id, _id: emp.id, code: emp.code, name: emp.name } : adj.employeeId,
+    })),
+  });
 };
 
 /** POST /api/v1/payroll/adjustments */
 export const postAdjustments: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const b = parse(z.object({ employeeId: objectId, sourcePeriod: monthStr, amount: z.coerce.number().finite().refine((n) => n !== 0, 'Amount cannot be zero.'), reason: reqStr(300) }), req.body);
+  const db = getDb();
+  const b = parse(
+    z.object({
+      employeeId: objectId,
+      sourcePeriod: monthStr,
+      amount: z.coerce.number().finite().refine((n) => n !== 0, 'Amount cannot be zero.'),
+      reason: reqStr(300),
+    }),
+    req.body,
+  );
   if (isSelf(c, b.employeeId)) throw badRequest('You cannot create a payroll adjustment for yourself.');
-  const locked = await PayrollRun.findOne({ period: b.sourcePeriod, status: 'Locked' }).lean();
+  const [locked] = await db
+    .select({ id: payrollRuns.id })
+    .from(payrollRuns)
+    .where(and(eq(payrollRuns.period, b.sourcePeriod), eq(payrollRuns.status, 'Locked')))
+    .limit(1);
   if (!locked) throw badRequest('Adjustments correct locked periods. That period is not locked; recalculate it instead.');
-  const a = await PayrollAdjustment.create({ employeeId: b.employeeId, sourcePeriod: b.sourcePeriod, amountPaise: Math.round(b.amount * 100), reason: b.reason, createdBy: c.userId });
-  await audit(req, 'Payroll adjustment created', 'PayrollAdjustment', a._id, { sourcePeriod: b.sourcePeriod, amountPaise: a.amountPaise });
-  res.status(201).json(a.toObject());
+  const [a] = await db
+    .insert(payrollAdjustments)
+    .values({
+      employeeId: b.employeeId,
+      sourcePeriod: b.sourcePeriod,
+      amountPaise: Math.round(b.amount * 100),
+      reason: b.reason,
+      createdBy: c.userId,
+    })
+    .returning();
+  await audit(req, 'Payroll adjustment created', 'PayrollAdjustment', a.id, { sourcePeriod: b.sourcePeriod, amountPaise: a.amountPaise });
+  res.status(201).json(withId(a));
 };
 
 /** PATCH /api/v1/payroll/adjustments/:id */
 export const patchAdjustmentsById: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
   const b = parse(
     z.object({
@@ -126,65 +218,103 @@ export const patchAdjustmentsById: RequestHandler = async (req, res) => {
     }),
     req.body,
   );
-  const existing = await PayrollAdjustment.findById(id);
+  const [existing] = await db.select().from(payrollAdjustments).where(eq(payrollAdjustments.id, id)).limit(1);
   if (!existing) throw notFound('Adjustment');
   if (existing.status === 'Applied') throw conflict('Applied adjustments are locked in payroll and cannot be edited.');
+  const patch: Partial<typeof payrollAdjustments.$inferInsert> = { updatedAt: new Date() };
   if (b.sourcePeriod !== undefined) {
-    const locked = await PayrollRun.findOne({ period: b.sourcePeriod, status: 'Locked' }).lean();
+    const [locked] = await db
+      .select({ id: payrollRuns.id })
+      .from(payrollRuns)
+      .where(and(eq(payrollRuns.period, b.sourcePeriod), eq(payrollRuns.status, 'Locked')))
+      .limit(1);
     if (!locked) throw badRequest('Adjustments correct locked periods. That period is not locked; recalculate it instead.');
-    existing.sourcePeriod = b.sourcePeriod;
+    patch.sourcePeriod = b.sourcePeriod;
   }
-  if (b.amount !== undefined) existing.amountPaise = Math.round(b.amount * 100);
-  if (b.reason !== undefined) existing.reason = b.reason;
-  if (b.status !== undefined) existing.status = b.status;
-  await existing.save();
-  await audit(req, 'Payroll adjustment updated', 'PayrollAdjustment', id, { sourcePeriod: existing.sourcePeriod, amountPaise: existing.amountPaise, status: existing.status });
-  res.json(existing.toObject());
+  if (b.amount !== undefined) patch.amountPaise = Math.round(b.amount * 100);
+  if (b.reason !== undefined) patch.reason = b.reason;
+  if (b.status !== undefined) patch.status = b.status;
+
+  const [updated] = await db.update(payrollAdjustments).set(patch).where(eq(payrollAdjustments.id, id)).returning();
+  await audit(req, 'Payroll adjustment updated', 'PayrollAdjustment', id, {
+    sourcePeriod: updated.sourcePeriod,
+    amountPaise: updated.amountPaise,
+    status: updated.status,
+  });
+  res.json(withId(updated));
 };
 
 /** POST /api/v1/payroll/adjustments/:id/cancel */
 export const postAdjustmentsByIdCancel: RequestHandler = async (req, res) => {
-  const a = await PayrollAdjustment.findOneAndUpdate({ _id: parse(objectId, req.params.id), status: 'Pending' }, { status: 'Cancelled' }, { returnDocument: 'after' });
+  const db = getDb();
+  const id = parse(objectId, req.params.id);
+  const [a] = await db
+    .update(payrollAdjustments)
+    .set({ status: 'Cancelled', updatedAt: new Date() })
+    .where(and(eq(payrollAdjustments.id, id), eq(payrollAdjustments.status, 'Pending')))
+    .returning();
   if (!a) throw conflict('Only pending adjustments can be cancelled.');
-  await audit(req, 'Payroll adjustment cancelled', 'PayrollAdjustment', a._id, {});
-  res.json(a.toObject());
+  await audit(req, 'Payroll adjustment cancelled', 'PayrollAdjustment', a.id, {});
+  res.json(withId(a));
 };
 
 /** DELETE /api/v1/payroll/adjustments/:id */
 export const deleteAdjustmentsById: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
-  const a = await PayrollAdjustment.findOneAndDelete({ _id: id, status: 'Cancelled' }).lean();
+  const [a] = await db
+    .delete(payrollAdjustments)
+    .where(and(eq(payrollAdjustments.id, id), eq(payrollAdjustments.status, 'Cancelled')))
+    .returning();
   if (!a) throw conflict('Only cancelled adjustments can be deleted. Cancel a pending adjustment first.');
-  await audit(req, 'Payroll adjustment deleted', 'PayrollAdjustment', id, { employeeId: a.employeeId, sourcePeriod: a.sourcePeriod, amountPaise: a.amountPaise });
-  res.json({ ok: true, id: String(id) });
+  await audit(req, 'Payroll adjustment deleted', 'PayrollAdjustment', id, {
+    employeeId: a.employeeId,
+    sourcePeriod: a.sourcePeriod,
+    amountPaise: a.amountPaise,
+  });
+  res.json({ ok: true, id });
 };
 
 // ---- Payslips: employees see only their own locked lines ----
 /** GET /api/v1/payroll/payslips */
 export const getPayslips: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const lines = await PayrollLine.find(
-    { employeeId: c.employeeId, status: { $in: ['Locked', 'Paid'] } },
-    { period: 1, kind: 1, runCode: 1, title: 1, paymentType: 1, paymentDate: 1, paymentRef: 1, grossPaise: 1, netPaise: 1, paidDays: 1 },
-  )
-    .sort({ period: -1, createdAt: -1 })
-    .lean();
-  res.json({ items: lines });
+  const db = getDb();
+  if (!c.employeeId) return res.json({ items: [] });
+  const lines = await db
+    .select({
+      id: payrollLines.id,
+      period: payrollLines.period,
+      kind: payrollLines.kind,
+      runCode: payrollLines.runCode,
+      title: payrollLines.title,
+      paymentType: payrollLines.paymentType,
+      paymentDate: payrollLines.paymentDate,
+      paymentRef: payrollLines.paymentRef,
+      grossPaise: payrollLines.grossPaise,
+      netPaise: payrollLines.netPaise,
+      paidDays: payrollLines.paidDays,
+    })
+    .from(payrollLines)
+    .where(and(eq(payrollLines.employeeId, c.employeeId), inArray(payrollLines.status, ['Locked', 'Paid'])))
+    .orderBy(desc(payrollLines.period), desc(payrollLines.createdAt));
+  res.json({ items: lines.map((l) => withId(l)) });
 };
 
 /** GET /api/v1/payroll/payslips/:lineId */
 export const getPayslipsByLineId: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const l = await PayrollLine.findById(parse(objectId, req.params.lineId)).lean();
+  const db = getDb();
+  const [l] = await db.select().from(payrollLines).where(eq(payrollLines.id, parse(objectId, req.params.lineId))).limit(1);
   if (!l || !['Locked', 'Paid'].includes(l.status) || (!isHR(c) && !isSelf(c, l.employeeId))) throw notFound('Payslip');
-  const snap = l.snapshot as any;
-  await audit(req, 'Payslip viewed', 'PayrollLine', l._id, { period: l.period, kind: l.kind || 'Regular' });
-  res.json({ ...l, snapshot: { ...snap, pan: mask(snap.pan), uan: mask(snap.uan), bankAccount: mask(snap.bankAccount), esic: mask(snap.esic) } });
+  await audit(req, 'Payslip viewed', 'PayrollLine', l.id, { period: l.period, kind: l.kind || 'Regular' });
+  res.json(maskLineSnapshot(withId(l)));
 };
 
 // ---- Off-cycle & Supplemental Payroll ----
 /** GET /api/v1/payroll/special */
 export const getSpecialRuns: RequestHandler = async (req, res) => {
+  const db = getDb();
   const q = parse(
     z.object({
       kind: z.enum(['Off-cycle', 'Supplemental']).optional(),
@@ -195,39 +325,75 @@ export const getSpecialRuns: RequestHandler = async (req, res) => {
     }),
     req.query,
   );
-  const f: any = { kind: q.kind ? q.kind : { $in: ['Off-cycle', 'Supplemental'] } };
-  if (q.status) f.status = q.status;
-  if (q.period) f.period = q.period;
-  if (q.paymentType) f.paymentType = q.paymentType;
+  const kindFilter = q.kind ? eq(payrollRuns.kind, q.kind) : inArray(payrollRuns.kind, ['Off-cycle', 'Supplemental']);
+  const conds: SQL[] = [kindFilter];
+  if (q.status) conds.push(eq(payrollRuns.status, q.status));
+  if (q.period) conds.push(eq(payrollRuns.period, q.period));
+  if (q.paymentType) conds.push(eq(payrollRuns.paymentType, q.paymentType));
 
-  const runs = await PayrollRun.find(f, { ruleSnapshot: 0 }).sort({ createdAt: -1 }).limit(120).lean();
-  const runIds = runs.map((r) => r._id);
-  const lines = await PayrollLine.find({ runId: { $in: runIds } }, { runId: 1, employeeId: 1, snapshot: 1, grossPaise: 1, totalDeductionsPaise: 1, netPaise: 1, outstandingBalancePaise: 1 }).lean();
+  const runs = await db
+    .select()
+    .from(payrollRuns)
+    .where(and(...conds))
+    .orderBy(desc(payrollRuns.createdAt))
+    .limit(120);
+  const runIds = runs.map((r) => r.id);
+  const [lines, histRows] = await Promise.all([
+    runIds.length
+      ? db
+          .select({
+            runId: payrollLines.runId,
+            employeeId: payrollLines.employeeId,
+            snapshot: payrollLines.snapshot,
+            grossPaise: payrollLines.grossPaise,
+            totalDeductionsPaise: payrollLines.totalDeductionsPaise,
+            netPaise: payrollLines.netPaise,
+            outstandingBalancePaise: payrollLines.outstandingBalancePaise,
+          })
+          .from(payrollLines)
+          .where(inArray(payrollLines.runId, runIds))
+      : [],
+    runIds.length
+      ? db
+          .select()
+          .from(payrollRunApprovalHistory)
+          .where(inArray(payrollRunApprovalHistory.runId, runIds))
+          .orderBy(asc(payrollRunApprovalHistory.at))
+      : [],
+  ]);
 
-  const linesByRun = new Map<string, any[]>();
+  const linesByRun = new Map<string, typeof lines>();
   for (const l of lines) {
-    const k = String(l.runId);
-    if (!linesByRun.has(k)) linesByRun.set(k, []);
-    linesByRun.get(k)!.push(l);
+    const list = linesByRun.get(l.runId) || [];
+    list.push(l);
+    linesByRun.set(l.runId, list);
+  }
+  const histByRun = new Map<string, any[]>();
+  for (const h of histRows) {
+    const list = histByRun.get(h.runId) || [];
+    list.push({ ...withId(h), by: h.byUserId });
+    histByRun.set(h.runId, list);
   }
 
-  let items = runs.map((r: any) => {
-    const rLines = linesByRun.get(String(r._id)) || [];
+  let items = runs.map((r) => {
+    const { ruleSnapshot: _rs, ...rest } = r;
+    const rLines = linesByRun.get(r.id) || [];
     const first = rLines[0]?.snapshot as any;
-    const employeeLabel =
-      rLines.length > 1
-        ? `${rLines.length} employees`
-        : first
-          ? `${first.name} (${first.code})`
-          : '—';
+    const employeeLabel = rLines.length > 1 ? `${rLines.length} employees` : first ? `${first.name} (${first.code})` : '—';
     const deptLabel = rLines.length > 1 ? 'Multiple' : first?.dept || '—';
-    return { ...r, employeeLabel, deptLabel, employeeCount: rLines.length };
+    return {
+      ...withId(rest),
+      approvalHistory: histByRun.get(r.id) || [],
+      employeeLabel,
+      deptLabel,
+      employeeCount: rLines.length,
+    };
   });
 
   if (q.q?.trim()) {
     const term = q.q.trim().toLowerCase();
     items = items.filter(
-      (it: any) =>
+      (it) =>
         String(it.runCode || '').toLowerCase().includes(term) ||
         String(it.title || '').toLowerCase().includes(term) ||
         String(it.employeeLabel || '').toLowerCase().includes(term) ||
@@ -235,16 +401,19 @@ export const getSpecialRuns: RequestHandler = async (req, res) => {
     );
   }
 
-  const allSameKind = await PayrollRun.find({ kind: q.kind ? q.kind : { $in: ['Off-cycle', 'Supplemental'] } }, { status: 1, totals: 1 }).lean();
+  const allSameKind = await db
+    .select({ status: payrollRuns.status, totals: payrollRuns.totals })
+    .from(payrollRuns)
+    .where(kindFilter);
   const summary = {
     totalRuns: allSameKind.length,
-    totalEmployees: allSameKind.reduce((s, x: any) => s + (x.totals?.employees || 0), 0),
-    totalGrossPaise: allSameKind.reduce((s, x: any) => s + (x.totals?.gross || 0), 0),
-    pendingApproval: allSameKind.filter((x: any) => x.status === 'Pending Approval').length,
-    approved: allSameKind.filter((x: any) => x.status === 'Approved').length,
-    processing: allSameKind.filter((x: any) => x.status === 'Processing').length,
-    paid: allSameKind.filter((x: any) => x.status === 'Paid').length,
-    failed: allSameKind.filter((x: any) => x.status === 'Failed').length,
+    totalEmployees: allSameKind.reduce((s, x) => s + ((x.totals as any)?.employees || 0), 0),
+    totalGrossPaise: allSameKind.reduce((s, x) => s + ((x.totals as any)?.gross || 0), 0),
+    pendingApproval: allSameKind.filter((x) => x.status === 'Pending Approval').length,
+    approved: allSameKind.filter((x) => x.status === 'Approved').length,
+    processing: allSameKind.filter((x) => x.status === 'Processing').length,
+    paid: allSameKind.filter((x) => x.status === 'Paid').length,
+    failed: allSameKind.filter((x) => x.status === 'Failed').length,
   };
 
   res.json({ items, summary, offcycleTypes: OFFCYCLE_TYPES, supplementalTypes: SUPPLEMENTAL_TYPES });
@@ -252,22 +421,29 @@ export const getSpecialRuns: RequestHandler = async (req, res) => {
 
 /** GET /api/v1/payroll/special/:id */
 export const getSpecialRunById: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
-  const run = await PayrollRun.findOne({ _id: id, kind: { $in: ['Off-cycle', 'Supplemental'] } }).lean();
+  const [run] = await db
+    .select()
+    .from(payrollRuns)
+    .where(and(eq(payrollRuns.id, id), inArray(payrollRuns.kind, ['Off-cycle', 'Supplemental'])))
+    .limit(1);
   if (!run) throw notFound('Payroll run');
-  const lines = await PayrollLine.find({ runId: run._id }).sort({ 'snapshot.code': 1 }).lean();
+  const [lines, hist] = await Promise.all([
+    db
+      .select()
+      .from(payrollLines)
+      .where(eq(payrollLines.runId, run.id))
+      .orderBy(sql`${payrollLines.snapshot}->>'code' ASC`),
+    db
+      .select()
+      .from(payrollRunApprovalHistory)
+      .where(eq(payrollRunApprovalHistory.runId, run.id))
+      .orderBy(asc(payrollRunApprovalHistory.at)),
+  ]);
   res.json({
-    run,
-    lines: lines.map((l) => ({
-      ...l,
-      snapshot: {
-        ...(l.snapshot as any),
-        pan: mask((l.snapshot as any)?.pan),
-        uan: mask((l.snapshot as any)?.uan),
-        bankAccount: mask((l.snapshot as any)?.bankAccount),
-        esic: mask((l.snapshot as any)?.esic),
-      },
-    })),
+    run: { ...withId(run), approvalHistory: hist.map((h) => ({ ...withId(h), by: h.byUserId })) },
+    lines: lines.map((l) => maskLineSnapshot(withId(l))),
   });
 };
 
@@ -436,24 +612,41 @@ export const deleteSpecialRun: RequestHandler = async (req, res) => {
 
 /** GET /api/v1/payroll/history */
 export const getPayrollHistory: RequestHandler = async (req, res) => {
+  const db = getDb();
   const q = parse(z.object({ kind: str(30).optional(), period: str(10).optional() }), req.query);
-  const f: any = { status: { $in: ['Locked', 'Paid', 'Approved', 'Processing', 'Pending Approval', 'Rejected', 'Failed'] } };
-  if (q.kind) f.kind = q.kind;
-  if (q.period) f.period = q.period;
-  const items = await PayrollRun.find(f, { ruleSnapshot: 0 }).sort({ createdAt: -1 }).limit(200).lean();
-  res.json({ items });
+  const conds: SQL[] = [inArray(payrollRuns.status, ['Locked', 'Paid', 'Approved', 'Processing', 'Pending Approval', 'Rejected', 'Failed'])];
+  if (q.kind) conds.push(eq(payrollRuns.kind, q.kind));
+  if (q.period) conds.push(eq(payrollRuns.period, q.period));
+  const items = await db
+    .select()
+    .from(payrollRuns)
+    .where(and(...conds))
+    .orderBy(desc(payrollRuns.createdAt))
+    .limit(200);
+  res.json({
+    items: items.map((r) => {
+      const { ruleSnapshot: _rs, ...rest } = r;
+      return withId(rest);
+    }),
+  });
 };
 
 // ---- Statutory rule sets (effective-dated) ----
 /** GET /api/v1/payroll/rules */
 export const getRules: RequestHandler = async (_req, res) => {
-  const [sets, activeEmployeeCount, current] = await Promise.all([
-    StatutoryRuleSet.find().sort({ effectiveFrom: -1 }).lean(),
-    Employee.countDocuments({ status: { $ne: 'Exited' } }),
+  const db = getDb();
+  const [sets, activeCountRows, current] = await Promise.all([
+    db.select().from(statutoryRuleSets).orderBy(desc(statutoryRuleSets.effectiveFrom)),
+    db.select({ count: sql<number>`count(*)::int` }).from(employees).where(ne(employees.status, 'Exited')),
     rulesFor(todayIST()),
   ]);
+  const activeEmployeeCount = activeCountRows[0]?.count ?? 0;
   res.json({
-    items: sets,
+    items: sets.map((s) => ({
+      ...withId(s),
+      effectiveFrom: fromDbDate(s.effectiveFrom),
+      effectiveTo: fromDbDate(s.effectiveTo),
+    })),
     defaults: { rules: DEFAULT_RULES, ruleMeta: DEFAULT_RULE_META, source: DEFAULT_RULES_SOURCE },
     current,
     thresholdStatus: {
@@ -484,27 +677,36 @@ const ruleMetaItemSchema = z.object({
 /** POST /api/v1/payroll/rules */
 export const postRules: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const b = parse(
     z.object({
       effectiveFrom: dateStr,
       effectiveTo: z.union([z.literal(''), dateStr]).optional(),
       rules: z.record(z.string(), z.any()),
-      ruleMeta: z.object({
-        pf: ruleMetaItemSchema,
-        esi: ruleMetaItemSchema,
-        pt: ruleMetaItemSchema,
-        tds: ruleMetaItemSchema,
-      }).optional(),
+      ruleMeta: z
+        .object({
+          pf: ruleMetaItemSchema,
+          esi: ruleMetaItemSchema,
+          pt: ruleMetaItemSchema,
+          tds: ruleMetaItemSchema,
+        })
+        .optional(),
       source: reqStr(500),
       notes: str(2000).optional(),
       verified: z.boolean().default(false),
     }),
     req.body,
   );
-  const lockedAfter = await PayrollRun.findOne({ status: 'Locked', period: { $gte: b.effectiveFrom.slice(0, 7) } }).lean();
+  const [lockedAfter] = await db
+    .select({ period: payrollRuns.period })
+    .from(payrollRuns)
+    .where(and(eq(payrollRuns.status, 'Locked'), gte(payrollRuns.period, b.effectiveFrom.slice(0, 7))))
+    .limit(1);
   if (lockedAfter) throw badRequest(`Payroll ${lockedAfter.period} is already locked; new rules must take effect after it.`);
   const merged = { ...DEFAULT_RULES, ...(b.rules as any) };
-  for (const k of ['pf', 'esi', 'pt', 'tds', 'gratuity', 'filing']) if (typeof merged[k] !== 'object') throw badRequest(`Rule section "${k}" is missing.`);
+  for (const k of ['pf', 'esi', 'pt', 'tds', 'gratuity', 'filing']) {
+    if (typeof merged[k] !== 'object') throw badRequest(`Rule section "${k}" is missing.`);
+  }
 
   const mergedMeta: RuleMetaMap = b.ruleMeta ? ({ ...DEFAULT_RULE_META, ...b.ruleMeta } as RuleMetaMap) : { ...DEFAULT_RULE_META };
   const nowIso = new Date().toISOString().slice(0, 10);
@@ -530,18 +732,21 @@ export const postRules: RequestHandler = async (req, res) => {
   }
 
   const overallVerified = evaluateOverallVerification(mergedMeta);
-  const r = await StatutoryRuleSet.create({
-    effectiveFrom: b.effectiveFrom,
-    effectiveTo: b.effectiveTo || '',
-    source: b.source,
-    notes: b.notes || '',
-    rules: merged,
-    ruleMeta: mergedMeta,
-    verified: overallVerified,
-    createdBy: c.userId,
-  });
-  await audit(req, 'Statutory rules added', 'StatutoryRuleSet', r._id, { effectiveFrom: b.effectiveFrom, verified: overallVerified });
-  res.status(201).json(r.toObject());
+  const [r] = await db
+    .insert(statutoryRuleSets)
+    .values({
+      effectiveFrom: b.effectiveFrom,
+      effectiveTo: b.effectiveTo || null,
+      source: b.source,
+      notes: b.notes || '',
+      rules: merged,
+      ruleMeta: mergedMeta,
+      verified: overallVerified,
+      createdBy: c.userId,
+    })
+    .returning();
+  await audit(req, 'Statutory rules added', 'StatutoryRuleSet', r.id, { effectiveFrom: b.effectiveFrom, verified: overallVerified });
+  res.status(201).json({ ...withId(r), effectiveFrom: fromDbDate(r.effectiveFrom), effectiveTo: fromDbDate(r.effectiveTo) });
 };
 
 // ---- Compliance (reads locked payroll only) ----
@@ -561,60 +766,189 @@ function dueList(period: string, filing: any) {
 
 /** GET /api/v1/payroll/compliance */
 export const getCompliance: RequestHandler = async (req, res) => {
+  const db = getDb();
   const q = parse(z.object({ period: monthStr }), req.query);
-  const run = await PayrollRun.findOne({ period: q.period, kind: 'Regular' }).lean();
+  const [run] = await db
+    .select()
+    .from(payrollRuns)
+    .where(and(eq(payrollRuns.period, q.period), eq(payrollRuns.kind, 'Regular')))
+    .limit(1);
   const rules = await rulesFor(monthEnd(q.period));
-  const filings = await ComplianceFiling.find({ period: q.period }).lean();
+  const filings = await db.select().from(complianceFilings).where(eq(complianceFilings.period, q.period));
   const calendar = dueList(q.period, rules.rules.filing).map((d) => {
     const f = filings.find((x) => x.kind === d.kind);
-    return { ...d, status: f?.status || 'Pending', reference: f?.reference || '', filedOn: f?.filedOn || '', overdue: !f?.status || f.status !== 'Filed' ? d.dueDate < todayIST() : false };
+    return {
+      ...d,
+      status: f?.status || 'Pending',
+      reference: f?.reference || '',
+      filedOn: fromDbDate(f?.filedOn),
+      overdue: !f?.status || f.status !== 'Filed' ? d.dueDate < todayIST() : false,
+    };
   });
-  if (!run || run.status !== 'Locked') return res.json({ period: q.period, locked: false, calendar, rules: { verified: rules.verified, source: rules.source, effectiveFrom: rules.effectiveFrom }, message: 'Compliance reports use locked payroll only. Lock this period first.' });
-  const lines = await PayrollLine.find({ runId: run._id }).lean();
-  const emps = await Employee.find({ _id: { $in: lines.map((l) => l.employeeId) } }, { status: 1 }).lean();
-  const pf = lines.filter((l: any) => l.deductions.pf > 0).map((l: any) => ({ code: l.snapshot.code, name: l.snapshot.name, uan: l.snapshot.uan, pfWage: l.employer.pfWage, employee: l.deductions.pf, eps: l.employer.eps, epf: l.employer.epf }));
-  const esi = lines.filter((l: any) => l.deductions.esi > 0 || l.employer.esi > 0).map((l: any) => ({ code: l.snapshot.code, name: l.snapshot.name, esic: l.snapshot.esic, gross: l.grossPaise, paidDays: l.paidDays, employee: l.deductions.esi, employer: l.employer.esi }));
+  if (!run || run.status !== 'Locked') {
+    return res.json({
+      period: q.period,
+      locked: false,
+      calendar,
+      rules: { verified: rules.verified, source: rules.source, effectiveFrom: rules.effectiveFrom },
+      message: 'Compliance reports use locked payroll only. Lock this period first.',
+    });
+  }
+  const lines = await db.select().from(payrollLines).where(eq(payrollLines.runId, run.id));
+  const pf = lines
+    .filter((l: any) => l.deductions?.pf > 0)
+    .map((l: any) => ({
+      code: l.snapshot.code,
+      name: l.snapshot.name,
+      uan: l.snapshot.uan,
+      pfWage: l.employer.pfWage,
+      employee: l.deductions.pf,
+      eps: l.employer.eps,
+      epf: l.employer.epf,
+    }));
+  const esi = lines
+    .filter((l: any) => l.deductions?.esi > 0 || l.employer?.esi > 0)
+    .map((l: any) => ({
+      code: l.snapshot.code,
+      name: l.snapshot.name,
+      esic: l.snapshot.esic,
+      gross: l.grossPaise,
+      paidDays: l.paidDays,
+      employee: l.deductions.esi,
+      employer: l.employer.esi,
+    }));
   const ptByState: Record<string, { count: number; amount: number }> = {};
-  for (const l of lines as any[]) if (l.deductions.pt > 0) { const s = (ptByState[l.snapshot.state] ??= { count: 0, amount: 0 }); s.count++; s.amount += l.deductions.pt; }
-  const tds = lines.filter((l: any) => l.deductions.tds > 0).map((l: any) => ({ code: l.snapshot.code, name: l.snapshot.name, pan: l.snapshot.pan, gross: l.grossPaise, tds: l.deductions.tds }));
+  for (const l of lines as any[]) {
+    if (l.deductions?.pt > 0) {
+      const s = (ptByState[l.snapshot.state] ??= { count: 0, amount: 0 });
+      s.count++;
+      s.amount += l.deductions.pt;
+    }
+  }
+  const tds = lines
+    .filter((l: any) => l.deductions?.tds > 0)
+    .map((l: any) => ({ code: l.snapshot.code, name: l.snapshot.name, pan: l.snapshot.pan, gross: l.grossPaise, tds: l.deductions.tds }));
   const checks: { code: string; name: string; issue: string }[] = [];
-  for (const l of lines as any[]) for (const w of l.warnings || []) if (!w.includes('attendance')) checks.push({ code: l.snapshot.code, name: l.snapshot.name, issue: w });
-  void emps;
-  res.json({ period: q.period, locked: true, calendar, totals: run.totals, pf, esi, pt: ptByState, tds, checks, rules: { verified: rules.verified, source: rules.source, effectiveFrom: rules.effectiveFrom } });
+  for (const l of lines as any[]) {
+    for (const w of l.warnings || []) {
+      if (!w.includes('attendance')) checks.push({ code: l.snapshot.code, name: l.snapshot.name, issue: w });
+    }
+  }
+  res.json({
+    period: q.period,
+    locked: true,
+    calendar,
+    totals: run.totals,
+    pf,
+    esi,
+    pt: ptByState,
+    tds,
+    checks,
+    rules: { verified: rules.verified, source: rules.source, effectiveFrom: rules.effectiveFrom },
+  });
 };
 
 /** POST /api/v1/payroll/compliance/:period/:kind/filed */
 export const postComplianceByPeriodByKindFiled: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const period = parse(monthStr, req.params.period);
   const kind = parse(z.enum(['pf', 'esi', 'tds', 'pt', '24q']), req.params.kind);
   const b = parse(z.object({ reference: reqStr(100), filedOn: dateStr }), req.body);
-  const run = await PayrollRun.findOne({ period, status: 'Locked' }).lean();
+  const [run] = await db
+    .select({ id: payrollRuns.id })
+    .from(payrollRuns)
+    .where(and(eq(payrollRuns.period, period), eq(payrollRuns.status, 'Locked')))
+    .limit(1);
   if (!run) throw badRequest('Lock payroll for this period before recording filings.');
   if (b.filedOn > todayIST()) throw badRequest('Filing date cannot be in the future.');
-  const f = await ComplianceFiling.findOneAndUpdate({ period, kind }, { status: 'Filed', reference: b.reference, filedOn: b.filedOn, byUserId: c.userId }, { upsert: true, returnDocument: 'after' });
-  await audit(req, 'Statutory filing recorded', 'ComplianceFiling', f._id, { period, kind, filedOn: b.filedOn });
-  res.json({ ...f.toObject(), note: 'Recorded in DNAsset HRMS only. No filing or payment was submitted to any government portal.' });
+  const now = new Date();
+  const [f] = await db
+    .insert(complianceFilings)
+    .values({ period, kind, status: 'Filed', reference: b.reference, filedOn: b.filedOn, byUserId: c.userId })
+    .onConflictDoUpdate({
+      target: [complianceFilings.period, complianceFilings.kind],
+      set: { status: 'Filed', reference: b.reference, filedOn: b.filedOn, byUserId: c.userId, updatedAt: now },
+    })
+    .returning();
+  await audit(req, 'Statutory filing recorded', 'ComplianceFiling', f.id, { period, kind, filedOn: b.filedOn });
+  res.json({ ...withId(f), filedOn: fromDbDate(f.filedOn), note: 'Recorded in DNAsset HRMS only. No filing or payment was submitted to any government portal.' });
 };
 
 /** CSV exports from locked payroll (HR only). Full identifiers are needed by the portals and are audited.
  * GET /api/v1/payroll/compliance/:period/export/:kind
  */
 export const getComplianceByPeriodExportByKind: RequestHandler = async (req, res) => {
+  const db = getDb();
   const period = parse(monthStr, req.params.period);
   const kind = parse(z.enum(['pf', 'esi', 'tds', 'register']), req.params.kind);
-  const run = await PayrollRun.findOne({ period, status: 'Locked' }).lean();
+  const [run] = await db
+    .select({ id: payrollRuns.id })
+    .from(payrollRuns)
+    .where(and(eq(payrollRuns.period, period), eq(payrollRuns.status, 'Locked')))
+    .limit(1);
   if (!run) throw badRequest('Exports are available for locked payroll only.');
-  const lines = (await PayrollLine.find({ runId: run._id }).sort({ 'snapshot.code': 1 }).lean()) as any[];
+  const lines = (await db
+    .select()
+    .from(payrollLines)
+    .where(eq(payrollLines.runId, run.id))
+    .orderBy(sql`${payrollLines.snapshot}->>'code' ASC`)) as any[];
   const r = (p: number) => (p / 100).toFixed(2);
   let rows: (string | number)[][] = [];
-  if (kind === 'pf') rows = [['Employee code', 'Name', 'UAN', 'EPF wages', 'EE share', 'EPS', 'ER EPF'], ...lines.filter((l) => l.deductions.pf > 0).map((l) => [l.snapshot.code, l.snapshot.name, l.snapshot.uan, r(l.employer.pfWage), r(l.deductions.pf), r(l.employer.eps), r(l.employer.epf)])];
-  if (kind === 'esi') rows = [['Employee code', 'Name', 'IP number', 'Paid days', 'Gross', 'EE', 'ER'], ...lines.filter((l) => l.deductions.esi > 0).map((l) => [l.snapshot.code, l.snapshot.name, l.snapshot.esic, l.paidDays, r(l.grossPaise), r(l.deductions.esi), r(l.employer.esi)])];
-  if (kind === 'tds') rows = [['Employee code', 'Name', 'PAN', 'Gross', 'TDS'], ...lines.filter((l) => l.deductions.tds > 0).map((l) => [l.snapshot.code, l.snapshot.name, l.snapshot.pan, r(l.grossPaise), r(l.deductions.tds)])];
-  if (kind === 'register') rows = [['Employee code', 'Name', 'Department', 'Paid days', 'LOP', 'Basic', 'HRA', 'Special', 'Gross', 'Reimbursement', 'Adjustment', 'PF', 'ESI', 'PT', 'TDS', 'Net'], ...lines.map((l) => [l.snapshot.code, l.snapshot.name, l.snapshot.dept, l.paidDays, l.lopDays, r(l.earnings.basic), r(l.earnings.hra), r(l.earnings.special), r(l.grossPaise), r(l.reimbursementPaise), r(l.earnings.adjustment || 0), r(l.deductions.pf), r(l.deductions.esi), r(l.deductions.pt), r(l.deductions.tds), r(l.netPaise)])];
-  const csv = rows.map((row) => row.map((v) => { const s = String(v ?? ''); const safe = /^[=+\-@]/.test(s) ? `'${s}` : s; return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe; }).join(',')).join('\r\n');
-  await audit(req, 'Compliance export downloaded', 'PayrollRun', run._id, { period, kind });
+  if (kind === 'pf') {
+    rows = [
+      ['Employee code', 'Name', 'UAN', 'EPF wages', 'EE share', 'EPS', 'ER EPF'],
+      ...lines.filter((l) => l.deductions.pf > 0).map((l) => [l.snapshot.code, l.snapshot.name, l.snapshot.uan, r(l.employer.pfWage), r(l.deductions.pf), r(l.employer.eps), r(l.employer.epf)]),
+    ];
+  }
+  if (kind === 'esi') {
+    rows = [
+      ['Employee code', 'Name', 'IP number', 'Paid days', 'Gross', 'EE', 'ER'],
+      ...lines.filter((l) => l.deductions.esi > 0).map((l) => [l.snapshot.code, l.snapshot.name, l.snapshot.esic, l.paidDays, r(l.grossPaise), r(l.deductions.esi), r(l.employer.esi)]),
+    ];
+  }
+  if (kind === 'tds') {
+    rows = [
+      ['Employee code', 'Name', 'PAN', 'Gross', 'TDS'],
+      ...lines.filter((l) => l.deductions.tds > 0).map((l) => [l.snapshot.code, l.snapshot.name, l.snapshot.pan, r(l.grossPaise), r(l.deductions.tds)]),
+    ];
+  }
+  if (kind === 'register') {
+    rows = [
+      ['Employee code', 'Name', 'Department', 'Paid days', 'LOP', 'Basic', 'HRA', 'Special', 'Gross', 'Reimbursement', 'Adjustment', 'PF', 'ESI', 'PT', 'TDS', 'Net'],
+      ...lines.map((l) => [
+        l.snapshot.code,
+        l.snapshot.name,
+        l.snapshot.dept,
+        l.paidDays,
+        l.lopDays,
+        r(l.earnings.basic),
+        r(l.earnings.hra),
+        r(l.earnings.special),
+        r(l.grossPaise),
+        r(l.reimbursementPaise),
+        r(l.earnings.adjustment || 0),
+        r(l.deductions.pf),
+        r(l.deductions.esi),
+        r(l.deductions.pt),
+        r(l.deductions.tds),
+        r(l.netPaise),
+      ]),
+    ];
+  }
+  const csv = rows
+    .map((row) =>
+      row
+        .map((v) => {
+          const s = String(v ?? '');
+          const safe = /^[=+\-@]/.test(s) ? `'${s}` : s;
+          return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+        })
+        .join(','),
+    )
+    .join('\r\n');
+  await audit(req, 'Compliance export downloaded', 'PayrollRun', run.id, { period, kind });
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="${kind}-${period}.csv"`);
-  res.send('﻿' + csv);
+  res.send('\uFEFF' + csv);
 };

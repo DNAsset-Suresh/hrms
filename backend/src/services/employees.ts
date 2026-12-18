@@ -1,38 +1,42 @@
 import type { Request } from 'express';
-import type { ClientSession, Types } from 'mongoose';
+import { and, eq } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
 import {
-  Appraisal,
-  Asset,
-  Attendance,
-  AttendanceCorrection,
-  BenefitEnrollment,
-  BenefitPlan,
-  Candidate,
-  Case,
-  Course,
-  Employee,
-  EmployeeDocument,
-  Enrollment,
-  Exit,
-  Expense,
-  Goal,
-  Leave,
-  Onboarding,
-  PayrollAdjustment,
-  PayrollLine,
-  Requisition,
-  SalaryRevision,
-  Session,
-  StoredFile,
-  User,
-  WorkLocation,
-} from '../models/index.js';
+  appraisals,
+  assets,
+  attendanceCorrections,
+  attendances,
+  benefitEnrollments,
+  benefitPlans,
+  candidates,
+  cases,
+  courses,
+  employeeDocuments,
+  employees,
+  enrollments,
+  exits,
+  expenses,
+  goals,
+  leaves,
+  onboardings,
+  onboardingTasks,
+  payrollAdjustments,
+  payrollLines,
+  requisitions,
+  salaryRevisions,
+  sessions,
+  storedFiles,
+  users,
+  workLocations,
+} from '../db/schema/index.js';
+import { toDbDate, withId } from '../db/serialize.js';
 import { nextCode } from './sequence.js';
 import { getSettings } from './settings.js';
 import { audit } from './audit.js';
 import { createInvite } from './auth.js';
 import { badRequest, conflict, notFound, unprocessable } from '../utils/errors.js';
 import { addDays, ageOn, todayIST } from '../utils/dates.js';
+import type { DbTx } from './txn.js';
 
 export const ONBOARDING_TASKS: [string, 'HR' | 'Employee' | 'Manager' | 'IT', number][] = [
   ['Offer letter signed and returned', 'HR', -3],
@@ -56,6 +60,7 @@ export type NewEmployee = {
   doj: string;
   dept: string;
   designation: string;
+  employmentType?: string;
   managerId?: string | null;
   role: 'hr' | 'manager' | 'employee';
   state: string;
@@ -75,6 +80,7 @@ export type NewEmployee = {
 };
 
 export async function validateEmployeeRules(d: Partial<NewEmployee>, selfId?: string) {
+  const db = getDb();
   const s = await getSettings();
   if (d.dept && !s.departments.includes(d.dept)) throw badRequest(`Unknown department "${d.dept}". Add it in Settings first.`);
   if (d.dob && d.doj) {
@@ -82,62 +88,123 @@ export async function validateEmployeeRules(d: Partial<NewEmployee>, selfId?: st
     if (ageOn(d.dob, d.doj) < (s.minJoiningAge ?? 18)) throw badRequest(`Employee must be at least ${s.minJoiningAge ?? 18} years old on the joining date.`);
   }
   if (d.workLocationId) {
-    const loc = await WorkLocation.findById(d.workLocationId).lean();
+    const [loc] = await db.select({ id: workLocations.id }).from(workLocations).where(eq(workLocations.id, d.workLocationId)).limit(1);
     if (!loc) throw badRequest('The selected work location was not found.');
   }
   if (d.managerId) {
     if (selfId && d.managerId === selfId) throw badRequest('An employee cannot report to themselves.');
-    const mgr = await Employee.findById(d.managerId).lean();
+    const [mgr] = await db.select({ id: employees.id, status: employees.status, managerId: employees.managerId }).from(employees).where(eq(employees.id, d.managerId)).limit(1);
     if (!mgr || mgr.status === 'Exited') throw badRequest('The selected manager is not an active employee.');
-    // Walk up the chain to prevent reporting cycles.
     if (selfId) {
-      let cur: any = mgr;
+      let cur: { id: string; managerId: string | null } | undefined = mgr;
       for (let i = 0; cur && i < 50; i++) {
-        if (String(cur._id) === selfId) throw badRequest('This manager change would create a reporting cycle.');
-        cur = cur.managerId ? await Employee.findById(cur.managerId, { managerId: 1 }).lean() : null;
+        if (cur.id === selfId) throw badRequest('This manager change would create a reporting cycle.');
+        cur = cur.managerId
+          ? (await db.select({ id: employees.id, managerId: employees.managerId }).from(employees).where(eq(employees.id, cur.managerId)).limit(1))[0]
+          : undefined;
       }
     }
   }
 }
 
 /** Creates employee + login invitation + onboarding + automatic benefits + mandatory training. */
-export async function createEmployeeRecords(req: Request | null, d: NewEmployee, session: ClientSession) {
+export async function createEmployeeRecords(req: Request | null, d: NewEmployee, tx: DbTx) {
   await validateEmployeeRules(d);
-  const code = await nextCode('employee', 'EMP', 4);
+  const code = await nextCode('employee', 'EMP', 4, tx);
   const { createLogin = true, ...empFields } = d;
   const probMonths = empFields.probationMonths ?? 6;
   const probEnd = empFields.probationEndDate || (probMonths > 0 ? addDays(d.doj, probMonths * 30) : '');
-  const [emp] = await Employee.create(
-    [
-      <any>{
-        ...empFields,
-        code,
-        managerId: d.managerId || null,
-        workLocationId: d.workLocationId || null,
-        probationMonths: probMonths,
-        probationEndDate: probEnd,
-        status: d.status || 'Active',
-      },
-    ],
-    { session },
-  );
+  const [emp] = await tx
+    .insert(employees)
+    .values({
+      code,
+      name: empFields.name,
+      email: empFields.email.trim().toLowerCase(),
+      phone: empFields.phone ?? '',
+      gender: empFields.gender ?? '',
+      dob: toDbDate(empFields.dob),
+      doj: empFields.doj,
+      dept: empFields.dept,
+      designation: empFields.designation,
+      employmentType: empFields.employmentType ?? 'Full-Time',
+      managerId: d.managerId || null,
+      role: empFields.role,
+      state: empFields.state,
+      workLocationId: d.workLocationId || null,
+      ctcPaise: empFields.ctcPaise,
+      pan: empFields.pan ?? null,
+      uan: empFields.uan ?? null,
+      esic: empFields.esic ?? null,
+      bankAccount: empFields.bankAccount ?? null,
+      ifsc: empFields.ifsc ?? null,
+      address: empFields.address ?? '',
+      probationMonths: probMonths,
+      probationEndDate: toDbDate(probEnd),
+      confirmationDate: toDbDate(empFields.confirmationDate),
+      status: d.status || 'Active',
+    })
+    .returning();
+
   let user: any = null;
   if (createLogin) {
-    [user] = await User.create([{ email: d.email, role: d.role, employeeId: emp._id, displayName: d.name, status: 'invited' }], { session });
+    [user] = await tx
+      .insert(users)
+      .values({
+        email: emp.email,
+        role: d.role,
+        employeeId: emp.id,
+        displayName: d.name,
+        status: 'invited',
+      })
+      .returning();
   }
-  await Onboarding.create(
-    [{ employeeId: emp._id, startedOn: todayIST(), tasks: ONBOARDING_TASKS.map(([title, owner, off]) => ({ title, owner, dueDate: addDays(d.doj, off) })) }],
-    { session },
-  );
-  const plans = await BenefitPlan.find({ auto: true, active: true }).session(session).lean();
-  if (plans.length) await BenefitEnrollment.create(plans.map((p) => ({ employeeId: emp._id, planId: p._id, since: d.doj })), { session, ordered: true });
-  const courses = await Course.find({ mandatory: true, active: true }).session(session).lean();
-  if (courses.length) await Enrollment.create(courses.map((c) => ({ employeeId: emp._id, courseId: c._id, status: 'Enrolled', assignedBy: req?.auth?.userId })), { session, ordered: true });
-  await audit(req, 'Employee created', 'Employee', emp._id, { code, dept: d.dept, createLogin }, session);
-  return { emp, user };
+
+  const [ob] = await tx
+    .insert(onboardings)
+    .values({ employeeId: emp.id, startedOn: todayIST() })
+    .returning();
+  if (ONBOARDING_TASKS.length) {
+    await tx.insert(onboardingTasks).values(
+      ONBOARDING_TASKS.map(([title, owner, off], idx) => ({
+        onboardingId: ob.id,
+        sortOrder: idx,
+        title,
+        owner,
+        dueDate: addDays(d.doj, off),
+      })),
+    );
+  }
+
+  const plans = await tx
+    .select({ id: benefitPlans.id })
+    .from(benefitPlans)
+    .where(and(eq(benefitPlans.auto, true), eq(benefitPlans.active, true)));
+  if (plans.length) {
+    await tx.insert(benefitEnrollments).values(
+      plans.map((p) => ({ employeeId: emp.id, planId: p.id, since: d.doj })),
+    );
+  }
+
+  const mandatoryCourses = await tx
+    .select({ id: courses.id })
+    .from(courses)
+    .where(and(eq(courses.mandatory, true), eq(courses.active, true)));
+  if (mandatoryCourses.length) {
+    await tx.insert(enrollments).values(
+      mandatoryCourses.map((c) => ({
+        employeeId: emp.id,
+        courseId: c.id,
+        status: 'Enrolled',
+        assignedBy: req?.auth?.userId ?? null,
+      })),
+    );
+  }
+
+  await audit(req, 'Employee created', 'Employee', emp.id, { code, dept: d.dept, createLogin }, tx);
+  return { emp: withId(emp), user: user ? withId(user) : null };
 }
 
-export async function inviteFor(userId: Types.ObjectId) {
+export async function inviteFor(userId: string) {
   return createInvite(userId);
 }
 
@@ -146,45 +213,52 @@ export function assertNotExited(e: { status: string }) {
 }
 
 /** Permanently removes an employee, their login account/sessions, and operational records. */
-export async function deleteEmployeeRecords(req: Request, id: string, session: ClientSession) {
-  const emp = await Employee.findById(id).session(session);
+export async function deleteEmployeeRecords(req: Request, id: string, tx: DbTx) {
+  const [emp] = await tx.select().from(employees).where(eq(employees.id, id)).limit(1);
   if (!emp) throw notFound('Employee');
 
-  const payrollLine = await PayrollLine.findOne({ employeeId: emp._id }, { status: 1 }).session(session).lean();
+  const [payrollLine] = await tx
+    .select({ status: payrollLines.status })
+    .from(payrollLines)
+    .where(eq(payrollLines.employeeId, emp.id))
+    .limit(1);
   if (payrollLine) {
     if (payrollLine.status === 'Locked') throw conflict('Cannot delete an employee with locked payroll history. Use Offboarding instead.');
     throw conflict('Delete or recalculate the draft payroll run containing this employee first.');
   }
 
-  const user = await User.findOne({ employeeId: emp._id }, { _id: 1 }).session(session).lean();
+  const [user] = await tx.select({ id: users.id }).from(users).where(eq(users.employeeId, emp.id)).limit(1);
   if (user) {
-    await Session.deleteMany({ userId: user._id }, { session });
-    await User.deleteOne({ _id: user._id }, { session });
+    await tx.delete(sessions).where(eq(sessions.userId, user.id));
+    await tx.delete(users).where(eq(users.id, user.id));
   }
 
   await Promise.all([
-    Employee.updateMany({ managerId: emp._id }, { $set: { managerId: null } }, { session }),
-    Requisition.updateMany({ hiringManagerId: emp._id }, { $set: { hiringManagerId: null } }, { session }),
-    Candidate.updateMany({ hiredEmployeeId: emp._id }, { $unset: { hiredEmployeeId: 1 } }, { session }),
-    Asset.updateMany({ assignedTo: emp._id }, { $set: { assignedTo: null, assignedOn: null, status: 'In stock' } }, { session }),
-    StoredFile.updateMany({ ownerEmployeeId: emp._id }, { $unset: { ownerEmployeeId: 1 } }, { session }),
-    Onboarding.deleteMany({ employeeId: emp._id }, { session }),
-    BenefitEnrollment.deleteMany({ employeeId: emp._id }, { session }),
-    Enrollment.deleteMany({ employeeId: emp._id }, { session }),
-    SalaryRevision.deleteMany({ employeeId: emp._id }, { session }),
-    Goal.deleteMany({ employeeId: emp._id }, { session }),
-    Appraisal.deleteMany({ employeeId: emp._id }, { session }),
-    Attendance.deleteMany({ employeeId: emp._id }, { session }),
-    AttendanceCorrection.deleteMany({ employeeId: emp._id }, { session }),
-    Leave.deleteMany({ employeeId: emp._id }, { session }),
-    Expense.deleteMany({ employeeId: emp._id }, { session }),
-    PayrollAdjustment.deleteMany({ employeeId: emp._id }, { session }),
-    Case.deleteMany({ requesterId: emp._id }, { session }),
-    Exit.deleteMany({ employeeId: emp._id }, { session }),
-    EmployeeDocument.deleteMany({ employeeId: emp._id }, { session }),
+    tx.update(employees).set({ managerId: null, updatedAt: new Date() }).where(eq(employees.managerId, emp.id)),
+    tx.update(requisitions).set({ hiringManagerId: null, updatedAt: new Date() }).where(eq(requisitions.hiringManagerId, emp.id)),
+    tx.update(candidates).set({ hiredEmployeeId: null, updatedAt: new Date() }).where(eq(candidates.hiredEmployeeId, emp.id)),
+    tx
+      .update(assets)
+      .set({ assignedTo: null, assignedOn: null, status: 'In stock', updatedAt: new Date() })
+      .where(eq(assets.assignedTo, emp.id)),
+    tx.update(storedFiles).set({ ownerEmployeeId: null, updatedAt: new Date() }).where(eq(storedFiles.ownerEmployeeId, emp.id)),
+    tx.delete(onboardings).where(eq(onboardings.employeeId, emp.id)),
+    tx.delete(benefitEnrollments).where(eq(benefitEnrollments.employeeId, emp.id)),
+    tx.delete(enrollments).where(eq(enrollments.employeeId, emp.id)),
+    tx.delete(salaryRevisions).where(eq(salaryRevisions.employeeId, emp.id)),
+    tx.delete(goals).where(eq(goals.employeeId, emp.id)),
+    tx.delete(appraisals).where(eq(appraisals.employeeId, emp.id)),
+    tx.delete(attendances).where(eq(attendances.employeeId, emp.id)),
+    tx.delete(attendanceCorrections).where(eq(attendanceCorrections.employeeId, emp.id)),
+    tx.delete(leaves).where(eq(leaves.employeeId, emp.id)),
+    tx.delete(expenses).where(eq(expenses.employeeId, emp.id)),
+    tx.delete(payrollAdjustments).where(eq(payrollAdjustments.employeeId, emp.id)),
+    tx.delete(cases).where(eq(cases.requesterId, emp.id)),
+    tx.delete(exits).where(eq(exits.employeeId, emp.id)),
+    tx.delete(employeeDocuments).where(eq(employeeDocuments.employeeId, emp.id)),
   ]);
 
-  await Employee.deleteOne({ _id: emp._id }, { session });
-  await audit(req, 'Employee deleted', 'Employee', emp._id, { code: emp.code, name: emp.name }, session);
-  return { ok: true, id: String(emp._id), code: emp.code };
+  await tx.delete(employees).where(eq(employees.id, emp.id));
+  await audit(req, 'Employee deleted', 'Employee', emp.id, { code: emp.code, name: emp.name }, tx);
+  return { ok: true, id: emp.id, code: emp.code };
 }

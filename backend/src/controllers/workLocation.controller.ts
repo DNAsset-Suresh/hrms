@@ -1,15 +1,19 @@
 import type { RequestHandler } from 'express';
+import { and, asc, desc, eq, inArray, ne, notInArray, sql } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { employees, workLocations } from '../db/schema/index.js';
+import { isPgErrorCode } from '../db/serialize.js';
 import { ctx } from '../middleware/context.js';
-import { Employee, WorkLocation } from '../models/index.js';
 import { isHR } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { badRequest, conflict, notFound } from '../utils/errors.js';
 import { objectId, parse } from '../validators/common.js';
 import { workLocationAssignSchema, workLocationSchema } from '../validators/time.validators.js';
 
-function serializeLocation(w: any) {
+function serializeLocation(w: typeof workLocations.$inferSelect) {
   return {
-    id: String(w._id),
+    id: w.id,
+    _id: w.id,
     name: w.name,
     address: w.address,
     latitude: w.latitude,
@@ -28,39 +32,53 @@ function serializeLocation(w: any) {
  */
 export const getWorkLocations: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const hr = isHR(c);
-  const filter = hr ? {} : { active: true };
-  const locs = await WorkLocation.find(filter).sort({ active: -1, name: 1 }).lean();
+  const locs = await db
+    .select()
+    .from(workLocations)
+    .where(hr ? undefined : eq(workLocations.active, true))
+    .orderBy(desc(workLocations.active), asc(workLocations.name));
 
   if (!hr) {
-    const meEmp = c.employeeId ? await Employee.findById(c.employeeId, { workLocationId: 1 }).lean() : null;
+    const meEmp = c.employeeId
+      ? (await db.select({ workLocationId: employees.workLocationId }).from(employees).where(eq(employees.id, c.employeeId)).limit(1))[0]
+      : null;
     const myLocId = meEmp?.workLocationId ? String(meEmp.workLocationId) : null;
     return res.json({
       items: locs.map((w) => ({
         ...serializeLocation(w),
-        isAssigned: myLocId === String(w._id),
+        isAssigned: myLocId === w.id,
       })),
     });
   }
 
-  const assigned = await Employee.find(
-    { workLocationId: { $in: locs.map((l) => l._id) }, status: { $ne: 'Exited' } },
-    { code: 1, name: 1, dept: 1, workLocationId: 1 },
-  )
-    .sort({ name: 1 })
-    .lean();
+  const locIds = locs.map((l) => l.id);
+  const assigned = locIds.length
+    ? await db
+        .select({
+          id: employees.id,
+          code: employees.code,
+          name: employees.name,
+          dept: employees.dept,
+          workLocationId: employees.workLocationId,
+        })
+        .from(employees)
+        .where(and(inArray(employees.workLocationId, locIds), ne(employees.status, 'Exited')))
+        .orderBy(asc(employees.name))
+    : [];
 
   const byLoc = new Map<string, { id: string; code: string; name: string; dept: string }[]>();
   for (const e of assigned) {
     const k = String(e.workLocationId);
     const list = byLoc.get(k) || [];
-    list.push({ id: String(e._id), code: e.code, name: e.name, dept: e.dept });
+    list.push({ id: e.id, code: e.code, name: e.name, dept: e.dept });
     byLoc.set(k, list);
   }
 
   res.json({
     items: locs.map((w) => {
-      const emps = byLoc.get(String(w._id)) || [];
+      const emps = byLoc.get(w.id) || [];
       return {
         ...serializeLocation(w),
         assignedCount: emps.length,
@@ -76,34 +94,41 @@ export const getWorkLocations: RequestHandler = async (req, res) => {
  */
 export const postWorkLocation: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const b = parse(workLocationSchema, req.body);
   const { employeeIds, ...fields } = b;
 
   try {
-    const loc = await WorkLocation.create({
-      ...fields,
-      createdBy: c.userId,
-      updatedBy: c.userId,
-    });
+    const [loc] = await db
+      .insert(workLocations)
+      .values({
+        ...fields,
+        createdBy: c.userId,
+        updatedBy: c.userId,
+      })
+      .returning();
 
     if (employeeIds?.length) {
-      const validEmps = await Employee.find({ _id: { $in: employeeIds }, status: { $ne: 'Exited' } }, { _id: 1 }).lean();
+      const validEmps = await db
+        .select({ id: employees.id })
+        .from(employees)
+        .where(and(inArray(employees.id, employeeIds), ne(employees.status, 'Exited')));
       if (validEmps.length !== employeeIds.length) {
         throw badRequest('One or more selected employees are inactive or do not exist.');
       }
-      await Employee.updateMany({ _id: { $in: employeeIds } }, { workLocationId: loc._id });
+      await db.update(employees).set({ workLocationId: loc.id, updatedAt: new Date() }).where(inArray(employees.id, employeeIds));
     }
 
-    await audit(req, 'Work location created', 'WorkLocation', loc._id, {
+    await audit(req, 'Work location created', 'WorkLocation', loc.id, {
       name: loc.name,
       radiusMeters: loc.radiusMeters,
       active: loc.active,
       assignedCount: employeeIds?.length || 0,
     });
 
-    res.status(201).json(serializeLocation(loc.toObject()));
+    res.status(201).json(serializeLocation(loc));
   } catch (e: any) {
-    if (e?.code === 11000) throw conflict('A work location with this name already exists.');
+    if (isPgErrorCode(e, '23505')) throw conflict('A work location with this name already exists.');
     throw e;
   }
 };
@@ -114,41 +139,52 @@ export const postWorkLocation: RequestHandler = async (req, res) => {
  */
 export const putWorkLocation: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const id = parse(objectId, req.params.id);
   const b = parse(workLocationSchema, req.body);
   const { employeeIds, ...fields } = b;
 
   try {
-    const upd = await WorkLocation.findByIdAndUpdate(
-      id,
-      { ...fields, updatedBy: c.userId },
-      { returnDocument: 'after', runValidators: true },
-    );
+    const [upd] = await db
+      .update(workLocations)
+      .set({ ...fields, updatedBy: c.userId, updatedAt: new Date() })
+      .where(eq(workLocations.id, id))
+      .returning();
     if (!upd) throw notFound('Work location');
 
     if (employeeIds !== undefined) {
       if (employeeIds.length) {
-        const validCount = await Employee.countDocuments({ _id: { $in: employeeIds }, status: { $ne: 'Exited' } });
-        if (validCount !== employeeIds.length) {
+        const [{ count }] = await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(employees)
+          .where(and(inArray(employees.id, employeeIds), ne(employees.status, 'Exited')));
+        if (count !== employeeIds.length) {
           throw badRequest('One or more selected employees are inactive or do not exist.');
         }
       }
-      await Employee.updateMany({ workLocationId: upd._id, _id: { $nin: employeeIds } }, { workLocationId: null });
+      await db
+        .update(employees)
+        .set({ workLocationId: null, updatedAt: new Date() })
+        .where(
+          employeeIds.length
+            ? and(eq(employees.workLocationId, upd.id), notInArray(employees.id, employeeIds))
+            : eq(employees.workLocationId, upd.id),
+        );
       if (employeeIds.length) {
-        await Employee.updateMany({ _id: { $in: employeeIds } }, { workLocationId: upd._id });
+        await db.update(employees).set({ workLocationId: upd.id, updatedAt: new Date() }).where(inArray(employees.id, employeeIds));
       }
     }
 
-    await audit(req, 'Work location updated', 'WorkLocation', upd._id, {
+    await audit(req, 'Work location updated', 'WorkLocation', upd.id, {
       name: upd.name,
       radiusMeters: upd.radiusMeters,
       active: upd.active,
       ...(employeeIds !== undefined ? { assignedCount: employeeIds.length } : {}),
     });
 
-    res.json(serializeLocation(upd.toObject()));
+    res.json(serializeLocation(upd));
   } catch (e: any) {
-    if (e?.code === 11000) throw conflict('A work location with this name already exists.');
+    if (isPgErrorCode(e, '23505')) throw conflict('A work location with this name already exists.');
     throw e;
   }
 };
@@ -158,27 +194,38 @@ export const putWorkLocation: RequestHandler = async (req, res) => {
  * POST /api/v1/work-locations/:id/assign
  */
 export const postWorkLocationAssign: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
   const b = parse(workLocationAssignSchema, req.body);
-  const loc = await WorkLocation.findById(id).lean();
+  const [loc] = await db.select().from(workLocations).where(eq(workLocations.id, id)).limit(1);
   if (!loc) throw notFound('Work location');
 
   if (b.employeeIds.length) {
-    const validCount = await Employee.countDocuments({ _id: { $in: b.employeeIds }, status: { $ne: 'Exited' } });
-    if (validCount !== b.employeeIds.length) {
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(employees)
+      .where(and(inArray(employees.id, b.employeeIds), ne(employees.status, 'Exited')));
+    if (count !== b.employeeIds.length) {
       throw badRequest('One or more selected employees are inactive or do not exist.');
     }
   }
 
-  await Employee.updateMany({ workLocationId: loc._id, _id: { $nin: b.employeeIds } }, { workLocationId: null });
+  await db
+    .update(employees)
+    .set({ workLocationId: null, updatedAt: new Date() })
+    .where(
+      b.employeeIds.length
+        ? and(eq(employees.workLocationId, loc.id), notInArray(employees.id, b.employeeIds))
+        : eq(employees.workLocationId, loc.id),
+    );
   if (b.employeeIds.length) {
-    await Employee.updateMany({ _id: { $in: b.employeeIds } }, { workLocationId: loc._id });
+    await db.update(employees).set({ workLocationId: loc.id, updatedAt: new Date() }).where(inArray(employees.id, b.employeeIds));
   }
 
-  await audit(req, 'Work location employees updated', 'WorkLocation', loc._id, {
+  await audit(req, 'Work location employees updated', 'WorkLocation', loc.id, {
     name: loc.name,
     assignedCount: b.employeeIds.length,
   });
 
-  res.json({ ok: true, id: String(loc._id), assignedCount: b.employeeIds.length });
+  res.json({ ok: true, id: loc.id, assignedCount: b.employeeIds.length });
 };

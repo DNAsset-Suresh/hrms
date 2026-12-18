@@ -1,5 +1,5 @@
 import { BANK_RE, dateStr, email, ESIC_RE, IFSC_RE, mobilePhone, objectId, optionalPattern, PAN_RE, reqStr, rupeesToPaise, str, UAN_RE, z } from '../validators/common.js';
-import { EMP_STATUS, EMPLOYEE_DOC_CATEGORIES, EMPLOYMENT_TYPES } from '../models/people.js';
+import { EMP_STATUS, EMPLOYEE_DOC_CATEGORIES, EMPLOYMENT_TYPES } from '../db/schema/common.js';
 
 /** Request schemas for employees endpoints. */
 export const emergencyContactSchema = z.object({

@@ -1,5 +1,7 @@
+import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Attendance, Settings } from '../src/models/index.js';
+import { getDb } from '../src/config/db.js';
+import { attendances, settings } from '../src/db/schema/index.js';
 import { disconnect, login, resetDb, world, type Agent } from './helpers.js';
 
 let w: Awaited<ReturnType<typeof world>>;
@@ -37,12 +39,19 @@ describe('leave', () => {
     expect((await e2.get('/leave/balances?year=2027')).body.balances.EL.pending).toBe(3);
   });
   it('serialises concurrent requests so the balance cannot be overspent', async () => {
-    await Settings.updateOne({ _id: 'company' }, { 'leave.SL': 3 });
+    const [curSettings] = await getDb().select().from(settings).where(eq(settings.id, 'company')).limit(1);
+    await getDb()
+      .update(settings)
+      .set({ leave: { ...(curSettings?.leave || { CL: 12, SL: 12, EL: 18 }), SL: 3 } })
+      .where(eq(settings.id, 'company'));
     const reqs = ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18'].map((d) => e2.post('/leave', { type: 'SL', from: d, to: d, reason: 'Ill' }));
     const res = await Promise.all(reqs);
     expect(res.filter((r) => r.status === 201)).toHaveLength(3);
     expect(res.filter((r) => r.status !== 201).every((r) => r.status === 422)).toBe(true);
-    await Settings.updateOne({ _id: 'company' }, { 'leave.SL': 12 });
+    await getDb()
+      .update(settings)
+      .set({ leave: { ...(curSettings?.leave || { CL: 12, SL: 12, EL: 18 }), SL: 12 } })
+      .where(eq(settings.id, 'company'));
   });
   it('approval is single-shot and cancellation releases balance', async () => {
     const l = await e1.post('/leave', { type: 'SL', from: '2026-12-21', to: '2026-12-21', reason: 'Ill' });
@@ -60,7 +69,11 @@ describe('attendance corrections', () => {
     expect((await e1.post('/attendance/corrections', { date: '2026-11-02', inTime: '09:00', outTime: '18:00', mode: 'Office', reason: 'Again' })).status).toBe(409);
     expect((await e1.post(`/attendance/corrections/${c.body._id}/approve`)).status).toBe(403);
     await mgr.post(`/attendance/corrections/${c.body._id}/approve`).expect(200);
-    const a = await Attendance.findOne({ employeeId: w.e1.id, date: '2026-11-02' }).lean();
+    const [a] = await getDb()
+      .select()
+      .from(attendances)
+      .where(and(eq(attendances.employeeId, w.e1.id), eq(attendances.date, '2026-11-02')))
+      .limit(1);
     expect(a?.inTime).toBe('09:30');
     expect(a?.status).toBe('Present');
     expect((await mgr.post(`/attendance/corrections/${c.body._id}/reject`, { reason: 'late' })).status).toBe(409);

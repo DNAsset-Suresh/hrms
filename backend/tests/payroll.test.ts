@@ -1,12 +1,21 @@
+import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Employee, Expense, PayrollLine } from '../src/models/index.js';
+import { getDb } from '../src/config/db.js';
+import { employees, expenses, leaves, leaveYearSplits, payrollLines } from '../src/db/schema/index.js';
 import { disconnect, login, person, resetDb, world, type Agent } from './helpers.js';
 
 const P = '2026-10'; // 31 days, in the past relative to the test data
 let w: Awaited<ReturnType<typeof world>>;
 let hr: Agent, hr2: Agent, mgr: Agent, e1: Agent;
 let joiner: Awaited<ReturnType<typeof person>>, leaver: Awaited<ReturnType<typeof person>>, gone: Awaited<ReturnType<typeof person>>, revised: Awaited<ReturnType<typeof person>>;
-const line = (id: string) => PayrollLine.findOne({ period: P, employeeId: id }).lean() as Promise<any>;
+const line = async (id: string): Promise<any> => {
+  const [row] = await getDb()
+    .select()
+    .from(payrollLines)
+    .where(and(eq(payrollLines.period, P), eq(payrollLines.employeeId, id)))
+    .limit(1);
+  return row ?? null;
+};
 
 beforeAll(async () => {
   await resetDb();
@@ -15,8 +24,8 @@ beforeAll(async () => {
   leaver = await person({ name: 'Lalit Leaver', email: 'lalit@example.in', role: 'employee' });
   gone = await person({ name: 'Gita Gone', email: 'gita@example.in', role: 'employee' });
   revised = await person({ name: 'Ravi Revised', email: 'ravi@example.in', role: 'employee', ctc: 1200000 });
-  await Employee.updateOne({ _id: leaver.id }, { status: 'Notice', lwd: '2026-10-15' });
-  await Employee.updateOne({ _id: gone.id }, { status: 'Exited', lwd: '2026-09-30' });
+  await getDb().update(employees).set({ status: 'Notice', lwd: '2026-10-15' }).where(eq(employees.id, leaver.id));
+  await getDb().update(employees).set({ status: 'Exited', lwd: '2026-09-30' }).where(eq(employees.id, gone.id));
   [hr, hr2, mgr, e1] = await Promise.all([login(w.hr.email), login(w.hr2.email), login(w.mgr.email), login(w.e1.email)]);
 });
 afterAll(disconnect);
@@ -28,9 +37,12 @@ describe('payroll calculation', () => {
     const x = await e1.post('/expenses', { category: 'Travel', date: '2026-10-20', amount: 1200, description: 'Client visit' });
     await mgr.post(`/expenses/${x.body._id}/approve`).expect(200);
     expenseId = x.body._id;
-    // Directly in the past, so HR records it on the employee's behalf via the model.
-    const { Leave } = await import('../src/models/index.js');
-    await Leave.create({ employeeId: w.e2.id, type: 'LOP', from: '2026-10-05', to: '2026-10-06', days: 2, split: [{ year: 2026, days: 2 }], reason: 'Personal', status: 'Approved' });
+    // Directly in the past, so HR records it on the employee's behalf via the table.
+    const [lv] = await getDb()
+      .insert(leaves)
+      .values({ employeeId: w.e2.id, type: 'LOP', from: '2026-10-05', to: '2026-10-06', days: 2, reason: 'Personal', status: 'Approved' })
+      .returning();
+    await getDb().insert(leaveYearSplits).values({ leaveId: lv!.id, year: 2026, days: 2 });
     const r = await hr.post('/compensation/revisions', { employeeId: revised.id, ctc: 2400000, effectiveFrom: '2026-10-16', reason: 'Promotion' });
     expect(r.status).toBe(201);
   });
@@ -66,7 +78,8 @@ describe('payroll calculation', () => {
   it('includes the approved reimbursement and reserves it for this run', async () => {
     const l = await line(w.e1.id);
     expect(l.reimbursementPaise).toBe(120000);
-    expect(String((await Expense.findById(expenseId).lean())!.reservedByRunId)).toBe(runId);
+    const [exp] = await getDb().select().from(expenses).where(eq(expenses.id, expenseId)).limit(1);
+    expect(String(exp!.reservedByRunId)).toBe(runId);
   });
   it('recalculating is idempotent for totals', async () => {
     const a = await hr.get(`/payroll/runs/${runId}`);
@@ -78,9 +91,9 @@ describe('payroll calculation', () => {
   it('locks once under concurrency and pays the reimbursement exactly once', async () => {
     const [x, y] = await Promise.all([hr.post(`/payroll/runs/${runId}/lock`), hr2.post(`/payroll/runs/${runId}/lock`)]);
     expect([x.status, y.status].sort()).toEqual([200, 409]);
-    const e = await Expense.findById(expenseId).lean();
+    const [e] = await getDb().select().from(expenses).where(eq(expenses.id, expenseId)).limit(1);
     expect(e!.status).toBe('Paid');
-    expect(e!.payment!.via).toBe('payroll');
+    expect(e!.paymentVia).toBe('payroll');
     expect((await hr2.post(`/expenses/${expenseId}/mark-paid`, { reference: 'UTR9' })).status).toBe(409);
   });
   it('refuses recalculation, discard or new drafts for a locked period', async () => {
@@ -88,13 +101,17 @@ describe('payroll calculation', () => {
     expect((await hr.del(`/payroll/runs/${runId}`)).status).toBe(409);
     expect((await hr.post('/payroll/runs', { period: P })).status).toBe(409);
     expect((await hr.post('/payroll/runs', { period: '2026-09' })).status).toBe(422);
-    const locked = await PayrollLine.find({ runId }).lean();
+    const locked = await getDb().select().from(payrollLines).where(eq(payrollLines.runId, runId));
     expect(locked.every((l) => l.status === 'Locked')).toBe(true);
   });
   it('does not include an already-paid claim in the next run', async () => {
     const r = await hr.post('/payroll/runs', { period: '2026-11' });
     expect(r.status).toBe(200);
-    const l = await PayrollLine.findOne({ period: '2026-11', employeeId: w.e1.id }).lean();
+    const [l] = await getDb()
+      .select()
+      .from(payrollLines)
+      .where(and(eq(payrollLines.period, '2026-11'), eq(payrollLines.employeeId, w.e1.id)))
+      .limit(1);
     expect(l!.reimbursementPaise).toBe(0);
     await hr.del(`/payroll/runs/${r.body._id}`).expect(200);
   });
@@ -103,8 +120,8 @@ describe('payroll calculation', () => {
     expect(mine.status).toBe(200);
     expect(mine.body.items.length).toBe(1);
     const other = await line(w.e2.id);
-    expect((await e1.get(`/payroll/payslips/${other._id}`)).status).toBe(404);
-    expect((await mgr.get(`/payroll/payslips/${other._id}`)).status).toBe(404);
+    expect((await e1.get(`/payroll/payslips/${other.id}`)).status).toBe(404);
+    expect((await mgr.get(`/payroll/payslips/${other.id}`)).status).toBe(404);
   });
 });
 
@@ -113,13 +130,23 @@ describe('expense payment races', () => {
     const x = await e1.post('/expenses', { category: 'Meals', date: '2026-11-20', amount: 300, description: 'Team lunch' });
     await mgr.post(`/expenses/${x.body._id}/approve`).expect(200);
     const run = await hr.post('/payroll/runs', { period: '2026-11' });
-    expect((await PayrollLine.findOne({ period: '2026-11', employeeId: w.e1.id }).lean())!.reimbursementPaise).toBe(30000);
+    const [beforeRecalc] = await getDb()
+      .select()
+      .from(payrollLines)
+      .where(and(eq(payrollLines.period, '2026-11'), eq(payrollLines.employeeId, w.e1.id)))
+      .limit(1);
+    expect(beforeRecalc!.reimbursementPaise).toBe(30000);
     await hr2.post(`/expenses/${x.body._id}/mark-paid`, { reference: 'UTR-77' }).expect(200);
     const lock = await hr.post(`/payroll/runs/${run.body._id}/lock`);
     expect(lock.status).toBe(409);
     expect((await hr.get(`/payroll/runs/${run.body._id}`)).body.run.status).toBe('Draft');
     await hr.post(`/payroll/runs/${run.body._id}/recalculate`).expect(200);
-    expect((await PayrollLine.findOne({ period: '2026-11', employeeId: w.e1.id }).lean())!.reimbursementPaise).toBe(0);
+    const [afterRecalc] = await getDb()
+      .select()
+      .from(payrollLines)
+      .where(and(eq(payrollLines.period, '2026-11'), eq(payrollLines.employeeId, w.e1.id)))
+      .limit(1);
+    expect(afterRecalc!.reimbursementPaise).toBe(0);
   });
   it('concurrent mark-paid succeeds once', async () => {
     const x = await e1.post('/expenses', { category: 'Internet', date: '2026-11-21', amount: 900, description: 'Broadband' });

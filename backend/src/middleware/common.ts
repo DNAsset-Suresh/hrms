@@ -1,9 +1,9 @@
 import type { NextFunction, Request, Response } from 'express';
 import crypto from 'node:crypto';
-import mongoose from 'mongoose';
 import { AppError } from '../utils/errors.js';
 import { log } from '../utils/logger.js';
 import { ConfigError } from '../config/env.js';
+import { getPgError, isPgErrorCode, VersionConflictError } from '../db/serialize.js';
 
 export function requestId(req: Request, res: Response, next: NextFunction) {
   const incoming = req.get('x-request-id');
@@ -34,17 +34,25 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
   } else if (err instanceof ConfigError || (err as any)?.name === 'ConfigError') {
     status = 503;
     body = { code: 'MISCONFIGURED', message: (err as any).message };
-  } else if (err instanceof mongoose.Error.ValidationError) {
-    status = 400;
-    const fields = Object.values(err.errors).map((e) => ({ field: e.path, message: e.message }));
-    body = { code: 'BAD_REQUEST', message: fields[0]?.message || 'Invalid input.', details: { fields } };
-  } else if (err instanceof mongoose.Error.VersionError) {
+  } else if (err instanceof VersionConflictError) {
     status = 409;
     body = { code: 'CONFLICT', message: 'This record was changed by someone else. Refresh and try again.' };
-  } else if ((err as any)?.code === 11000) {
+  } else if (isPgErrorCode(err, '40001', '40P01')) {
     status = 409;
-    const key = Object.keys((err as any).keyPattern || {}).join(', ');
+    body = { code: 'CONFLICT', message: 'Concurrent update conflict. Refresh and try again.' };
+  } else if (isPgErrorCode(err, '23505')) {
+    status = 409;
+    const pgErr = getPgError(err);
+    const detail = String(pgErr?.detail || pgErr?.constraint || '').toLowerCase();
+    const match = detail.match(/key \(([^)]+)\)/i);
+    const key = match ? match[1].replace(/"/g, '').trim() : '';
     body = { code: 'DUPLICATE', message: `A record with the same ${key || 'value'} already exists.` };
+  } else if (isPgErrorCode(err, '23503')) {
+    status = 400;
+    body = { code: 'BAD_REQUEST', message: 'Referenced record does not exist or is in use.' };
+  } else if (isPgErrorCode(err, '23514', '22P02')) {
+    status = 400;
+    body = { code: 'BAD_REQUEST', message: 'Invalid input.' };
   } else if ((err as any)?.name === 'MulterError') {
     const code = (err as any)?.code;
     status = code === 'LIMIT_FILE_SIZE' ? 413 : 400;
@@ -59,11 +67,8 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
     status = 400;
     body = { code: 'BAD_REQUEST', message: 'Malformed JSON body.' };
   } else if (
-    (err as any)?.name === 'MongoServerSelectionError' ||
-    (err as any)?.name === 'MongooseServerSelectionError' ||
-    (err as any)?.name === 'MongoNetworkError' ||
-    (err as any)?.name === 'MongoTimeoutError' ||
-    (err as any)?.name === 'MongoParseError'
+    isPgErrorCode(err, '57P01', '57P02', '57P03', '08000', '08003', '08006') ||
+    ['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET'].includes(String((err as any)?.code || (err as any)?.cause?.code || ''))
   ) {
     status = 503;
     body = { code: 'DB_UNAVAILABLE', message: 'The database is not reachable right now.' };

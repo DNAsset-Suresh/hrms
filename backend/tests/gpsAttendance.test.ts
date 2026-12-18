@@ -1,6 +1,8 @@
+import { eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
-import { Attendance, Employee, WorkLocation } from '../src/models/index.js';
+import { getDb } from '../src/config/db.js';
+import { attendances, employees, workLocations } from '../src/db/schema/index.js';
 import { disconnect, getApp, login, resetDb, world, type Agent } from './helpers.js';
 
 let w: Awaited<ReturnType<typeof world>>;
@@ -66,7 +68,7 @@ describe('Work location management & permissions', () => {
     expect(assign.status).toBe(200);
     expect(assign.body.assignedCount).toBe(4);
 
-    const emp1 = await Employee.findById(w.e1.id).lean();
+    const [emp1] = await getDb().select().from(employees).where(eq(employees.id, w.e1.id)).limit(1);
     expect(String(emp1?.workLocationId)).toBe(officeId);
 
     // Manager and employee can list active locations (no employee assignments exposed)
@@ -215,8 +217,8 @@ describe('GPS Attendance Punch In / Out, Geofencing & Access Scope', () => {
     expect(rev.status).toBe(200);
     expect(rev.body.gpsReview.status).toBe('Approved');
 
-    const stored = await Attendance.findById(flagged.id).lean();
-    expect(stored?.gpsReview?.note).toBe('Client site meeting near HQ');
+    const [stored] = await getDb().select().from(attendances).where(eq(attendances.id, flagged.id)).limit(1);
+    expect(stored?.gpsReviewNote).toBe('Client site meeting near HQ');
 
     // Audit trail recorded HR review & WorkLocation creation
     const audit = await hr.get('/admin/audit?q=GPS');
@@ -224,7 +226,7 @@ describe('GPS Attendance Punch In / Out, Geofencing & Access Scope', () => {
     expect(audit.body.total).toBeGreaterThan(0);
 
     // WorkLocation document exists
-    const wlCount = await WorkLocation.countDocuments();
-    expect(wlCount).toBe(1);
+    const [wlRow] = await getDb().select({ n: sql<number>`count(*)::int` }).from(workLocations);
+    expect(wlRow?.n).toBe(1);
   });
 });

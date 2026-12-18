@@ -8,8 +8,10 @@ export type AppEnv = {
   port: number;
   appOrigin: string;
   appUrl: string;
-  mongoUri: string;
-  mongoDb: string;
+  databaseUrl: string;
+  dbPoolMax: number;
+  dbSsl: boolean;
+  dbSslRejectUnauthorized: boolean;
   sessionSecret: string;
   sessionTtlHours: number;
   isProd: boolean;
@@ -46,7 +48,7 @@ export type AppEnv = {
   };
 };
 
-const REQUIRED = ['MONGODB_URI', 'MONGODB_DB', 'SESSION_SECRET'] as const;
+const REQUIRED = ['DATABASE_URL', 'SESSION_SECRET'] as const;
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -85,8 +87,10 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     port: Number(source.PORT || 5000),
     appOrigin: appUrl,
     appUrl,
-    mongoUri: String(source.MONGODB_URI),
-    mongoDb: String(source.MONGODB_DB),
+    databaseUrl: String(source.DATABASE_URL).trim(),
+    dbPoolMax: Math.max(1, Number(source.DB_POOL_MAX || 10) || 10),
+    dbSsl: source.DB_SSL === 'true',
+    dbSslRejectUnauthorized: source.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
     sessionSecret: secret,
     sessionTtlHours: Number(source.SESSION_TTL_HOURS || 12),
     allowDevSeed: source.ALLOW_DEV_SEED === 'true' && nodeEnv !== 'production',
@@ -122,11 +126,20 @@ export function resetEnvCache() {
   cached = null;
 }
 
+function extractDatabaseName(databaseUrl: string): string {
+  try {
+    const u = new URL(databaseUrl);
+    return u.pathname.replace(/^\//, '') || 'postgres';
+  } catch {
+    return 'postgres';
+  }
+}
+
 /** Sanitized description for the health endpoint and startup logs. */
 export function describeEnv(env: AppEnv) {
   return {
     nodeEnv: env.nodeEnv,
-    database: env.mongoDb,
+    database: extractDatabaseName(env.databaseUrl),
     storageConfigured: !!env.storage,
     aiConfigured: !!(env.gemini || env.anthropic),
     geminiConfigured: !!env.gemini,

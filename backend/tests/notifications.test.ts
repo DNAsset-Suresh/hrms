@@ -1,5 +1,7 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Notification, Onboarding } from '../src/models/index.js';
+import { getDb } from '../src/config/db.js';
+import { notifications, onboardings } from '../src/db/schema/index.js';
 import { todayIST } from '../src/utils/dates.js';
 import { disconnect, login, resetDb, world, type Agent } from './helpers.js';
 
@@ -122,12 +124,17 @@ describe('HR and Manager Task Assignment & Notifications', () => {
     // Calling notifications again does not duplicate the task_reminder for e1TaskId
     await e1.get('/notifications').expect(200);
     await e1.get('/notifications').expect(200);
-    const reminders = await Notification.countDocuments({
-      recipientEmployeeId: w.e1.id,
-      type: 'task_reminder',
-      relatedId: e1TaskId,
-    });
-    expect(reminders).toBe(1);
+    const [remRow] = await getDb()
+      .select({ n: sql<number>`count(*)::int` })
+      .from(notifications)
+      .where(
+        and(
+          eq(notifications.recipientEmployeeId, w.e1.id),
+          eq(notifications.type, 'task_reminder'),
+          eq(notifications.relatedId, e1TaskId),
+        ),
+      );
+    expect(remRow?.n).toBe(1);
 
     // Mark all read clears remaining unread count
     const allRead = await e1.post('/notifications/read-all');
@@ -142,10 +149,10 @@ describe('HR and Manager Task Assignment & Notifications', () => {
     expect(hrNotifs.body.items.some((n: any) => n.type === 'task_completed' && n.relatedId === e1TaskId)).toBe(true);
 
     // Onboarding task assigned by HR -> employee notified
-    const ob = await Onboarding.findOne({ employeeId: w.e1.id }).lean();
+    const [ob] = await getDb().select().from(onboardings).where(eq(onboardings.employeeId, w.e1.id)).limit(1);
     expect(ob).toBeTruthy();
     await hr
-      .post(`/talent/onboarding/${ob!._id}/tasks`, {
+      .post(`/talent/onboarding/${ob!.id}/tasks`, {
         title: 'Upload degree certificate',
         owner: 'Employee',
         dueDate: todayIST(),

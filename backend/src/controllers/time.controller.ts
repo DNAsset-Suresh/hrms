@@ -1,8 +1,11 @@
 import type { RequestHandler } from 'express';
+import { and, asc, desc, eq, gte, ilike, inArray, isNull, lte, ne, or, sql, type SQL } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
 import { loadEnv } from '../config/env.js';
+import { attendanceCorrections, attendances, employees, holidays, leaves, workLocations } from '../db/schema/index.js';
+import { fromDbDate, escapeLike, isPgErrorCode, withId } from '../db/serialize.js';
 import { ctx } from '../middleware/context.js';
-import { Attendance, AttendanceCorrection, Employee, Holiday, Leave, WorkLocation } from '../models/index.js';
-import { assertCanDecide, assertCanView, isSelf, scopeFilter, visibleEmployeeIds } from '../services/access.js';
+import { assertCanDecide, assertCanView, isSelf, visibleEmployeeIds } from '../services/access.js';
 import { audit } from '../services/audit.js';
 import { loadCalendar } from '../services/calendar.js';
 import { dayInfos } from '../services/dayStatus.js';
@@ -17,24 +20,24 @@ import { corrSchema, gpsReviewSchema, leaveSchema, punchInSchema, punchOutSchema
 
 const HALF_DAY_BELOW_MIN = 240;
 
-// under 4 hours worked = half-day
-
 function statusFor(minutes: number) {
   return minutes < HALF_DAY_BELOW_MIN ? 'Half-day' : 'Present';
 }
 
 async function resolveWorkLocation(workLocationId?: unknown) {
+  const db = getDb();
   if (workLocationId) {
-    const wl = await WorkLocation.findById(workLocationId).lean();
+    const [wl] = await db.select().from(workLocations).where(eq(workLocations.id, String(workLocationId))).limit(1);
     if (wl) return wl;
   }
-  return WorkLocation.findOne({ active: true }).sort({ createdAt: 1 }).lean();
+  const [fallback] = await db.select().from(workLocations).where(eq(workLocations.active, true)).orderBy(asc(workLocations.createdAt)).limit(1);
+  return fallback ?? null;
 }
 
-function serializeWorkLocationSummary(wl: any) {
+function serializeWorkLocationSummary(wl: typeof workLocations.$inferSelect | null | undefined) {
   if (!wl) return null;
   return {
-    id: wl._id ? String(wl._id) : undefined,
+    id: wl.id,
     name: wl.name,
     address: wl.address,
     latitude: wl.latitude,
@@ -44,21 +47,40 @@ function serializeWorkLocationSummary(wl: any) {
   };
 }
 
+function serializeAttendance(a: typeof attendances.$inferSelect) {
+  return {
+    ...withId(a),
+    date: fromDbDate(a.date),
+    gpsReview: {
+      status: a.gpsReviewStatus || 'None',
+      reviewedBy: a.gpsReviewBy ?? undefined,
+      reviewedAt: a.gpsReviewAt ?? undefined,
+      note: a.gpsReviewNote || '',
+    },
+  };
+}
+
 // ---------------- Attendance ----------------
 /** POST /api/v1/attendance/punch-in */
 export const postAttendancePunchIn: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const b = parse(punchInSchema, req.body);
   const env = loadEnv();
   if (b.location && b.location.accuracyMeters > env.gps.hardMaxAccuracyMeters) {
     throw unprocessable(`GPS accuracy is too poor (±${Math.round(b.location.accuracyMeters)}m; maximum ${env.gps.hardMaxAccuracyMeters}m). Please enable high-accuracy GPS and try again.`);
   }
+  if (!c.employeeId) throw forbidden();
   const now = new Date(); // server time, never the browser's
   const date = todayIST(now);
-  const emp = await Employee.findById(c.employeeId).lean();
+  const [emp] = await db.select().from(employees).where(eq(employees.id, c.employeeId)).limit(1);
   if (!emp || emp.status === 'Exited') throw forbidden();
-  if (date < emp.doj) throw unprocessable('You cannot check in before your joining date.');
-  const onLeave = await Leave.findOne({ employeeId: c.employeeId, status: 'Approved', from: { $lte: date }, to: { $gte: date }, halfDay: false }).lean();
+  if (date < fromDbDate(emp.doj)) throw unprocessable('You cannot check in before your joining date.');
+  const [onLeave] = await db
+    .select({ id: leaves.id })
+    .from(leaves)
+    .where(and(eq(leaves.employeeId, c.employeeId), eq(leaves.status, 'Approved'), lte(leaves.from, date), gte(leaves.to, date), eq(leaves.halfDay, false)))
+    .limit(1);
   if (onLeave) throw unprocessable('You are on approved leave today. Cancel the leave first if you are working.');
 
   const wl = await resolveWorkLocation(emp.workLocationId);
@@ -80,35 +102,39 @@ export const postAttendancePunchIn: RequestHandler = async (req, res) => {
   const summary = summarizeAttendanceGps(inLocation, null);
   const snapshot = wl
     ? { name: wl.name, address: wl.address, latitude: wl.latitude, longitude: wl.longitude, radiusMeters: wl.radiusMeters }
-    : undefined;
+    : null;
 
   try {
-    const a = await Attendance.create(<any>{
-      employeeId: c.employeeId,
+    const [a] = await db
+      .insert(attendances)
+      .values({
+        employeeId: c.employeeId,
+        date,
+        inAt: now,
+        inTime: timeIST(now),
+        mode: b.mode,
+        status: 'Present',
+        source: 'punch',
+        assignedWorkLocationId: wl?.id ?? null,
+        workLocationSnapshot: snapshot,
+        inLocation,
+        gpsStatus: summary.gpsStatus,
+        distanceMeters: summary.distanceMeters,
+        gpsAccuracyMeters: summary.gpsAccuracyMeters,
+        exceptionReason: summary.exceptionReason,
+        gpsReviewStatus: summary.needsReview ? 'Pending' : 'None',
+        gpsReviewNote: '',
+      })
+      .returning();
+    await audit(req, 'Checked in', 'Attendance', a.id, {
       date,
-      inAt: now,
-      inTime: timeIST(now),
       mode: b.mode,
-      status: 'Present',
-      source: 'punch',
-      assignedWorkLocationId: wl?._id ?? null,
-      workLocationSnapshot: snapshot,
-      inLocation,
       gpsStatus: summary.gpsStatus,
       distanceMeters: summary.distanceMeters,
-      gpsAccuracyMeters: summary.gpsAccuracyMeters,
-      exceptionReason: summary.exceptionReason,
-      gpsReview: { status: summary.needsReview ? 'Pending' : 'None', note: '' },
     });
-    await audit(req, 'Checked in', 'Attendance', a._id, {
-      date,
-      mode: b.mode,
-      gpsStatus: summary.gpsStatus,
-      distanceMeters: summary.distanceMeters,
-    });
-    res.status(201).json(a.toObject());
+    res.status(201).json(serializeAttendance(a));
   } catch (e: any) {
-    if (e?.code === 11000) throw conflict('You have already checked in today.');
+    if (isPgErrorCode(e, '23505')) throw conflict('You have already checked in today.');
     throw e;
   }
 };
@@ -116,6 +142,8 @@ export const postAttendancePunchIn: RequestHandler = async (req, res) => {
 /** POST /api/v1/attendance/punch-out */
 export const postAttendancePunchOut: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
+  if (!c.employeeId) throw forbidden();
   const b = parse(punchOutSchema, req.body);
   const env = loadEnv();
   if (b.location && b.location.accuracyMeters > env.gps.hardMaxAccuracyMeters) {
@@ -123,11 +151,15 @@ export const postAttendancePunchOut: RequestHandler = async (req, res) => {
   }
   const now = new Date();
   const date = todayIST(now);
-  const a = await Attendance.findOne({ employeeId: c.employeeId, date });
+  const [a] = await db
+    .select()
+    .from(attendances)
+    .where(and(eq(attendances.employeeId, c.employeeId), eq(attendances.date, date)))
+    .limit(1);
   if (!a?.inAt) throw unprocessable('Check in first.');
   if (a.outAt) throw conflict('You have already checked out today.');
 
-  const emp = await Employee.findById(c.employeeId, { workLocationId: 1 }).lean();
+  const [emp] = await db.select({ workLocationId: employees.workLocationId }).from(employees).where(eq(employees.id, c.employeeId)).limit(1);
   const wlId = a.assignedWorkLocationId || emp?.workLocationId;
   const wlDoc = await resolveWorkLocation(wlId);
   const wl = wlDoc || (a.workLocationSnapshot?.latitude != null ? ({ ...a.workLocationSnapshot, active: true } as any) : null);
@@ -149,17 +181,31 @@ export const postAttendancePunchOut: RequestHandler = async (req, res) => {
   };
   const summary = summarizeAttendanceGps(a.inLocation as any, outLocation);
   const nextReviewStatus = summary.needsReview
-    ? a.gpsReview?.status === 'Rejected'
+    ? a.gpsReviewStatus === 'Rejected'
       ? 'Rejected'
       : 'Pending'
-    : a.gpsReview?.status || 'None';
+    : a.gpsReviewStatus || 'None';
 
   const elapsedMs = Math.max(0, now.getTime() - a.inAt.getTime());
   const minutes = Math.round(elapsedMs / 60000);
   const durationSeconds = Math.floor(elapsedMs / 1000);
-  const upd = await Attendance.findOneAndUpdate(
-    { _id: a._id, outAt: null },
-    {
+  const snapshotPatch =
+    a.workLocationSnapshot || !wlDoc
+      ? {}
+      : {
+          assignedWorkLocationId: wlDoc.id,
+          workLocationSnapshot: {
+            name: wlDoc.name,
+            address: wlDoc.address,
+            latitude: wlDoc.latitude,
+            longitude: wlDoc.longitude,
+            radiusMeters: wlDoc.radiusMeters,
+          },
+        };
+
+  const [upd] = await db
+    .update(attendances)
+    .set({
       outAt: now,
       outTime: timeIST(now),
       minutes,
@@ -169,61 +215,56 @@ export const postAttendancePunchOut: RequestHandler = async (req, res) => {
       distanceMeters: summary.distanceMeters,
       gpsAccuracyMeters: summary.gpsAccuracyMeters,
       exceptionReason: summary.exceptionReason,
-      'gpsReview.status': nextReviewStatus,
-      ...(a.workLocationSnapshot || !wlDoc
-        ? {}
-        : {
-            assignedWorkLocationId: wlDoc._id,
-            workLocationSnapshot: {
-              name: wlDoc.name,
-              address: wlDoc.address,
-              latitude: wlDoc.latitude,
-              longitude: wlDoc.longitude,
-              radiusMeters: wlDoc.radiusMeters,
-            },
-          }),
-    },
-    { returnDocument: 'after' },
-  );
+      gpsReviewStatus: nextReviewStatus,
+      updatedAt: now,
+      ...snapshotPatch,
+    })
+    .where(and(eq(attendances.id, a.id), isNull(attendances.outAt)))
+    .returning();
   if (!upd) throw conflict('You have already checked out today.');
-  await audit(req, 'Checked out', 'Attendance', a._id, {
+  await audit(req, 'Checked out', 'Attendance', a.id, {
     date,
     minutes,
     durationSeconds,
     gpsStatus: summary.gpsStatus,
     distanceMeters: summary.distanceMeters,
   });
-  res.json({ ...upd.toObject(), durationSeconds, workStatus: 'Checked Out' });
+  res.json({ ...serializeAttendance(upd), durationSeconds, workStatus: 'Checked Out' });
 };
 
 /** GET /api/v1/attendance/today */
 export const getAttendanceToday: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const env = loadEnv();
   const now = new Date();
   const date = todayIST(now);
-  const [a, emp] = await Promise.all([
-    Attendance.findOne({ employeeId: c.employeeId, date }).lean(),
-    Employee.findById(c.employeeId, { workLocationId: 1 }).lean(),
+  const [aRow, empRow] = await Promise.all([
+    c.employeeId
+      ? db.select().from(attendances).where(and(eq(attendances.employeeId, c.employeeId), eq(attendances.date, date))).limit(1).then((r) => r[0] ?? null)
+      : null,
+    c.employeeId
+      ? db.select({ workLocationId: employees.workLocationId }).from(employees).where(eq(employees.id, c.employeeId)).limit(1).then((r) => r[0] ?? null)
+      : null,
   ]);
-  const wl = emp?.workLocationId ? await WorkLocation.findById(emp.workLocationId).lean() : null;
+  const wl = empRow?.workLocationId ? await resolveWorkLocation(empRow.workLocationId) : null;
   let workStatus: 'Not Checked In' | 'Working' | 'Checked Out' = 'Not Checked In';
   let durationSeconds = 0;
-  if (a) {
-    if (a.inAt && !a.outAt) {
+  if (aRow) {
+    if (aRow.inAt && !aRow.outAt) {
       workStatus = 'Working';
-      durationSeconds = Math.max(0, Math.floor((now.getTime() - new Date(a.inAt).getTime()) / 1000));
-    } else if (a.outAt || a.outTime) {
+      durationSeconds = Math.max(0, Math.floor((now.getTime() - new Date(aRow.inAt).getTime()) / 1000));
+    } else if (aRow.outAt || aRow.outTime) {
       workStatus = 'Checked Out';
-      durationSeconds = a.inAt && a.outAt ? Math.max(0, Math.floor((new Date(a.outAt).getTime() - new Date(a.inAt).getTime()) / 1000)) : Math.max(0, (a.minutes || 0) * 60);
-    } else if (a.status !== 'Absent') {
+      durationSeconds = aRow.inAt && aRow.outAt ? Math.max(0, Math.floor((new Date(aRow.outAt).getTime() - new Date(aRow.inAt).getTime()) / 1000)) : Math.max(0, (aRow.minutes || 0) * 60);
+    } else if (aRow.status !== 'Absent') {
       workStatus = 'Checked Out';
-      durationSeconds = Math.max(0, (a.minutes || 0) * 60);
+      durationSeconds = Math.max(0, (aRow.minutes || 0) * 60);
     }
   }
   res.json({
     date,
-    record: a,
+    record: aRow ? serializeAttendance(aRow) : null,
     serverTime: timeIST(now),
     serverNow: now.toISOString(),
     workStatus,
@@ -238,6 +279,8 @@ export const getAttendanceToday: RequestHandler = async (req, res) => {
  */
 export const getAttendanceMy: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
+  if (!c.employeeId) throw forbidden();
   const q = parse(
     pageQuery.extend({
       month: monthStr.optional(),
@@ -246,30 +289,39 @@ export const getAttendanceMy: RequestHandler = async (req, res) => {
     }),
     req.query,
   );
-  const filter: any = { employeeId: c.employeeId };
+  const conds: SQL[] = [eq(attendances.employeeId, c.employeeId)];
   if (q.month) {
-    filter.date = { $gte: monthStart(q.month), $lte: monthEnd(q.month) };
-  } else if (q.from || q.to) {
-    filter.date = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) };
+    conds.push(gte(attendances.date, monthStart(q.month)), lte(attendances.date, monthEnd(q.month)));
+  } else {
+    if (q.from) conds.push(gte(attendances.date, q.from));
+    if (q.to) conds.push(lte(attendances.date, q.to));
   }
+  const whereClause = and(...conds);
 
-  const [emp, items, total] = await Promise.all([
-    Employee.findById(c.employeeId, { code: 1, name: 1, dept: 1, workLocationId: 1 }).lean(),
-    Attendance.find(filter)
-      .sort({ date: -1 })
-      .skip((q.page - 1) * q.limit)
-      .limit(q.limit)
-      .lean(),
-    Attendance.countDocuments(filter),
+  const [empRow, items, totalRows] = await Promise.all([
+    db
+      .select({ id: employees.id, code: employees.code, name: employees.name, dept: employees.dept, workLocationId: employees.workLocationId })
+      .from(employees)
+      .where(eq(employees.id, c.employeeId))
+      .limit(1)
+      .then((r) => r[0] ?? null),
+    db
+      .select()
+      .from(attendances)
+      .where(whereClause)
+      .orderBy(desc(attendances.date))
+      .offset((q.page - 1) * q.limit)
+      .limit(q.limit),
+    db.select({ count: sql<number>`count(*)::int` }).from(attendances).where(whereClause),
   ]);
-  const wl = emp?.workLocationId ? await WorkLocation.findById(emp.workLocationId).lean() : null;
+  const wl = empRow?.workLocationId ? await resolveWorkLocation(empRow.workLocationId) : null;
+  const total = totalRows[0]?.count ?? 0;
 
   res.json({
-    employee: emp ? { id: String(emp._id), code: emp.code, name: emp.name, dept: emp.dept } : null,
+    employee: empRow ? { id: empRow.id, code: empRow.code, name: empRow.name, dept: empRow.dept } : null,
     assignedWorkLocation: serializeWorkLocationSummary(wl),
-    items: items.map((r: any) => ({
-      ...r,
-      id: String(r._id),
+    items: items.map((r) => ({
+      ...serializeAttendance(r),
       durationSeconds:
         r.inAt && r.outAt
           ? Math.max(0, Math.floor((new Date(r.outAt).getTime() - new Date(r.inAt).getTime()) / 1000))
@@ -286,6 +338,7 @@ export const getAttendanceMy: RequestHandler = async (req, res) => {
  */
 export const getAttendanceLocations: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   if (c.role === 'employee') throw forbidden('GPS attendance monitoring is available only to HR and managers.');
 
   const q = parse(
@@ -303,66 +356,87 @@ export const getAttendanceLocations: RequestHandler = async (req, res) => {
   );
 
   if (q.employeeId) await assertCanView(c, q.employeeId);
-  const scope = await scopeFilter(c, 'employeeId');
-  const filter: any = { ...scope };
+  const scopeIds = await visibleEmployeeIds(c);
 
-  if (q.employeeId) filter.employeeId = q.employeeId;
-  if (q.date) {
-    filter.date = q.date;
-  } else if (q.from || q.to) {
-    filter.date = { ...(q.from ? { $gte: q.from } : {}), ...(q.to ? { $lte: q.to } : {}) };
+  if (scopeIds !== null && !scopeIds.length) {
+    return res.json({
+      items: [],
+      summary: { total: 0, verified: 0, outsideRadius: 0, flagged: 0, pendingReview: 0 },
+      total: 0,
+      page: q.page,
+      limit: q.limit,
+    });
   }
-  if (q.gpsStatus && q.gpsStatus !== 'All') filter.gpsStatus = q.gpsStatus;
-  if (q.reviewStatus && q.reviewStatus !== 'All') filter['gpsReview.status'] = q.reviewStatus;
-  if (q.workLocationId) filter.assignedWorkLocationId = q.workLocationId;
+
+  const baseConds: SQL[] = [];
+  if (scopeIds !== null) baseConds.push(inArray(attendances.employeeId, scopeIds));
+  if (q.date) baseConds.push(eq(attendances.date, q.date));
+  else {
+    if (q.from) baseConds.push(gte(attendances.date, q.from));
+    if (q.to) baseConds.push(lte(attendances.date, q.to));
+  }
+
+  const filterConds: SQL[] = [...baseConds];
+  if (q.employeeId) filterConds.push(eq(attendances.employeeId, q.employeeId));
+  if (q.gpsStatus && q.gpsStatus !== 'All') filterConds.push(eq(attendances.gpsStatus, q.gpsStatus));
+  if (q.reviewStatus && q.reviewStatus !== 'All') filterConds.push(eq(attendances.gpsReviewStatus, q.reviewStatus));
+  if (q.workLocationId) filterConds.push(eq(attendances.assignedWorkLocationId, q.workLocationId));
 
   if (q.q) {
-    const rx = new RegExp(q.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
-    const empScope = await visibleEmployeeIds(c);
-    const matchingEmps = await Employee.find(
-      { ...(empScope ? { _id: { $in: empScope } } : {}), $or: [{ name: rx }, { code: rx }, { dept: rx }] },
-      { _id: 1 },
-    ).lean();
-    const matchIds = matchingEmps.map((e) => e._id);
-    if (q.employeeId) {
-      if (!matchIds.some((id) => String(id) === q.employeeId)) filter.employeeId = { $in: [] };
-    } else {
-      filter.employeeId = { $in: matchIds };
+    const pattern = `%${escapeLike(q.q)}%`;
+    const empConds: SQL[] = [or(ilike(employees.name, pattern), ilike(employees.code, pattern), ilike(employees.dept, pattern))!];
+    if (scopeIds !== null) empConds.push(inArray(employees.id, scopeIds));
+    const matchingEmps = await db.select({ id: employees.id }).from(employees).where(and(...empConds));
+    const matchIds = matchingEmps.map((e) => e.id);
+    if (!matchIds.length) {
+      return res.json({
+        items: [],
+        summary: { total: 0, verified: 0, outsideRadius: 0, flagged: 0, pendingReview: 0 },
+        total: 0,
+        page: q.page,
+        limit: q.limit,
+      });
     }
+    filterConds.push(inArray(attendances.employeeId, matchIds));
   }
 
-  const [items, total, aggCounts] = await Promise.all([
-    Attendance.find(filter)
-      .sort({ date: -1, inAt: -1 })
-      .skip((q.page - 1) * q.limit)
-      .limit(q.limit)
-      .populate('employeeId', 'code name dept designation')
-      .lean(),
-    Attendance.countDocuments(filter),
-    Attendance.aggregate([
-      { $match: { ...scope, ...(filter.date ? { date: filter.date } : {}) } },
-      {
-        $group: {
-          _id: null,
-          total: { $sum: 1 },
-          verified: { $sum: { $cond: [{ $eq: ['$gpsStatus', 'Verified'] }, 1, 0] } },
-          outsideRadius: { $sum: { $cond: [{ $eq: ['$gpsStatus', 'Outside Radius'] }, 1, 0] } },
-          flagged: { $sum: { $cond: [{ $eq: ['$gpsStatus', 'Flagged'] }, 1, 0] } },
-          pendingReview: { $sum: { $cond: [{ $eq: ['$gpsReview.status', 'Pending'] }, 1, 0] } },
-        },
-      },
-    ]),
+  const whereClause = filterConds.length ? and(...filterConds) : undefined;
+  const summaryWhere = baseConds.length ? and(...baseConds) : undefined;
+
+  const [rows, totalRows, aggRows] = await Promise.all([
+    db
+      .select({
+        att: attendances,
+        emp: { id: employees.id, code: employees.code, name: employees.name, dept: employees.dept },
+      })
+      .from(attendances)
+      .leftJoin(employees, eq(attendances.employeeId, employees.id))
+      .where(whereClause)
+      .orderBy(desc(attendances.date), desc(attendances.inAt))
+      .offset((q.page - 1) * q.limit)
+      .limit(q.limit),
+    db.select({ count: sql<number>`count(*)::int` }).from(attendances).where(whereClause),
+    db
+      .select({
+        total: sql<number>`count(*)::int`,
+        verified: sql<number>`count(*) filter (where ${attendances.gpsStatus} = 'Verified')::int`,
+        outsideRadius: sql<number>`count(*) filter (where ${attendances.gpsStatus} = 'Outside Radius')::int`,
+        flagged: sql<number>`count(*) filter (where ${attendances.gpsStatus} = 'Flagged')::int`,
+        pendingReview: sql<number>`count(*) filter (where ${attendances.gpsReviewStatus} = 'Pending')::int`,
+      })
+      .from(attendances)
+      .where(summaryWhere),
   ]);
 
-  const counts = aggCounts[0] || { total: 0, verified: 0, outsideRadius: 0, flagged: 0, pendingReview: 0 };
+  const counts = aggRows[0] || { total: 0, verified: 0, outsideRadius: 0, flagged: 0, pendingReview: 0 };
+  const total = totalRows[0]?.count ?? 0;
 
   res.json({
-    items: items.map((r: any) => ({
-      id: String(r._id),
-      date: r.date,
-      employee: r.employeeId
-        ? { id: String(r.employeeId._id), code: r.employeeId.code, name: r.employeeId.name, dept: r.employeeId.dept }
-        : null,
+    items: rows.map(({ att: r, emp }) => ({
+      id: r.id,
+      _id: r.id,
+      date: fromDbDate(r.date),
+      employee: emp ? { id: emp.id, code: emp.code, name: emp.name, dept: emp.dept } : null,
       inAt: r.inAt,
       outAt: r.outAt,
       inTime: r.inTime,
@@ -370,7 +444,7 @@ export const getAttendanceLocations: RequestHandler = async (req, res) => {
       mode: r.mode,
       status: r.status,
       minutes: r.minutes,
-      assignedWorkLocationId: r.assignedWorkLocationId ? String(r.assignedWorkLocationId) : null,
+      assignedWorkLocationId: r.assignedWorkLocationId ? r.assignedWorkLocationId : null,
       workLocationSnapshot: r.workLocationSnapshot || null,
       inLocation: r.inLocation || null,
       outLocation: r.outLocation || null,
@@ -378,15 +452,14 @@ export const getAttendanceLocations: RequestHandler = async (req, res) => {
       distanceMeters: r.distanceMeters ?? null,
       gpsAccuracyMeters: r.gpsAccuracyMeters ?? null,
       exceptionReason: r.exceptionReason || '',
-      gpsReview: r.gpsReview || { status: 'None', note: '' },
+      gpsReview: {
+        status: r.gpsReviewStatus || 'None',
+        reviewedBy: r.gpsReviewBy ?? undefined,
+        reviewedAt: r.gpsReviewAt ?? undefined,
+        note: r.gpsReviewNote || '',
+      },
     })),
-    summary: {
-      total: counts.total,
-      verified: counts.verified,
-      outsideRadius: counts.outsideRadius,
-      flagged: counts.flagged,
-      pendingReview: counts.pendingReview,
-    },
+    summary: counts,
     total,
     page: q.page,
     limit: q.limit,
@@ -398,29 +471,35 @@ export const getAttendanceLocations: RequestHandler = async (req, res) => {
  */
 export const postAttendanceLocationsReview: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const id = parse(objectId, req.params.id);
   const b = parse(gpsReviewSchema, req.body);
 
-  const a = await Attendance.findById(id);
+  const [a] = await db.select().from(attendances).where(eq(attendances.id, id)).limit(1);
   if (!a) throw notFound('Attendance record');
   if (isSelf(c, a.employeeId)) throw forbidden('You cannot review your own GPS exception.');
 
-  a.gpsReview = {
-    status: b.decision,
-    reviewedBy: c.userId,
-    reviewedAt: new Date(),
-    note: b.note || '',
-  } as any;
-  await a.save();
+  const now = new Date();
+  const [upd] = await db
+    .update(attendances)
+    .set({
+      gpsReviewStatus: b.decision,
+      gpsReviewBy: c.userId,
+      gpsReviewAt: now,
+      gpsReviewNote: b.note || '',
+      updatedAt: now,
+    })
+    .where(eq(attendances.id, id))
+    .returning();
 
-  await audit(req, `GPS attendance exception ${b.decision.toLowerCase()}`, 'Attendance', a._id, {
-    employeeId: String(a.employeeId),
-    date: a.date,
+  await audit(req, `GPS attendance exception ${b.decision.toLowerCase()}`, 'Attendance', a.id, {
+    employeeId: a.employeeId,
+    date: fromDbDate(a.date),
     gpsStatus: a.gpsStatus,
     note: b.note || '',
   });
 
-  res.json(a.toObject());
+  res.json(serializeAttendance(upd));
 };
 
 /** Register for one employee and month with per-day status (leave > holiday/weekend > attendance).
@@ -428,30 +507,45 @@ export const postAttendanceLocationsReview: RequestHandler = async (req, res) =>
  */
 export const getAttendanceRegister: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const q = parse(z.object({ employeeId: objectId.optional(), month: monthStr }), req.query);
   const employeeId = q.employeeId || (c.employeeId ? String(c.employeeId) : null);
   if (!employeeId) throw badRequest('Choose an employee.');
   await assertCanView(c, employeeId);
-  const emp = await Employee.findById(employeeId).lean();
+  const [emp] = await db.select().from(employees).where(eq(employees.id, employeeId)).limit(1);
   if (!emp) throw notFound('Employee');
   const s = await getSettings();
   const mStart = monthStart(q.month);
   const mEnd = monthEnd(q.month);
-  const from = mStart > emp.doj ? mStart : emp.doj;
-  const to = emp.lwd && emp.lwd < mEnd ? emp.lwd : mEnd;
+  const empDoj = fromDbDate(emp.doj);
+  const empLwd = fromDbDate(emp.lwd);
+  const from = mStart > empDoj ? mStart : empDoj;
+  const to = empLwd && empLwd < mEnd ? empLwd : mEnd;
   const today = todayIST();
   const cal = await loadCalendar(mStart, mEnd, s.weekendDays);
-  const days = from <= to ? await dayInfos(emp._id, from, to, cal, today) : [];
-  const [recs, hols, leaves, corrs] = await Promise.all([
-    Attendance.find({ employeeId, date: { $gte: mStart, $lte: mEnd } }).lean(),
-    Holiday.find({ date: { $gte: mStart, $lte: mEnd } }).lean(),
-    Leave.find({ employeeId, status: { $in: ['Approved', 'Pending'] }, from: { $lte: mEnd }, to: { $gte: mStart } }).lean(),
-    AttendanceCorrection.find({ employeeId, date: { $gte: mStart, $lte: mEnd } }).sort({ createdAt: -1 }).lean(),
+  const days = from <= to ? await dayInfos(emp.id, from, to, cal, today) : [];
+  const [recs, hols, leaveRows, corrs] = await Promise.all([
+    db.select().from(attendances).where(and(eq(attendances.employeeId, employeeId), gte(attendances.date, mStart), lte(attendances.date, mEnd))),
+    db.select().from(holidays).where(and(gte(holidays.date, mStart), lte(holidays.date, mEnd))),
+    db
+      .select()
+      .from(leaves)
+      .where(and(eq(leaves.employeeId, employeeId), inArray(leaves.status, ['Approved', 'Pending']), lte(leaves.from, mEnd), gte(leaves.to, mStart))),
+    db
+      .select()
+      .from(attendanceCorrections)
+      .where(and(eq(attendanceCorrections.employeeId, employeeId), gte(attendanceCorrections.date, mStart), lte(attendanceCorrections.date, mEnd)))
+      .orderBy(desc(attendanceCorrections.createdAt)),
   ]);
-  const recMap = new Map(recs.map((r) => [r.date, r]));
-  const holMap = new Map(hols.map((h) => [h.date, h.name]));
-  const corrMap = new Map<string, any>();
-  for (const cItem of corrs) if (!corrMap.has(cItem.date)) corrMap.set(cItem.date, cItem);
+
+  const recMap = new Map(recs.map((r) => [fromDbDate(r.date), serializeAttendance(r)]));
+  const holMap = new Map(hols.map((h) => [fromDbDate(h.date), h.name]));
+  const corrMap = new Map<string, typeof corrs[number]>();
+  for (const cItem of corrs) {
+    const d = fromDbDate(cItem.date);
+    if (!corrMap.has(d)) corrMap.set(d, cItem);
+  }
+  const normalizedLeaves = leaveRows.map((l) => ({ ...l, from: fromDbDate(l.from), to: fromDbDate(l.to) }));
 
   const summary = { present: 0, half: 0, absent: 0, leave: 0, lop: 0, missing: 0, late: 0 };
   for (const d of days) {
@@ -461,17 +555,17 @@ export const getAttendanceRegister: RequestHandler = async (req, res) => {
     if (d.kind === 'leave' || d.kind === 'leave-lop') summary.leave++;
     if (d.kind === 'missing') summary.missing++;
     summary.lop += d.lop;
-    const rec: any = recMap.get(d.date);
+    const rec = recMap.get(d.date);
     if (rec && (d.kind === 'present' || d.kind === 'half') && rec.inTime && rec.inTime > '09:30') {
       summary.late++;
     }
   }
   res.json({
-    employee: { id: String(emp._id), code: emp.code, name: emp.name, dept: emp.dept, designation: emp.designation },
+    employee: { id: emp.id, code: emp.code, name: emp.name, dept: emp.dept, designation: emp.designation },
     month: q.month,
     days: days.map((d) => {
-      const rec: any = recMap.get(d.date);
-      const lv = leaves.find((l) => l.from <= d.date && l.to >= d.date);
+      const rec = recMap.get(d.date);
+      const lv = normalizedLeaves.find((l) => l.from <= d.date && l.to >= d.date);
       const corr = corrMap.get(d.date);
       const holidayName = holMap.get(d.date) || null;
       const isLate = !!(rec && (d.kind === 'present' || d.kind === 'half') && rec.inTime && rec.inTime > '09:30');
@@ -481,7 +575,7 @@ export const getAttendanceRegister: RequestHandler = async (req, res) => {
         isLate,
         leave: lv ? { type: lv.type, status: lv.status, halfDay: !!lv.halfDay, reason: lv.reason } : null,
         correction: corr
-          ? { id: String(corr._id), status: corr.status, inTime: corr.inTime, outTime: corr.outTime, mode: corr.mode, reason: corr.reason, decisionReason: corr.decisionReason || '' }
+          ? { id: corr.id, status: corr.status, inTime: corr.inTime, outTime: corr.outTime, mode: corr.mode, reason: corr.reason, decisionReason: corr.decisionReason || '' }
           : null,
         record: rec
           ? {
@@ -513,26 +607,52 @@ export const getAttendanceRegister: RequestHandler = async (req, res) => {
  */
 export const getAttendanceDaily: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   if (c.role === 'employee') throw forbidden();
   const q = parse(z.object({ date: dateStr.optional() }), req.query);
   const date = q.date || todayIST();
   const ids = await visibleEmployeeIds(c);
-  const emps = await Employee.find({ ...(ids ? { _id: { $in: ids } } : {}), doj: { $lte: date }, status: { $ne: 'Exited' } }, { code: 1, name: 1, dept: 1 }).sort({ name: 1 }).lean();
-  const recs = await Attendance.find({ date, employeeId: { $in: emps.map((e) => e._id) } }).lean();
-  const leaves = await Leave.find({ status: 'Approved', from: { $lte: date }, to: { $gte: date }, employeeId: { $in: emps.map((e) => e._id) } }).lean();
-  const s = await getSettings();
+  if (ids !== null && !ids.length) {
+    const s = await getSettings();
+    const cal = await loadCalendar(date, date, s.weekendDays);
+    const holiday = cal.holidays.has(date)
+      ? (await db.select({ name: holidays.name }).from(holidays).where(eq(holidays.date, date)).limit(1))[0]?.name ?? null
+      : null;
+    const weekend = cal.weekend.has(new Date(date + 'T00:00:00Z').getUTCDay());
+    return res.json({ date, holiday, weekend, rows: [] });
+  }
+  const empConds: SQL[] = [lte(employees.doj, date), ne(employees.status, 'Exited')];
+  if (ids !== null) empConds.push(inArray(employees.id, ids));
+  const emps = await db
+    .select({ id: employees.id, code: employees.code, name: employees.name, dept: employees.dept })
+    .from(employees)
+    .where(and(...empConds))
+    .orderBy(asc(employees.name));
+  const empIds = emps.map((e) => e.id);
+  const [recs, leaveRows, s] = await Promise.all([
+    empIds.length ? db.select().from(attendances).where(and(eq(attendances.date, date), inArray(attendances.employeeId, empIds))) : [],
+    empIds.length
+      ? db
+          .select()
+          .from(leaves)
+          .where(and(eq(leaves.status, 'Approved'), lte(leaves.from, date), gte(leaves.to, date), inArray(leaves.employeeId, empIds)))
+      : [],
+    getSettings(),
+  ]);
   const cal = await loadCalendar(date, date, s.weekendDays);
-  const holiday = cal.holidays.has(date) ? (await Holiday.findOne({ date }).lean())?.name : null;
+  const holiday = cal.holidays.has(date)
+    ? (await db.select({ name: holidays.name }).from(holidays).where(eq(holidays.date, date)).limit(1))[0]?.name ?? null
+    : null;
   const weekend = cal.weekend.has(new Date(date + 'T00:00:00Z').getUTCDay());
   res.json({
     date,
     holiday,
     weekend,
     rows: emps.map((e) => {
-      const r = recs.find((x) => String(x.employeeId) === String(e._id));
-      const l = leaves.find((x) => String(x.employeeId) === String(e._id));
+      const r = recs.find((x) => x.employeeId === e.id);
+      const l = leaveRows.find((x) => x.employeeId === e.id);
       return {
-        employeeId: String(e._id),
+        employeeId: e.id,
         code: e.code,
         name: e.name,
         dept: e.dept,
@@ -541,9 +661,9 @@ export const getAttendanceDaily: RequestHandler = async (req, res) => {
         outTime: r?.outTime || '',
         mode: r?.mode || '',
         minutes: r?.minutes || 0,
-        gpsStatus: (r as any)?.gpsStatus || '',
-        distanceMeters: (r as any)?.distanceMeters ?? null,
-        workLocationName: (r as any)?.workLocationSnapshot?.name || '',
+        gpsStatus: r?.gpsStatus || '',
+        distanceMeters: r?.distanceMeters ?? null,
+        workLocationName: r?.workLocationSnapshot?.name || '',
       };
     }),
   });
@@ -554,32 +674,79 @@ export const getAttendanceDaily: RequestHandler = async (req, res) => {
  */
 export const putAttendanceByEmployeeIdByDate: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const employeeId = parse(objectId, req.params.employeeId);
   const date = parse(dateStr, req.params.date);
-  const b = parse(z.object({ status: z.enum(['Present', 'Half-day', 'Absent']), inTime: z.union([z.literal(''), timeStr]).optional(), outTime: z.union([z.literal(''), timeStr]).optional(), mode: z.enum(['Office', 'WFH', 'Client site']).default('Office'), reason: reqStr(300) }), req.body);
+  const b = parse(
+    z.object({
+      status: z.enum(['Present', 'Half-day', 'Absent']),
+      inTime: z.union([z.literal(''), timeStr]).optional(),
+      outTime: z.union([z.literal(''), timeStr]).optional(),
+      mode: z.enum(['Office', 'WFH', 'Client site']).default('Office'),
+      reason: reqStr(300),
+    }),
+    req.body,
+  );
   if (isSelf(c, employeeId)) throw forbidden('You cannot edit your own attendance; submit a correction instead.');
   if (date > todayIST()) throw badRequest('Attendance cannot be recorded for a future date.');
   if (b.inTime && b.outTime && b.outTime <= b.inTime) throw badRequest('Out time must be after in time.');
   const minutes = b.inTime && b.outTime ? minutesBetween(b.inTime, b.outTime) : 0;
-  const a = await Attendance.findOneAndUpdate({ employeeId, date }, { status: b.status, inTime: b.inTime || '', outTime: b.outTime || '', mode: b.mode, minutes, source: 'hr' }, { upsert: true, returnDocument: 'after' });
-  await audit(req, 'Attendance set by HR', 'Attendance', a._id, { date, status: b.status, reason: b.reason });
-  res.json(a.toObject());
+  const [a] = await db
+    .insert(attendances)
+    .values({
+      employeeId,
+      date,
+      status: b.status,
+      inTime: b.inTime || '',
+      outTime: b.outTime || '',
+      mode: b.mode,
+      minutes,
+      source: 'hr',
+    })
+    .onConflictDoUpdate({
+      target: [attendances.employeeId, attendances.date],
+      set: {
+        status: b.status,
+        inTime: b.inTime || '',
+        outTime: b.outTime || '',
+        mode: b.mode,
+        minutes,
+        source: 'hr',
+        updatedAt: new Date(),
+      },
+    })
+    .returning();
+  await audit(req, 'Attendance set by HR', 'Attendance', a.id, { date, status: b.status, reason: b.reason });
+  res.json(serializeAttendance(a));
 };
 
 /** POST /api/v1/attendance/corrections */
 export const postAttendanceCorrections: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
+  if (!c.employeeId) throw forbidden();
   const b = parse(corrSchema, req.body);
   if (b.date > todayIST()) throw badRequest('Corrections can only be requested for today or past dates.');
   if (b.outTime <= b.inTime) throw badRequest('Out time must be after in time.');
-  const emp = await Employee.findById(c.employeeId).lean();
-  if (!emp || b.date < emp.doj) throw badRequest('The date is before your joining date.');
+  const [emp] = await db.select({ doj: employees.doj }).from(employees).where(eq(employees.id, c.employeeId)).limit(1);
+  if (!emp || b.date < fromDbDate(emp.doj)) throw badRequest('The date is before your joining date.');
   try {
-    const r = await AttendanceCorrection.create(<any>{ employeeId: c.employeeId, ...b, status: 'Pending' });
-    await audit(req, 'Attendance correction requested', 'AttendanceCorrection', r._id, { date: b.date });
-    res.status(201).json(r.toObject());
+    const [r] = await db
+      .insert(attendanceCorrections)
+      .values({
+        employeeId: c.employeeId,
+        date: b.date,
+        inTime: b.inTime,
+        outTime: b.outTime,
+        mode: b.mode,
+        reason: b.reason,
+        status: 'Pending',
+      })
+      .returning();
+    await audit(req, 'Attendance correction requested', 'AttendanceCorrection', r.id, { date: b.date });
+    res.status(201).json({ ...withId(r), date: fromDbDate(r.date) });
   } catch (e: any) {
-    if (e?.code === 11000) throw conflict('You already have a pending correction for this date.');
+    if (isPgErrorCode(e, '23505')) throw conflict('You already have a pending correction for this date.');
     throw e;
   }
 };
@@ -587,42 +754,104 @@ export const postAttendanceCorrections: RequestHandler = async (req, res) => {
 /** GET /api/v1/attendance/corrections */
 export const getAttendanceCorrections: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const q = parse(z.object({ status: z.enum(['Pending', 'Approved', 'Rejected', 'Cancelled']).optional(), mine: z.enum(['1', '0']).optional() }), req.query);
-  const f: any = q.mine === '1' ? { employeeId: c.employeeId } : await scopeFilter(c);
-  if (q.status) f.status = q.status;
-  const items = await AttendanceCorrection.find(f).sort({ createdAt: -1 }).limit(500).populate('employeeId', 'code name').lean();
-  res.json({ items });
+  const conds: SQL[] = [];
+  if (q.mine === '1') {
+    if (!c.employeeId) return res.json({ items: [] });
+    conds.push(eq(attendanceCorrections.employeeId, c.employeeId));
+  } else {
+    const ids = await visibleEmployeeIds(c);
+    if (ids !== null) {
+      if (!ids.length) return res.json({ items: [] });
+      conds.push(inArray(attendanceCorrections.employeeId, ids));
+    }
+  }
+  if (q.status) conds.push(eq(attendanceCorrections.status, q.status));
+  const rows = await db
+    .select({
+      corr: attendanceCorrections,
+      emp: { id: employees.id, code: employees.code, name: employees.name },
+    })
+    .from(attendanceCorrections)
+    .leftJoin(employees, eq(attendanceCorrections.employeeId, employees.id))
+    .where(conds.length ? and(...conds) : undefined)
+    .orderBy(desc(attendanceCorrections.createdAt))
+    .limit(500);
+  res.json({
+    items: rows.map(({ corr, emp }) => ({
+      ...withId(corr),
+      date: fromDbDate(corr.date),
+      employeeId: emp ? { id: emp.id, _id: emp.id, code: emp.code, name: emp.name } : corr.employeeId,
+    })),
+  });
 };
 
 /** POST /api/v1/attendance/corrections/:id/:decision */
 export const postAttendanceCorrectionsByIdByDecision: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const id = parse(objectId, req.params.id);
   const decision = parse(z.enum(['approve', 'reject', 'cancel']), req.params.decision);
   const b = parse(z.object({ reason: str(500).optional() }), req.body);
-  const r = await AttendanceCorrection.findById(id).lean();
+  const [r] = await db.select().from(attendanceCorrections).where(eq(attendanceCorrections.id, id)).limit(1);
   if (!r) throw notFound('Correction');
+  const rDate = fromDbDate(r.date);
   if (decision === 'cancel') {
     if (!isSelf(c, r.employeeId)) throw forbidden();
-    const u = await AttendanceCorrection.findOneAndUpdate({ _id: id, status: 'Pending' }, { status: 'Cancelled' }, { returnDocument: 'after' });
+    const [u] = await db
+      .update(attendanceCorrections)
+      .set({ status: 'Cancelled', updatedAt: new Date() })
+      .where(and(eq(attendanceCorrections.id, id), eq(attendanceCorrections.status, 'Pending')))
+      .returning();
     if (!u) throw conflict('Only pending corrections can be cancelled.');
-    return res.json(u.toObject());
+    return res.json({ ...withId(u), date: fromDbDate(u.date) });
   }
   await assertCanDecide(c, r.employeeId);
   if (decision === 'reject' && !b.reason) throw badRequest('Give a reason when rejecting.');
-  const out = await withTxn(async (session) => {
-    const u = await AttendanceCorrection.findOneAndUpdate({ _id: id, status: 'Pending' }, { status: decision === 'approve' ? 'Approved' : 'Rejected', reviewerId: c.userId, decidedAt: new Date(), decisionReason: b.reason || '' }, { returnDocument: 'after', session });
+  const out = await withTxn(async (tx) => {
+    const now = new Date();
+    const [u] = await tx
+      .update(attendanceCorrections)
+      .set({
+        status: decision === 'approve' ? 'Approved' : 'Rejected',
+        reviewerId: c.userId,
+        decidedAt: now,
+        decisionReason: b.reason || '',
+        updatedAt: now,
+      })
+      .where(and(eq(attendanceCorrections.id, id), eq(attendanceCorrections.status, 'Pending')))
+      .returning();
     if (!u) throw conflict('This correction has already been decided.');
     if (decision === 'approve') {
       const minutes = minutesBetween(r.inTime, r.outTime);
-      await Attendance.findOneAndUpdate(
-        { employeeId: r.employeeId, date: r.date },
-        { inTime: r.inTime, outTime: r.outTime, mode: r.mode, minutes, status: statusFor(minutes), source: 'correction' },
-        { upsert: true, returnDocument: 'after', session },
-      );
+      await tx
+        .insert(attendances)
+        .values({
+          employeeId: r.employeeId,
+          date: rDate,
+          inTime: r.inTime,
+          outTime: r.outTime,
+          mode: r.mode,
+          minutes,
+          status: statusFor(minutes),
+          source: 'correction',
+        })
+        .onConflictDoUpdate({
+          target: [attendances.employeeId, attendances.date],
+          set: {
+            inTime: r.inTime,
+            outTime: r.outTime,
+            mode: r.mode,
+            minutes,
+            status: statusFor(minutes),
+            source: 'correction',
+            updatedAt: now,
+          },
+        });
     }
-    await audit(req, decision === 'approve' ? 'Attendance correction approved' : 'Attendance correction rejected', 'AttendanceCorrection', id, { date: r.date, reason: b.reason }, session);
-    return u.toObject();
+    await audit(req, decision === 'approve' ? 'Attendance correction approved' : 'Attendance correction rejected', 'AttendanceCorrection', id, { date: rDate, reason: b.reason }, tx);
+    return { ...withId(u), date: fromDbDate(u.date) };
   });
   res.json(out);
 };
@@ -635,41 +864,82 @@ export const getLeaveBalances: RequestHandler = async (req, res) => {
   const employeeId = q.employeeId || (c.employeeId ? String(c.employeeId) : null);
   if (!employeeId) throw badRequest('Choose an employee.');
   await assertCanView(c, employeeId);
-  res.json({ year: q.year || +todayIST().slice(0, 4), balances: await balances(employeeId, q.year || +todayIST().slice(0, 4)) });
+  const yr = q.year || +todayIST().slice(0, 4);
+  res.json({ year: yr, balances: await balances(employeeId, yr) });
 };
 
 /** GET /api/v1/leave */
 export const getLeave: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const q = parse(z.object({ status: z.enum(['Pending', 'Approved', 'Rejected', 'Cancelled']).optional(), mine: z.enum(['1', '0']).optional(), from: dateStr.optional(), to: dateStr.optional(), employeeId: objectId.optional() }), req.query);
-  let f: any = q.mine === '1' ? { employeeId: c.employeeId } : await scopeFilter(c);
+  const db = getDb();
+  const q = parse(
+    z.object({
+      status: z.enum(['Pending', 'Approved', 'Rejected', 'Cancelled']).optional(),
+      mine: z.enum(['1', '0']).optional(),
+      from: dateStr.optional(),
+      to: dateStr.optional(),
+      employeeId: objectId.optional(),
+    }),
+    req.query,
+  );
+  const conds: SQL[] = [];
+  const scopeIds = q.mine === '1' ? (c.employeeId ? [c.employeeId] : []) : await visibleEmployeeIds(c);
   if (q.employeeId) {
     await assertCanView(c, q.employeeId);
-    f = { employeeId: q.employeeId };
+    conds.push(eq(leaves.employeeId, q.employeeId));
+  } else if (scopeIds !== null) {
+    if (!scopeIds.length) return res.json({ items: [] });
+    conds.push(inArray(leaves.employeeId, scopeIds));
   }
-  if (q.status) f.status = q.status;
-  if (q.from) f.to = { $gte: q.from };
-  if (q.to) f.from = { $lte: q.to };
-  const items = await Leave.find(f).sort({ from: -1 }).limit(500).populate('employeeId', 'code name dept').lean();
-  if (c.role !== 'employee' && q.mine !== '1' && items.length) {
-    const scope = await scopeFilter(c);
-    const minFrom = items.reduce((m: string, x: any) => (x.from < m ? x.from : m), '9999-12-31');
-    const maxTo = items.reduce((m: string, x: any) => (x.to > m ? x.to : m), '');
-    const peers = await Leave.find({ ...scope, status: { $in: ['Approved', 'Pending'] }, from: { $lte: maxTo }, to: { $gte: minFrom } })
-      .populate('employeeId', 'name')
-      .lean();
+  if (q.status) conds.push(eq(leaves.status, q.status));
+  if (q.from) conds.push(gte(leaves.to, q.from));
+  if (q.to) conds.push(lte(leaves.from, q.to));
+
+  const rows = await db
+    .select({
+      lv: leaves,
+      emp: { id: employees.id, code: employees.code, name: employees.name, dept: employees.dept },
+    })
+    .from(leaves)
+    .leftJoin(employees, eq(leaves.employeeId, employees.id))
+    .where(conds.length ? and(...conds) : undefined)
+    .orderBy(desc(leaves.from))
+    .limit(500);
+
+  const serialized = rows.map(({ lv, emp }) => ({
+    ...withId(lv),
+    from: fromDbDate(lv.from),
+    to: fromDbDate(lv.to),
+    employeeId: emp ? { id: emp.id, _id: emp.id, code: emp.code, name: emp.name, dept: emp.dept } : lv.employeeId,
+  }));
+
+  if (c.role !== 'employee' && q.mine !== '1' && serialized.length) {
+    const visibleIds = await visibleEmployeeIds(c);
+    const minFrom = serialized.reduce((m, x) => (x.from < m ? x.from : m), '9999-12-31');
+    const maxTo = serialized.reduce((m, x) => (x.to > m ? x.to : m), '');
+    const peerConds: SQL[] = [inArray(leaves.status, ['Approved', 'Pending']), lte(leaves.from, maxTo), gte(leaves.to, minFrom)];
+    if (visibleIds !== null && visibleIds.length) peerConds.push(inArray(leaves.employeeId, visibleIds));
+    const peers = await db
+      .select({
+        id: leaves.id,
+        employeeId: leaves.employeeId,
+        from: leaves.from,
+        to: leaves.to,
+        empName: employees.name,
+      })
+      .from(leaves)
+      .leftJoin(employees, eq(leaves.employeeId, employees.id))
+      .where(and(...peerConds));
     return res.json({
-      items: items.map((l: any) => {
-        const empId = String(l.employeeId?._id ?? l.employeeId);
-        const overlaps = peers.filter(
-          (p: any) => String(p._id) !== String(l._id) && String(p.employeeId?._id ?? p.employeeId) !== empId && p.from <= l.to && p.to >= l.from,
-        );
-        const overlappingPeers = Array.from(new Set(overlaps.map((p: any) => p.employeeId?.name).filter(Boolean)));
+      items: serialized.map((l) => {
+        const empId = typeof l.employeeId === 'object' ? l.employeeId.id : l.employeeId;
+        const overlaps = peers.filter((p) => p.id !== l.id && p.employeeId !== empId && fromDbDate(p.from) <= l.to && fromDbDate(p.to) >= l.from);
+        const overlappingPeers = Array.from(new Set(overlaps.map((p) => p.empName).filter(Boolean) as string[]));
         return { ...l, overlappingPeers };
       }),
     });
   }
-  res.json({ items });
+  res.json({ items: serialized });
 };
 
 /** POST /api/v1/leave */
@@ -678,11 +948,15 @@ export const postLeave: RequestHandler = async (req, res) => {
 };
 
 /** POST /api/v1/leave/:id/approve */
-export const postLeaveByIdApprove: RequestHandler = async (req, res) => res.json(await decideLeave(req, parse(objectId, req.params.id), true, parse(z.object({ reason: str(500).optional() }), req.body).reason));
+export const postLeaveByIdApprove: RequestHandler = async (req, res) =>
+  res.json(await decideLeave(req, parse(objectId, req.params.id), true, parse(z.object({ reason: str(500).optional() }), req.body).reason));
 
 /** POST /api/v1/leave/:id/reject */
-export const postLeaveByIdReject: RequestHandler = async (req, res) => res.json(await decideLeave(req, parse(objectId, req.params.id), false, parse(z.object({ reason: reqStr(500) }), req.body).reason));
-export const postLeaveByIdReconsider: RequestHandler = async (req, res) => res.json(await reconsiderLeave(req, parse(objectId, req.params.id), parse(z.object({ reason: str(500).optional() }), req.body).reason));
+export const postLeaveByIdReject: RequestHandler = async (req, res) =>
+  res.json(await decideLeave(req, parse(objectId, req.params.id), false, parse(z.object({ reason: reqStr(500) }), req.body).reason));
+
+export const postLeaveByIdReconsider: RequestHandler = async (req, res) =>
+  res.json(await reconsiderLeave(req, parse(objectId, req.params.id), parse(z.object({ reason: str(500).optional() }), req.body).reason));
 
 /** POST /api/v1/leave/:id/cancel */
 export const postLeaveByIdCancel: RequestHandler = async (req, res) => res.json(await cancelLeave(req, parse(objectId, req.params.id)));
@@ -692,33 +966,70 @@ export const postLeaveByIdCancel: RequestHandler = async (req, res) => res.json(
  */
 export const getLeaveCalendar: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const q = parse(z.object({ month: monthStr }), req.query);
-  const f: any = { ...(await scopeFilter(c)), status: { $in: ['Pending', 'Approved'] }, from: { $lte: monthEnd(q.month) }, to: { $gte: monthStart(q.month) } };
-  const [leaves, holidays] = await Promise.all([Leave.find(f).populate('employeeId', 'code name').lean(), Holiday.find({ date: { $gte: monthStart(q.month), $lte: monthEnd(q.month) } }).lean()]);
-  res.json({ leaves, holidays });
+  const mStart = monthStart(q.month);
+  const mEnd = monthEnd(q.month);
+  const scopeIds = await visibleEmployeeIds(c);
+  const leaveConds: SQL[] = [inArray(leaves.status, ['Pending', 'Approved']), lte(leaves.from, mEnd), gte(leaves.to, mStart)];
+  if (scopeIds !== null) {
+    if (!scopeIds.length) {
+      const hols = await db.select().from(holidays).where(and(gte(holidays.date, mStart), lte(holidays.date, mEnd)));
+      return res.json({ leaves: [], holidays: hols.map((h) => ({ ...withId(h), date: fromDbDate(h.date) })) });
+    }
+    leaveConds.push(inArray(leaves.employeeId, scopeIds));
+  }
+  const [leaveRows, holidayRows] = await Promise.all([
+    db
+      .select({ lv: leaves, emp: { id: employees.id, code: employees.code, name: employees.name } })
+      .from(leaves)
+      .leftJoin(employees, eq(leaves.employeeId, employees.id))
+      .where(and(...leaveConds)),
+    db.select().from(holidays).where(and(gte(holidays.date, mStart), lte(holidays.date, mEnd))),
+  ]);
+  res.json({
+    leaves: leaveRows.map(({ lv, emp }) => ({
+      ...withId(lv),
+      from: fromDbDate(lv.from),
+      to: fromDbDate(lv.to),
+      employeeId: emp ? { id: emp.id, _id: emp.id, code: emp.code, name: emp.name } : lv.employeeId,
+    })),
+    holidays: holidayRows.map((h) => ({ ...withId(h), date: fromDbDate(h.date) })),
+  });
 };
 
 // ---------------- Holidays ----------------
 /** GET /api/v1/holidays */
 export const getHolidays: RequestHandler = async (req, res) => {
+  const db = getDb();
   const q = parse(z.object({ year: z.coerce.number().int().min(2000).max(2100).optional() }), req.query);
   const y = q.year || +todayIST().slice(0, 4);
-  res.json({ items: await Holiday.find({ date: { $gte: `${y}-01-01`, $lte: `${y}-12-31` } }).sort({ date: 1 }).lean() });
+  const rows = await db
+    .select()
+    .from(holidays)
+    .where(and(gte(holidays.date, `${y}-01-01`), lte(holidays.date, `${y}-12-31`)))
+    .orderBy(asc(holidays.date));
+  res.json({ items: rows.map((h) => ({ ...withId(h), date: fromDbDate(h.date) })) });
 };
 
 /** POST /api/v1/holidays */
 export const postHolidays: RequestHandler = async (req, res) => {
+  const db = getDb();
   const b = parse(z.object({ date: dateStr, name: reqStr(120), optional: z.boolean().optional() }), req.body);
-  const h = await Holiday.create(b);
-  await audit(req, 'Holiday added', 'Holiday', h._id, b);
-  res.status(201).json(h.toObject());
+  const [h] = await db
+    .insert(holidays)
+    .values({ date: b.date, name: b.name, optional: !!b.optional })
+    .returning();
+  await audit(req, 'Holiday added', 'Holiday', h.id, b);
+  res.status(201).json({ ...withId(h), date: fromDbDate(h.date) });
 };
 
 /** DELETE /api/v1/holidays/:id */
 export const deleteHolidaysById: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
-  const h = await Holiday.findByIdAndDelete(id).lean();
+  const [h] = await db.delete(holidays).where(eq(holidays.id, id)).returning();
   if (!h) throw notFound('Holiday');
-  await audit(req, 'Holiday removed', 'Holiday', id, { date: h.date, name: h.name });
+  await audit(req, 'Holiday removed', 'Holiday', id, { date: fromDbDate(h.date), name: h.name });
   res.json({ ok: true });
 };

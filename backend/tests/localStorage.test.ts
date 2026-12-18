@@ -6,8 +6,7 @@ import { headObject, readLocalDownload, signedDownload, signedUpload, storageEna
 const testKey = 'receipt/2026-12/test-receipt-upload.pdf';
 
 beforeAll(() => {
-  process.env.MONGODB_URI ||= 'mongodb://localhost:27017/test';
-  process.env.MONGODB_DB ||= 'test';
+  process.env.DATABASE_URL ||= 'postgresql://postgres:postgres@localhost:5432/test';
   process.env.SESSION_SECRET ||= 'test-session-secret-at-least-32-chars-long';
 });
 

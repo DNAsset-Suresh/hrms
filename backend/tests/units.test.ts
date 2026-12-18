@@ -57,16 +57,16 @@ describe('statutory defaults', () => {
 describe('configuration and secrets', () => {
   it('names missing variables without printing any values', () => {
     try {
-      loadEnv({ MONGODB_URI: 'mongodb+srv://user:SuperSecret123@cluster0.example.net/' } as any);
+      loadEnv({ DATABASE_URL: 'postgresql://user:SuperSecret123@db.example.net:5432/hrms' } as any);
       throw new Error('should have thrown');
     } catch (e) {
       expect(e).toBeInstanceOf(ConfigError);
-      expect(String((e as Error).message)).toMatch(/MONGODB_DB/);
+      expect(String((e as Error).message)).toMatch(/SESSION_SECRET/);
       expect(String((e as Error).message)).not.toMatch(/SuperSecret123/);
     }
   });
   it('rejects a short session secret', () => {
-    expect(() => loadEnv({ MONGODB_URI: 'mongodb://x', MONGODB_DB: 'x_test', SESSION_SECRET: 'short' } as any)).toThrow(/32/);
+    expect(() => loadEnv({ DATABASE_URL: 'postgresql://postgres:postgres@127.0.0.1:5432/x_test', SESSION_SECRET: 'short' } as any)).toThrow(/32/);
   });
   it('masks identifiers and scrubs secrets from audit details', () => {
     expect(mask('ABCDE1234F')).not.toContain('ABCDE1');

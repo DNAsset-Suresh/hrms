@@ -1,20 +1,21 @@
-import type { RequestHandler } from 'express';
-import { type Response } from 'express';
+import type { RequestHandler, Response } from 'express';
+import { and, desc, eq, ilike, ne, or, sql } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
 import { loadEnv } from '../config/env.js';
+import { employees, sessions, users } from '../db/schema/index.js';
+import { EMPLOYMENT_TYPES, PERMISSION_ACTIONS, PERMISSION_MODULES, type ModulePermissions } from '../db/schema/common.js';
+import { escapeLike, fromDbDate, isPgErrorCode } from '../db/serialize.js';
 import { COOKIE } from '../middleware/auth.js';
 import { ctx } from '../middleware/context.js';
-import { Employee, Session, User } from '../models/index.js';
-import { PERMISSION_ACTIONS, PERMISSION_MODULES } from '../models/common.js';
-import { EMPLOYMENT_TYPES } from '../models/people.js';
 import { audit } from '../services/audit.js';
 import { checkPasswordPolicy, completeSetup, createInvite, hashPassword, login, revokeAllSessions, verifyPassword } from '../services/auth.js';
+import { sendUserInvitation } from '../services/email.js';
 import { createEmployeeRecords } from '../services/employees.js';
 import { getSettings } from '../services/settings.js';
 import { withTxn } from '../services/txn.js';
 import { todayIST } from '../utils/dates.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/errors.js';
 import { email, mobilePhone, objectId, parse, reqStr, str, z } from '../validators/common.js';
-import { sendUserInvitation } from '../services/email.js';
 
 function setCookie(res: Response, token: string, expires: Date) {
   const env = loadEnv();
@@ -26,15 +27,16 @@ export const postLogin: RequestHandler = async (req, res) => {
   const b = parse(z.object({ email: z.string().max(254), password: z.string().max(200) }), req.body);
   const s = await login(b.email, b.password, { ip: req.ip, userAgent: req.get('user-agent') });
   setCookie(res, s.token, s.expiresAt);
-  req.auth = { userId: s.user._id, role: s.user.role as any, displayName: s.user.displayName } as any;
-  await audit(req, 'Signed in', 'User', s.user._id, {});
+  req.auth = { userId: s.user.id, role: s.user.role as any, displayName: s.user.displayName } as any;
+  await audit(req, 'Signed in', 'User', s.user.id, {});
   res.json({ ok: true, csrfToken: s.csrfToken });
 };
 
 /** POST /api/v1/auth/logout */
 export const postLogout: RequestHandler = async (req, res) => {
   if (req.auth) {
-    await Session.deleteOne({ _id: req.auth.sessionId });
+    const db = getDb();
+    await db.delete(sessions).where(eq(sessions.id, req.auth.sessionId));
     await audit(req, 'Signed out', 'User', req.auth.userId, {});
   }
   res.clearCookie(COOKIE, { path: '/' });
@@ -44,8 +46,32 @@ export const postLogout: RequestHandler = async (req, res) => {
 /** GET /api/v1/auth/me */
 export const getMe: RequestHandler = async (req, res) => {
   const c = ctx(req);
-  const emp = c.employeeId ? await Employee.findById(c.employeeId, { code: 1, name: 1, dept: 1, designation: 1, status: 1, managerId: 1 }).lean() : null;
-  const reports = c.employeeId ? await Employee.countDocuments({ managerId: c.employeeId, status: { $ne: 'Exited' } }) : 0;
+  const db = getDb();
+  const emp = c.employeeId
+    ? (
+        await db
+          .select({
+            id: employees.id,
+            code: employees.code,
+            name: employees.name,
+            dept: employees.dept,
+            designation: employees.designation,
+            status: employees.status,
+            managerId: employees.managerId,
+          })
+          .from(employees)
+          .where(eq(employees.id, c.employeeId))
+          .limit(1)
+      )[0] ?? null
+    : null;
+  const reports = c.employeeId
+    ? (
+        await db
+          .select({ count: sql<number>`count(*)::int` })
+          .from(employees)
+          .where(and(eq(employees.managerId, c.employeeId), ne(employees.status, 'Exited')))
+      )[0]?.count ?? 0
+    : 0;
   res.json({
     user: {
       id: String(c.userId),
@@ -56,7 +82,7 @@ export const getMe: RequestHandler = async (req, res) => {
       modulePermissions: c.modulePermissions,
       isSuperAdmin: c.isSuperAdmin,
     },
-    employee: emp ? { id: String(emp._id), code: emp.code, name: emp.name, dept: emp.dept, designation: emp.designation, status: emp.status } : null,
+    employee: emp ? { id: emp.id, code: emp.code, name: emp.name, dept: emp.dept, designation: emp.designation, status: emp.status } : null,
     directReports: reports,
     csrfToken: c.csrfToken,
   });
@@ -65,16 +91,17 @@ export const getMe: RequestHandler = async (req, res) => {
 /** POST /api/v1/auth/password */
 export const postPassword: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const b = parse(z.object({ currentPassword: z.string().max(200), newPassword: z.string().max(200) }), req.body);
-  const u = await User.findById(c.userId);
+  const [u] = await db.select().from(users).where(eq(users.id, c.userId)).limit(1);
   if (!u?.passwordHash || !(await verifyPassword(u.passwordHash, b.currentPassword))) throw badRequest('Current password is incorrect.');
   if (b.currentPassword === b.newPassword) throw badRequest('Choose a password different from the current one.');
   checkPasswordPolicy(b.newPassword, u.email);
-  u.passwordHash = await hashPassword(b.newPassword);
-  u.passwordChangedAt = new Date();
-  await u.save();
-  await revokeAllSessions(u._id, c.sessionId); // sign out other devices
-  await audit(req, 'Password changed', 'User', u._id, {});
+  const passwordHash = await hashPassword(b.newPassword);
+  const now = new Date();
+  await db.update(users).set({ passwordHash, passwordChangedAt: now, updatedAt: now }).where(eq(users.id, u.id));
+  await revokeAllSessions(u.id, c.sessionId); // sign out other devices
+  await audit(req, 'Password changed', 'User', u.id, {});
   res.json({ ok: true, message: 'Password changed. Other sessions were signed out.' });
 };
 
@@ -82,20 +109,18 @@ export const postPassword: RequestHandler = async (req, res) => {
 export const postSetup: RequestHandler = async (req, res) => {
   const b = parse(z.object({ token: z.string().max(200), password: z.string().max(200) }), req.body);
   const u = await completeSetup(b.token, b.password);
-  await audit(null, 'Account setup completed', 'User', u._id, {});
+  await audit(null, 'Account setup completed', 'User', u.id, {});
   res.json({ ok: true, message: 'Your password is set. You can now sign in.' });
 };
 
 const modulePermSchema = z
-  .record(
-    z.enum(PERMISSION_MODULES),
-    z.record(z.enum(PERMISSION_ACTIONS), z.boolean()),
-  )
+  .record(z.enum(PERMISSION_MODULES), z.record(z.enum(PERMISSION_ACTIONS), z.boolean()))
   .optional();
 
 /** POST /api/v1/users */
 export const postCreateUser: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const b = parse(
     z.object({
       email: email,
@@ -104,32 +129,40 @@ export const postCreateUser: RequestHandler = async (req, res) => {
       employeeId: objectId.optional(),
       modulePermissions: modulePermSchema,
     }),
-    req.body
+    req.body,
   );
   if (b.role === 'hr' && !c.isSuperAdmin) {
     throw forbidden('Only a Super Admin can create HR Admin accounts.');
   }
   const normalizedEmail = b.email.toLowerCase().trim();
-  const existing = await User.findOne({ email: normalizedEmail });
+  const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, normalizedEmail)).limit(1);
   if (existing) throw conflict('An account with this email address already exists.');
 
-  let emp = null;
   if (b.employeeId) {
-    emp = await Employee.findById(b.employeeId);
+    const [emp] = await db.select({ id: employees.id }).from(employees).where(eq(employees.id, b.employeeId)).limit(1);
     if (!emp) throw notFound('Employee');
   }
 
-  const u = await User.create({
-    email: normalizedEmail,
-    displayName: b.displayName.trim(),
-    role: b.role,
-    employeeId: b.employeeId || null,
-    status: 'invited',
-    permissions: [],
-    ...(b.role === 'hr' && b.modulePermissions ? { modulePermissions: b.modulePermissions } : {}),
-  });
+  let u: typeof users.$inferSelect;
+  try {
+    [u] = await db
+      .insert(users)
+      .values({
+        email: normalizedEmail,
+        displayName: b.displayName.trim(),
+        role: b.role,
+        employeeId: b.employeeId || null,
+        status: 'invited',
+        permissions: [],
+        ...(b.role === 'hr' && b.modulePermissions ? { modulePermissions: b.modulePermissions as ModulePermissions } : {}),
+      })
+      .returning();
+  } catch (e) {
+    if (isPgErrorCode(e, '23505')) throw conflict('An account with this email address or linked employee already exists.');
+    throw e;
+  }
 
-  const inv = await createInvite(u._id);
+  const inv = await createInvite(u.id);
   const sendRes = await sendUserInvitation({
     to: u.email,
     name: u.displayName,
@@ -137,18 +170,18 @@ export const postCreateUser: RequestHandler = async (req, res) => {
     isReset: false,
   });
 
-  await audit(req, 'User account created', 'User', u._id, { role: b.role, email: u.email });
+  await audit(req, 'User account created', 'User', u.id, { role: b.role, email: u.email });
 
   res.status(201).json({
     user: {
-      id: String(u._id),
+      id: u.id,
       email: u.email,
       role: u.role,
       displayName: u.displayName,
       status: u.status,
       permissions: u.permissions,
-      modulePermissions: (u as any).modulePermissions,
-      employeeId: u.employeeId ? String(u.employeeId) : null,
+      modulePermissions: u.modulePermissions ?? undefined,
+      employeeId: u.employeeId ?? null,
     },
     setupUrl: inv.url,
     expiresInDays: inv.expiresInDays,
@@ -162,6 +195,7 @@ export const postCreateUser: RequestHandler = async (req, res) => {
  */
 export const postProvisionUser: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const b = parse(
     z.object({
       role: z.enum(['employee', 'manager', 'hr']),
@@ -193,71 +227,90 @@ export const postProvisionUser: RequestHandler = async (req, res) => {
 
   // Branch 1: Link / promote existing employee without creating a duplicate Employee record
   if (b.existingEmployeeId) {
-    const emp = await Employee.findById(b.existingEmployeeId);
+    const [emp] = await db.select().from(employees).where(eq(employees.id, b.existingEmployeeId)).limit(1);
     if (!emp || emp.status === 'Exited') throw notFound('Active employee');
 
     const prevRole = emp.role;
-    emp.role = b.role;
-    if (b.dept) emp.dept = b.dept;
-    if (b.designation) emp.designation = b.designation;
-    if (b.managerId !== undefined) emp.managerId = (b.managerId || null) as any;
-    await emp.save();
+    const empPatch: Partial<typeof employees.$inferInsert> = {
+      role: b.role,
+      updatedAt: new Date(),
+      ...(b.dept ? { dept: b.dept } : {}),
+      ...(b.designation ? { designation: b.designation } : {}),
+      ...(b.managerId !== undefined ? { managerId: b.managerId || null } : {}),
+    };
+    const [updatedEmp] = await db.update(employees).set(empPatch).where(eq(employees.id, emp.id)).returning();
 
-    let u = await User.findOne({ $or: [{ employeeId: emp._id }, { email: emp.email.toLowerCase() }] });
+    let [u] = await db
+      .select()
+      .from(users)
+      .where(or(eq(users.employeeId, emp.id), eq(users.email, emp.email.toLowerCase())))
+      .limit(1);
     let setupUrl: string | undefined;
     let delivery: string | undefined;
     let expiresInDays: number | undefined;
 
     if (u) {
-      if (String(u._id) === String(c.userId)) {
+      if (u.id === c.userId) {
         throw forbidden('You cannot modify your own role or permissions.');
       }
-      u.role = b.role;
-      u.employeeId = emp._id;
-      u.displayName = emp.name;
-      if (b.role === 'hr') {
-        if (b.modulePermissions) (u as any).modulePermissions = b.modulePermissions;
-        if (b.isSuperAdmin) u.permissions = Array.from(new Set([...(u.permissions || []), 'super_admin']));
-      } else {
-        (u as any).modulePermissions = undefined;
-        u.permissions = [];
-      }
-      await u.save();
+      const nextPerms =
+        b.role === 'hr' ? (b.isSuperAdmin ? Array.from(new Set([...(u.permissions || []), 'super_admin'])) : u.permissions) : [];
+      const nextModPerms =
+        b.role === 'hr'
+          ? b.modulePermissions
+            ? (b.modulePermissions as ModulePermissions)
+            : u.modulePermissions
+          : null;
+      [u] = await db
+        .update(users)
+        .set({
+          role: b.role,
+          employeeId: emp.id,
+          displayName: emp.name,
+          permissions: nextPerms,
+          modulePermissions: nextModPerms,
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, u.id))
+        .returning();
     } else {
       const perms = b.role === 'hr' && b.isSuperAdmin ? ['super_admin'] : [];
-      u = await User.create({
-        email: emp.email.toLowerCase(),
-        displayName: emp.name,
-        role: b.role,
-        employeeId: emp._id,
-        status: 'invited',
-        permissions: perms,
-        ...(b.role === 'hr' && b.modulePermissions ? { modulePermissions: b.modulePermissions } : {}),
-      });
-      const inv = await createInvite(u._id);
+      [u] = await db
+        .insert(users)
+        .values({
+          email: emp.email.toLowerCase(),
+          displayName: emp.name,
+          role: b.role,
+          employeeId: emp.id,
+          status: 'invited',
+          permissions: perms,
+          ...(b.role === 'hr' && b.modulePermissions ? { modulePermissions: b.modulePermissions as ModulePermissions } : {}),
+        })
+        .returning();
+      const inv = await createInvite(u.id);
       const sendRes = await sendUserInvitation({ to: u.email, name: u.displayName, setupUrl: inv.url, isReset: false });
       setupUrl = inv.url;
       expiresInDays = inv.expiresInDays;
       delivery = sendRes.note || (sendRes.ok ? `Invitation emailed to ${u.email}` : 'Setup link generated. Share with user.');
     }
 
-    await audit(req, 'Employee linked to role account', 'User', u._id, {
+    await audit(req, 'Employee linked to role account', 'User', u.id, {
       employeeCode: emp.code,
       previousRole: prevRole,
       newRole: b.role,
     });
 
     return res.status(200).json({
-      employee: { id: String(emp._id), code: emp.code, name: emp.name, email: emp.email, role: emp.role },
+      employee: { id: updatedEmp.id, code: updatedEmp.code, name: updatedEmp.name, email: updatedEmp.email, role: updatedEmp.role },
       user: {
-        id: String(u._id),
+        id: u.id,
         email: u.email,
         role: u.role,
         displayName: u.displayName,
         status: u.status,
         permissions: u.permissions,
-        modulePermissions: (u as any).modulePermissions,
-        employeeId: String(emp._id),
+        modulePermissions: u.modulePermissions ?? undefined,
+        employeeId: updatedEmp.id,
       },
       setupUrl,
       expiresInDays,
@@ -270,9 +323,9 @@ export const postProvisionUser: RequestHandler = async (req, res) => {
     throw badRequest('Full name and email address are required.');
   }
   const normalizedEmail = b.email.toLowerCase().trim();
-  const [dupEmp, dupUser, settings] = await Promise.all([
-    Employee.exists({ email: normalizedEmail }),
-    User.exists({ email: normalizedEmail }),
+  const [[dupEmp], [dupUser], settings] = await Promise.all([
+    db.select({ id: employees.id }).from(employees).where(eq(employees.email, normalizedEmail)).limit(1),
+    db.select({ id: users.id }).from(users).where(eq(users.email, normalizedEmail)).limit(1),
     getSettings(),
   ]);
   if (dupEmp || dupUser) {
@@ -284,7 +337,7 @@ export const postProvisionUser: RequestHandler = async (req, res) => {
   const designation = b.designation?.trim() || (b.role === 'manager' ? 'Manager' : b.role === 'hr' ? 'HR Administrator' : 'Associate');
   const doj = b.doj || todayIST();
 
-  const { emp, user } = await withTxn((session) =>
+  const { emp, user } = await withTxn((tx) =>
     createEmployeeRecords(
       req,
       {
@@ -294,6 +347,7 @@ export const postProvisionUser: RequestHandler = async (req, res) => {
         doj,
         dept,
         designation,
+        employmentType: b.employmentType || 'Full-Time',
         managerId: b.managerId || null,
         role: b.role,
         state,
@@ -301,13 +355,9 @@ export const postProvisionUser: RequestHandler = async (req, res) => {
         ctcPaise: Math.round((b.ctc || 0) * 100),
         createLogin: b.createLogin,
       },
-      session,
+      tx,
     ),
   );
-
-  if (b.employmentType && b.employmentType !== 'Full-Time') {
-    await Employee.updateOne({ _id: emp._id }, { $set: { employmentType: b.employmentType } });
-  }
 
   let setupUrl: string | undefined;
   let delivery: string | undefined;
@@ -315,37 +365,38 @@ export const postProvisionUser: RequestHandler = async (req, res) => {
 
   if (user) {
     if (b.role === 'hr') {
-      const update: any = {};
-      if (b.modulePermissions) update.modulePermissions = b.modulePermissions;
+      const update: Partial<typeof users.$inferInsert> = {};
+      if (b.modulePermissions) update.modulePermissions = b.modulePermissions as ModulePermissions;
       if (b.isSuperAdmin) update.permissions = ['super_admin'];
       if (Object.keys(update).length) {
-        await User.updateOne({ _id: user._id }, { $set: update });
+        update.updatedAt = new Date();
+        await db.update(users).set(update).where(eq(users.id, user.id));
       }
     }
-    const inv = await createInvite(user._id);
+    const inv = await createInvite(user.id);
     const sendRes = await sendUserInvitation({ to: user.email, name: user.displayName, setupUrl: inv.url, isReset: false });
     setupUrl = inv.url;
     expiresInDays = inv.expiresInDays;
     delivery = sendRes.note || (sendRes.ok ? `Invitation emailed to ${user.email}` : 'Setup link generated. Share with user.');
   }
 
-  await audit(req, 'User provisioned', 'Employee', emp._id, {
+  await audit(req, 'User provisioned', 'Employee', emp.id, {
     code: emp.code,
     role: b.role,
     createLogin: b.createLogin,
   });
 
   res.status(201).json({
-    employee: { id: String(emp._id), code: emp.code, name: emp.name, email: emp.email, role: emp.role },
+    employee: { id: emp.id, code: emp.code, name: emp.name, email: emp.email, role: emp.role },
     user: user
       ? {
-        id: String(user._id),
-        email: user.email,
-        role: user.role,
-        displayName: user.displayName,
-        status: user.status,
-        employeeId: String(emp._id),
-      }
+          id: user.id,
+          email: user.email,
+          role: user.role,
+          displayName: user.displayName,
+          status: user.status,
+          employeeId: emp.id,
+        }
       : null,
     setupUrl,
     expiresInDays,
@@ -355,78 +406,103 @@ export const postProvisionUser: RequestHandler = async (req, res) => {
 
 /** GET /api/v1/users/ */
 export const getRoot: RequestHandler = async (req, res) => {
+  const db = getDb();
   const q = parse(
     z.object({
       q: z.string().optional(),
       role: z.enum(['employee', 'manager', 'hr']).optional(),
       status: z.enum(['Active', 'invited', 'disabled']).optional(),
     }),
-    req.query
+    req.query,
   );
 
-  const filter: any = {};
-  if (q.role) filter.role = q.role;
-  if (q.status) filter.status = q.status;
+  const conds = [];
+  if (q.role) conds.push(eq(users.role, q.role));
+  if (q.status) conds.push(eq(users.status, q.status));
   if (q.q && q.q.trim()) {
-    const escaped = q.q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    filter.$or = [
-      { displayName: { $regex: escaped, $options: 'i' } },
-      { email: { $regex: escaped, $options: 'i' } },
-    ];
+    const pattern = `%${escapeLike(q.q.trim())}%`;
+    conds.push(or(ilike(users.displayName, pattern), ilike(users.email, pattern)));
   }
 
-  const users = await User.find(filter, { passwordHash: 0, invite: 0 })
-    .populate('employeeId', 'code dept designation phone doj employmentType workLocationId managerId status')
-    .sort({ createdAt: -1 })
-    .limit(1000)
-    .lean();
+  const rows = await db
+    .select({
+      u: {
+        id: users.id,
+        email: users.email,
+        role: users.role,
+        displayName: users.displayName,
+        status: users.status,
+        permissions: users.permissions,
+        modulePermissions: users.modulePermissions,
+        employeeId: users.employeeId,
+        lastLoginAt: users.lastLoginAt,
+        createdAt: users.createdAt,
+      },
+      emp: {
+        id: employees.id,
+        code: employees.code,
+        dept: employees.dept,
+        designation: employees.designation,
+        phone: employees.phone,
+        doj: employees.doj,
+        employmentType: employees.employmentType,
+        workLocationId: employees.workLocationId,
+        managerId: employees.managerId,
+        status: employees.status,
+      },
+    })
+    .from(users)
+    .leftJoin(employees, eq(users.employeeId, employees.id))
+    .where(conds.length ? and(...conds) : undefined)
+    .orderBy(desc(users.createdAt))
+    .limit(1000);
+
   res.json({
-    items: users.map((u: any) => {
-      const emp = u.employeeId && typeof u.employeeId === 'object' ? u.employeeId : null;
-      return {
-        id: String(u._id),
-        email: u.email,
-        role: u.role,
-        displayName: u.displayName,
-        status: u.status,
-        permissions: u.permissions || [],
-        modulePermissions: u.modulePermissions,
-        isSuperAdmin: u.role === 'hr' && ((u.permissions || []).includes('super_admin') || u.modulePermissions === undefined),
-        employeeId: emp ? String(emp._id) : (u.employeeId ? String(u.employeeId) : null),
-        employee: emp
-          ? {
-            id: String(emp._id),
+    items: rows.map(({ u, emp }) => ({
+      id: u.id,
+      email: u.email,
+      role: u.role,
+      displayName: u.displayName,
+      status: u.status,
+      permissions: u.permissions || [],
+      modulePermissions: u.modulePermissions ?? undefined,
+      isSuperAdmin: u.role === 'hr' && ((u.permissions || []).includes('super_admin') || u.modulePermissions == null),
+      employeeId: emp ? emp.id : u.employeeId ?? null,
+      employee: emp
+        ? {
+            id: emp.id,
             code: emp.code,
             dept: emp.dept,
             designation: emp.designation,
             phone: emp.phone || '',
-            doj: emp.doj || '',
+            doj: fromDbDate(emp.doj),
             employmentType: emp.employmentType || 'Full-time',
-            workLocationId: emp.workLocationId ? String(emp.workLocationId) : '',
-            managerId: emp.managerId ? String(emp.managerId) : '',
+            workLocationId: emp.workLocationId ? emp.workLocationId : '',
+            managerId: emp.managerId ? emp.managerId : '',
             status: emp.status,
           }
-          : null,
-        lastLoginAt: u.lastLoginAt,
-      };
-    }),
+        : null,
+      lastLoginAt: u.lastLoginAt,
+    })),
   });
 };
 
 /** POST /api/v1/users/:id/invite */
 export const postByIdInvite: RequestHandler = async (req, res) => {
+  const db = getDb();
   const id = parse(objectId, req.params.id);
-  const u = await User.findById(id);
+  const [u] = await db.select().from(users).where(eq(users.id, id)).limit(1);
   if (!u) throw notFound('User');
   if (u.status === 'disabled') throw badRequest('Enable the account before sending a new setup link.');
-  const inv = await createInvite(u._id);
+  const inv = await createInvite(u.id);
   const isReset = u.status === 'active';
   if (isReset) {
     // A reset: invalidate the old password and all sessions.
-    u.passwordHash = null;
-    u.status = 'invited';
-    await u.save();
-    await revokeAllSessions(u._id);
+    await db
+      .update(users)
+      .set({ passwordHash: null, status: 'invited', updatedAt: new Date() })
+      .where(eq(users.id, u.id));
+    await revokeAllSessions(u.id);
   }
   const sendRes = await sendUserInvitation({
     to: u.email,
@@ -434,7 +510,7 @@ export const postByIdInvite: RequestHandler = async (req, res) => {
     setupUrl: inv.url,
     isReset,
   });
-  await audit(req, isReset ? 'Password reset initiated' : 'Setup link issued', 'User', u._id, {});
+  await audit(req, isReset ? 'Password reset initiated' : 'Setup link issued', 'User', u.id, {});
   res.json({
     setupUrl: inv.url,
     expiresInDays: inv.expiresInDays,
@@ -446,6 +522,7 @@ export const postByIdInvite: RequestHandler = async (req, res) => {
 /** PATCH /api/v1/users/:id */
 export const patchById: RequestHandler = async (req, res) => {
   const c = ctx(req);
+  const db = getDb();
   const id = parse(objectId, req.params.id);
   const b = parse(
     z.object({
@@ -459,13 +536,13 @@ export const patchById: RequestHandler = async (req, res) => {
       phone: str(30).optional(),
       managerId: objectId.nullable().optional(),
     }),
-    req.body
+    req.body,
   );
   const isSelfAccount = String(c.userId) === id;
   if (isSelfAccount && (b.status === 'disabled' || b.role || b.permissions || b.modulePermissions !== undefined)) {
     throw forbidden('You cannot disable your own account or change your own role or permissions.');
   }
-  const u = await User.findById(id);
+  const [u] = await db.select().from(users).where(eq(users.id, id)).limit(1);
   if (!u) throw notFound('User');
 
   if ((b.role === 'hr' || b.modulePermissions !== undefined || b.permissions?.includes('super_admin')) && !c.isSuperAdmin) {
@@ -474,41 +551,44 @@ export const patchById: RequestHandler = async (req, res) => {
 
   // Last enabled admin protection
   if ((b.status === 'disabled' || (b.role && b.role !== 'hr')) && u.role === 'hr') {
-    const activeAdmins = await User.countDocuments({ role: 'hr', status: { $ne: 'disabled' }, _id: { $ne: u._id } });
+    const [{ count: activeAdmins }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(users)
+      .where(and(eq(users.role, 'hr'), ne(users.status, 'disabled'), ne(users.id, u.id)));
     if (activeAdmins === 0) {
       throw badRequest('Cannot disable or demote the last active HR administrator account.');
     }
   }
 
   if (b.status === 'active' && !u.passwordHash) throw badRequest('This account has no password yet; issue a setup link instead.');
-  if (b.status) u.status = b.status;
-  if (b.displayName) u.displayName = b.displayName.trim();
-  if (b.role) u.role = b.role;
+
+  const nextRole = b.role ?? u.role;
+  const userPatch: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
+  if (b.status) userPatch.status = b.status;
+  if (b.displayName) userPatch.displayName = b.displayName.trim();
+  if (b.role) userPatch.role = b.role;
   if (b.permissions) {
-    if (u.role !== 'hr') throw badRequest('Special HR capabilities can only be granted to HR accounts.');
-    u.permissions = b.permissions;
+    if (nextRole !== 'hr') throw badRequest('Special HR capabilities can only be granted to HR accounts.');
+    userPatch.permissions = b.permissions;
   }
   if (b.modulePermissions !== undefined) {
-    if (u.role !== 'hr') throw badRequest('Module permissions can only be configured for HR Admin accounts.');
-    (u as any).modulePermissions = b.modulePermissions === null ? undefined : b.modulePermissions;
-    u.markModified('modulePermissions');
+    if (nextRole !== 'hr') throw badRequest('Module permissions can only be configured for HR Admin accounts.');
+    userPatch.modulePermissions = b.modulePermissions === null ? null : (b.modulePermissions as ModulePermissions);
   }
-  await u.save();
+  await db.update(users).set(userPatch).where(eq(users.id, u.id));
 
   if (u.employeeId && (b.role || b.displayName || b.dept || b.designation || b.phone !== undefined || b.managerId !== undefined)) {
-    const empPatch: any = {};
+    const empPatch: Partial<typeof employees.$inferInsert> = { updatedAt: new Date() };
     if (b.role) empPatch.role = b.role;
     if (b.displayName) empPatch.name = b.displayName.trim();
     if (b.dept) empPatch.dept = b.dept;
     if (b.designation) empPatch.designation = b.designation;
     if (b.phone !== undefined) empPatch.phone = b.phone;
     if (b.managerId !== undefined) empPatch.managerId = b.managerId || null;
-    if (Object.keys(empPatch).length) {
-      await Employee.updateOne({ _id: u.employeeId }, { $set: empPatch });
-    }
+    await db.update(employees).set(empPatch).where(eq(employees.id, u.employeeId));
   }
 
-  if (b.status === 'disabled') await revokeAllSessions(u._id);
-  await audit(req, 'Account updated', 'User', u._id, b);
+  if (b.status === 'disabled') await revokeAllSessions(u.id);
+  await audit(req, 'Account updated', 'User', u.id, b);
   res.json({ ok: true });
 };

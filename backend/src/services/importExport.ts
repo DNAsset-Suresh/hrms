@@ -1,9 +1,11 @@
 import ExcelJS from 'exceljs';
 import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
 import type { Request } from 'express';
+import { and, eq } from 'drizzle-orm';
 import { isDateOnly, todayIST, diffDays } from '../utils/dates.js';
 import { badRequest } from '../utils/errors.js';
-import { Attendance, Employee, Expense, Leave, PayrollAdjustment } from '../models/index.js';
+import { getDb } from '../config/db.js';
+import { attendances, employees, expenses, leaves, leaveYearSplits, payrollAdjustments } from '../db/schema/index.js';
 import { createEmployeeRecords } from './employees.js';
 import { getSettings } from './settings.js';
 import { nextCode } from './sequence.js';
@@ -886,7 +888,10 @@ export async function previewAndAnalyzeImport(
   let totalAmountPaise = 0;
   const categories: Record<string, number> = {};
 
-  const allEmployees = await Employee.find({}, { code: 1, email: 1, name: 1, dept: 1 }).lean();
+  const db = getDb();
+  const allEmployees = await db
+    .select({ id: employees.id, code: employees.code, email: employees.email, name: employees.name, dept: employees.dept })
+    .from(employees);
   const empByCode = new Map(allEmployees.map((e) => [e.code.toLowerCase(), e]));
   const empByEmail = new Map(allEmployees.map((e) => [e.email.toLowerCase(), e]));
 
@@ -946,14 +951,14 @@ export async function previewAndAnalyzeImport(
 
       existingRecord = (email && empByEmail.get(email)) || (code && empByCode.get(code.toLowerCase()));
       if (existingRecord) {
-        mapped.existingEmployeeId = existingRecord._id;
+        mapped.existingEmployeeId = existingRecord.id;
       }
     } else if (module === 'attendance') {
       const code = String(mapped.code || '').trim().toLowerCase();
       targetIdentifier = code;
       const emp = empByCode.get(code);
       if (!emp) rowIssues.push(`Employee with code "${mapped.code}" not found.`);
-      else mapped.employeeId = emp._id;
+      else mapped.employeeId = emp.id;
 
       const date = parseDateInput(mapped.date);
       if (!date) rowIssues.push('Valid attendance date is required.');
@@ -967,7 +972,7 @@ export async function previewAndAnalyzeImport(
       targetIdentifier = code;
       const emp = empByCode.get(code);
       if (!emp) rowIssues.push(`Employee with code "${mapped.code}" not found.`);
-      else mapped.employeeId = emp._id;
+      else mapped.employeeId = emp.id;
 
       const from = parseDateInput(mapped.from);
       const to = parseDateInput(mapped.to);
@@ -984,7 +989,7 @@ export async function previewAndAnalyzeImport(
       targetIdentifier = code;
       const emp = empByCode.get(code);
       if (!emp) rowIssues.push(`Employee with code "${mapped.code}" not found.`);
-      else mapped.employeeId = emp._id;
+      else mapped.employeeId = emp.id;
 
       if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(mapped.period || '')) {
         rowIssues.push('Period must be YYYY-MM.');
@@ -1005,7 +1010,7 @@ export async function previewAndAnalyzeImport(
       targetIdentifier = code;
       const emp = empByCode.get(code);
       if (!emp) rowIssues.push(`Employee with code "${mapped.code}" not found.`);
-      else mapped.employeeId = emp._id;
+      else mapped.employeeId = emp.id;
 
       const date = parseDateInput(mapped.date);
       if (!date) rowIssues.push('Valid date is required.');
@@ -1096,7 +1101,7 @@ export async function confirmAndExecuteImport(
   let failed = 0;
   const details: Array<{ row: number; status: string; reason?: string; code?: string }> = [];
 
-  await withTxn(async (session) => {
+  await withTxn(async (tx) => {
     for (const item of plan) {
       if (item.action === 'skip') {
         skipped++;
@@ -1105,54 +1110,52 @@ export async function confirmAndExecuteImport(
       }
 
       try {
-        if (module === 'employees') {
-          if (item.action === 'create') {
-            const { emp } = await createEmployeeRecords(req, {
-              name: item.data.name,
-              email: item.data.email,
-              doj: item.data.doj,
-              dob: item.data.dob,
-              dept: item.data.dept,
-              designation: item.data.designation,
-              role: item.data.role || 'employee',
-              state: item.data.state,
-              ctcPaise: item.data.ctcPaise,
-              phone: item.data.phone,
-              gender: item.data.gender,
-              pan: item.data.pan,
-              uan: item.data.uan,
-              bankAccount: item.data.bankAccount,
-              ifsc: item.data.ifsc,
-              address: item.data.address,
-            }, session);
-            added++;
-            details.push({ row: item.row, status: 'created', code: emp.code });
-          } else if (item.action === 'update' && item.data.existingEmployeeId) {
-            await Employee.updateOne(
-              { _id: item.data.existingEmployeeId },
-              {
-                $set: {
+        await tx.transaction(async (subTx) => {
+          if (module === 'employees') {
+            if (item.action === 'create') {
+              const { emp } = await createEmployeeRecords(req, {
+                name: item.data.name,
+                email: item.data.email,
+                doj: item.data.doj,
+                dob: item.data.dob,
+                dept: item.data.dept,
+                designation: item.data.designation,
+                role: item.data.role || 'employee',
+                state: item.data.state,
+                ctcPaise: item.data.ctcPaise,
+                phone: item.data.phone,
+                gender: item.data.gender,
+                pan: item.data.pan,
+                uan: item.data.uan,
+                bankAccount: item.data.bankAccount,
+                ifsc: item.data.ifsc,
+                address: item.data.address,
+              }, subTx);
+              added++;
+              details.push({ row: item.row, status: 'created', code: emp.code });
+            } else if (item.action === 'update' && item.data.existingEmployeeId) {
+              await subTx
+                .update(employees)
+                .set({
                   name: item.data.name,
                   dept: item.data.dept,
                   designation: item.data.designation,
                   state: item.data.state,
-                  phone: item.data.phone,
-                  gender: item.data.gender,
-                  pan: item.data.pan,
-                  uan: item.data.uan,
-                  bankAccount: item.data.bankAccount,
-                  ifsc: item.data.ifsc,
-                },
-              },
-              { session }
-            );
-            updated++;
-            details.push({ row: item.row, status: 'updated' });
-          }
-        } else if (module === 'attendance') {
-          if (item.action === 'create') {
-            await Attendance.create(
-              [{
+                  phone: item.data.phone || '',
+                  gender: item.data.gender || '',
+                  pan: item.data.pan || null,
+                  uan: item.data.uan || null,
+                  bankAccount: item.data.bankAccount || null,
+                  ifsc: item.data.ifsc || null,
+                  updatedAt: new Date(),
+                })
+                .where(eq(employees.id, item.data.existingEmployeeId));
+              updated++;
+              details.push({ row: item.row, status: 'updated' });
+            }
+          } else if (module === 'attendance') {
+            if (item.action === 'create') {
+              await subTx.insert(attendances).values({
                 employeeId: item.data.employeeId,
                 date: item.data.date,
                 inTime: item.data.inTime || '09:00',
@@ -1160,76 +1163,68 @@ export async function confirmAndExecuteImport(
                 mode: item.data.mode || 'Office',
                 status: item.data.status || 'Present',
                 source: 'hr',
-              }],
-              { session }
-            );
-            added++;
-            details.push({ row: item.row, status: 'created' });
-          } else if (item.action === 'update') {
-            await Attendance.updateOne(
-              { employeeId: item.data.employeeId, date: item.data.date },
-              {
-                $set: {
+              });
+              added++;
+              details.push({ row: item.row, status: 'created' });
+            } else if (item.action === 'update') {
+              await subTx
+                .update(attendances)
+                .set({
                   inTime: item.data.inTime,
                   outTime: item.data.outTime,
                   mode: item.data.mode,
                   status: item.data.status,
                   source: 'hr',
-                },
-              },
-              { session }
-            );
-            updated++;
-            details.push({ row: item.row, status: 'updated' });
-          }
-        } else if (module === 'leave') {
-          const days = Math.max(1, diffDays(item.data.from, item.data.to) + 1);
-          await Leave.create(
-            [{
+                  updatedAt: new Date(),
+                })
+                .where(and(eq(attendances.employeeId, item.data.employeeId), eq(attendances.date, item.data.date)));
+              updated++;
+              details.push({ row: item.row, status: 'updated' });
+            }
+          } else if (module === 'leave') {
+            const days = Math.max(1, diffDays(item.data.from, item.data.to) + 1);
+            const [lv] = await subTx
+              .insert(leaves)
+              .values({
+                employeeId: item.data.employeeId,
+                type: item.data.type,
+                from: item.data.from,
+                to: item.data.to,
+                days,
+                reason: item.data.reason || 'Bulk import',
+                status: 'Approved',
+              })
+              .returning({ id: leaves.id });
+            const yFrom = +String(item.data.from).slice(0, 4);
+            await subTx.insert(leaveYearSplits).values({ leaveId: lv.id, year: yFrom, days });
+            added++;
+            details.push({ row: item.row, status: 'created' });
+          } else if (module === 'payroll') {
+            const amt = Number(item.data.amountPaise) || 0;
+            const signedAmt = item.data.kind === 'Deduction' ? -Math.abs(amt) : Math.abs(amt);
+            await subTx.insert(payrollAdjustments).values({
               employeeId: item.data.employeeId,
-              type: item.data.type,
-              from: item.data.from,
-              to: item.data.to,
-              days,
-              reason: item.data.reason || 'Bulk import',
-              status: 'Approved',
-            }],
-            { session }
-          );
-          added++;
-          details.push({ row: item.row, status: 'created' });
-        } else if (module === 'payroll') {
-          await (PayrollAdjustment as any).create(
-            [{
-              employeeId: item.data.employeeId,
-              period: item.data.period,
-              kind: item.data.kind,
-              label: item.data.label,
-              amountPaise: item.data.amountPaise,
-              notes: item.data.notes || 'Bulk import',
+              sourcePeriod: item.data.period,
+              amountPaise: signedAmt,
+              reason: item.data.notes || item.data.label || 'Bulk import',
               status: 'Pending',
-            }],
-            { session }
-          );
-          added++;
-          details.push({ row: item.row, status: 'created' });
-        } else if (module === 'expenses') {
-          const code = await nextCode('expense', 'EXP', 4);
-          await (Expense as any).create(
-            [{
-              code,
+            });
+            added++;
+            details.push({ row: item.row, status: 'created' });
+          } else if (module === 'expenses') {
+            const code = await nextCode('expense', 'EXP', 4, subTx);
+            await subTx.insert(expenses).values({
               employeeId: item.data.employeeId,
               date: item.data.date,
               category: item.data.category,
               amountPaise: item.data.amountPaise,
               description: item.data.description || 'Imported expense',
               status: 'Approved',
-            }],
-            { session }
-          );
-          added++;
-          details.push({ row: item.row, status: 'created', code });
-        }
+            });
+            added++;
+            details.push({ row: item.row, status: 'created', code });
+          }
+        });
       } catch (err: any) {
         failed++;
         details.push({ row: item.row, status: 'failed', reason: err.message || 'Database write error' });

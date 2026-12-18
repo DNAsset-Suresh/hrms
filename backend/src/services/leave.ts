@@ -1,17 +1,36 @@
 import type { Request } from 'express';
-import type { Types } from 'mongoose';
-import { Employee, Leave, PayrollRun } from '../models/index.js';
-import { getSettings } from './settings.js';
-import { loadCalendar, workingDays } from './calendar.js';
-import { withTxn } from './txn.js';
-import { audit } from './audit.js';
-import { notifyLeaveDecision } from './notifications.js';
-import { assertCanDecide, isHR, isSelf } from './access.js';
-import { badRequest, conflict, forbidden, notFound, unprocessable } from '../utils/errors.js';
-import { todayIST } from '../utils/dates.js';
+import { and, eq, gte, inArray, lte, sql } from 'drizzle-orm';
+import { getDb } from '../config/db.js';
+import { employees, leaveHistory, leaves, leaveYearSplits, payrollRuns } from '../db/schema/index.js';
+import { fromDbDate, withId } from '../db/serialize.js';
 import { ctx } from '../middleware/context.js';
+import { todayIST } from '../utils/dates.js';
+import { badRequest, conflict, forbidden, notFound, unprocessable } from '../utils/errors.js';
+import { assertCanDecide, isHR, isSelf } from './access.js';
+import { audit } from './audit.js';
+import { loadCalendar, workingDays } from './calendar.js';
+import { notifyLeaveDecision } from './notifications.js';
+import { getSettings } from './settings.js';
+import { withTxn } from './txn.js';
 
 type LeaveType = 'CL' | 'SL' | 'EL' | 'LOP';
+
+function formatLeaveRow(
+  lv: typeof leaves.$inferSelect,
+  splitRows: (typeof leaveYearSplits.$inferSelect)[] = [],
+  histRows: (typeof leaveHistory.$inferSelect)[] = [],
+) {
+  return {
+    ...withId(lv),
+    from: fromDbDate(lv.from),
+    to: fromDbDate(lv.to),
+    split: splitRows.map((s) => ({ year: s.year, days: s.days })),
+    history: histRows.map((h) => ({
+      ...withId(h),
+      by: h.byUserId,
+    })),
+  };
+}
 
 /**
  * Entitlement policy: per calendar year (Jan-Dec), no carry-forward unless HR
@@ -19,18 +38,28 @@ type LeaveType = 'CL' | 'SL' | 'EL' | 'LOP';
  * each part is checked against that year's balance. Pending and approved
  * requests both reserve balance.
  */
-export async function balances(employeeId: Types.ObjectId | string, year: number) {
+export async function balances(employeeId: string, year: number) {
+  const db = getDb();
   const s = await getSettings();
   const ent: Record<string, number> = { CL: s.leave?.CL ?? 0, SL: s.leave?.SL ?? 0, EL: s.leave?.EL ?? 0 };
-  const ls = await Leave.find({ employeeId, status: { $in: ['Pending', 'Approved'] }, 'split.year': year }).lean();
+  const rows = await db
+    .select({
+      type: leaves.type,
+      status: leaves.status,
+      days: leaveYearSplits.days,
+    })
+    .from(leaveYearSplits)
+    .innerJoin(leaves, eq(leaveYearSplits.leaveId, leaves.id))
+    .where(and(eq(leaves.employeeId, employeeId), inArray(leaves.status, ['Pending', 'Approved']), eq(leaveYearSplits.year, year)));
+
   const out: Record<string, { entitlement: number | null; used: number; pending: number; balance: number | null }> = {};
   for (const t of ['CL', 'SL', 'EL', 'LOP'] as LeaveType[]) {
-    let used = 0, pending = 0;
-    for (const l of ls) {
-      if (l.type !== t) continue;
-      const part = (l.split || []).find((p) => p.year === year)?.days || 0;
-      if (l.status === 'Approved') used += part;
-      else pending += part;
+    let used = 0;
+    let pending = 0;
+    for (const r of rows) {
+      if (r.type !== t) continue;
+      if (r.status === 'Approved') used += r.days;
+      else pending += r.days;
     }
     const e = t === 'LOP' ? null : ent[t];
     out[t] = { entitlement: e, used, pending, balance: e == null ? null : e - used - pending };
@@ -38,17 +67,23 @@ export async function balances(employeeId: Types.ObjectId | string, year: number
   return out;
 }
 
-export async function applyLeave(req: Request, input: { type: LeaveType; from: string; to: string; halfDay?: boolean; reason: string }, forEmployeeId?: string) {
+export async function applyLeave(
+  req: Request,
+  input: { type: LeaveType; from: string; to: string; halfDay?: boolean; reason: string },
+  forEmployeeId?: string,
+) {
   const c = ctx(req);
+  const db = getDb();
   const employeeId = forEmployeeId ?? String(c.employeeId);
   if (!employeeId || employeeId === 'null') throw forbidden('No employee profile is linked to your account.');
   if (forEmployeeId && !isHR(c) && !isSelf(c, forEmployeeId)) throw forbidden();
   if (input.from > input.to) throw badRequest('The end date must be on or after the start date.');
   if (input.halfDay && input.from !== input.to) throw badRequest('A half-day leave must start and end on the same date.');
-  const emp = await Employee.findById(employeeId).lean();
+  const [emp] = await db.select().from(employees).where(eq(employees.id, employeeId)).limit(1);
   if (!emp || emp.status === 'Exited') throw notFound('Employee');
-  if (input.from < emp.doj) throw badRequest('Leave cannot start before the joining date.');
-  if (emp.lwd && input.to > emp.lwd) throw badRequest('Leave cannot extend beyond the last working day.');
+  if (input.from < fromDbDate(emp.doj)) throw badRequest('Leave cannot start before the joining date.');
+  const empLwd = fromDbDate(emp.lwd);
+  if (empLwd && input.to > empLwd) throw badRequest('Leave cannot extend beyond the last working day.');
   const s = await getSettings();
   const cal = await loadCalendar(input.from, input.to, s.weekendDays);
   const wd = workingDays(cal, input.from, input.to);
@@ -58,70 +93,113 @@ export async function applyLeave(req: Request, input: { type: LeaveType; from: s
   for (const d of wd) split.set(+d.slice(0, 4), (split.get(+d.slice(0, 4)) || 0) + perDay);
   const days = wd.length * perDay;
 
-  return withTxn(async (session) => {
-    // Touch the employee document so concurrent requests for the same person conflict and retry.
-    await Employee.updateOne({ _id: employeeId }, { $inc: { leaveLock: 1 } }, { session });
-    const overlap = await Leave.findOne({ employeeId, status: { $in: ['Pending', 'Approved'] }, from: { $lte: input.to }, to: { $gte: input.from } }).session(session).lean();
-    if (overlap) throw conflict(`These dates overlap an existing ${overlap.status.toLowerCase()} leave (${overlap.from} to ${overlap.to}).`);
+  return withTxn(async (tx) => {
+    // Serialize concurrent leave applications for the same employee using row lock.
+    await tx.execute(sql`SELECT id FROM employees WHERE id = ${employeeId} FOR UPDATE`);
+    const [overlap] = await tx
+      .select()
+      .from(leaves)
+      .where(and(eq(leaves.employeeId, employeeId), inArray(leaves.status, ['Pending', 'Approved']), lte(leaves.from, input.to), gte(leaves.to, input.from)))
+      .limit(1);
+    if (overlap) {
+      throw conflict(`These dates overlap an existing ${overlap.status.toLowerCase()} leave (${fromDbDate(overlap.from)} to ${fromDbDate(overlap.to)}).`);
+    }
     if (input.type !== 'LOP') {
       for (const [year, need] of split) {
         const ent = (s.leave as any)?.[input.type] ?? 0;
-        const taken = await Leave.find({ employeeId, type: input.type, status: { $in: ['Pending', 'Approved'] }, 'split.year': year }).session(session).lean();
-        const reserved = taken.reduce((sum, l) => sum + ((l.split || []).find((p) => p.year === year)?.days || 0), 0);
-        if (reserved + need > ent) throw unprocessable(`Not enough ${input.type} balance for ${year}: ${Math.max(0, ent - reserved)} day(s) available, ${need} requested.`);
+        const [{ reserved }] = await tx
+          .select({ reserved: sql<number>`coalesce(sum(${leaveYearSplits.days}), 0)::float8` })
+          .from(leaveYearSplits)
+          .innerJoin(leaves, eq(leaveYearSplits.leaveId, leaves.id))
+          .where(
+            and(
+              eq(leaves.employeeId, employeeId),
+              eq(leaves.type, input.type),
+              inArray(leaves.status, ['Pending', 'Approved']),
+              eq(leaveYearSplits.year, year),
+            ),
+          );
+        if (reserved + need > ent) {
+          throw unprocessable(`Not enough ${input.type} balance for ${year}: ${Math.max(0, ent - reserved)} day(s) available, ${need} requested.`);
+        }
       }
     }
-    const [lv] = await Leave.create(
-      [{ employeeId, type: input.type, from: input.from, to: input.to, halfDay: !!input.halfDay, days, split: [...split].map(([year, d]) => ({ year, days: d })), reason: input.reason, status: 'Pending' }],
-      { session },
-    );
-    await audit(req, 'Leave requested', 'Leave', lv._id, { type: input.type, from: input.from, to: input.to, days }, session);
-    return lv.toObject();
+    const [lv] = await tx
+      .insert(leaves)
+      .values({
+        employeeId,
+        type: input.type,
+        from: input.from,
+        to: input.to,
+        halfDay: !!input.halfDay,
+        days,
+        reason: input.reason,
+        status: 'Pending',
+      })
+      .returning();
+
+    const splitValues = [...split].map(([year, d]) => ({ leaveId: lv.id, year, days: d }));
+    const insertedSplits = splitValues.length ? await tx.insert(leaveYearSplits).values(splitValues).returning() : [];
+    await audit(req, 'Leave requested', 'Leave', lv.id, { type: input.type, from: input.from, to: input.to, days }, tx);
+    return formatLeaveRow(lv, insertedSplits, []);
   });
 }
 
 export async function decideLeave(req: Request, id: string, approve: boolean, reason?: string) {
   const c = ctx(req);
-  const lv = await Leave.findById(id).lean();
+  const db = getDb();
+  const [lv] = await db.select().from(leaves).where(eq(leaves.id, id)).limit(1);
   if (!lv) throw notFound('Leave request');
   await assertCanDecide(c, lv.employeeId);
   if (!approve && !reason) throw badRequest('Give a reason when rejecting.');
-  const upd = await Leave.findOneAndUpdate(
-    { _id: id, status: 'Pending' },
-    {
-      status: approve ? 'Approved' : 'Rejected',
-      reviewerId: c.userId,
-      decidedAt: new Date(),
-      decisionReason: reason || '',
-      $push: {
-        history: {
-          action: approve ? 'Approved' : 'Rejected',
-          by: c.userId,
-          byName: c.displayName,
-          role: c.role,
-          at: new Date(),
-          note: reason || '',
-          fromStatus: 'Pending',
-          toStatus: approve ? 'Approved' : 'Rejected',
-        },
-      },
-    },
-    { returnDocument: 'after' },
-  );
-  if (!upd) throw conflict('This request has already been decided or cancelled.');
-  await audit(req, approve ? 'Leave approved' : 'Leave rejected', 'Leave', id, { reason });
+
+  const result = await withTxn(async (tx) => {
+    const now = new Date();
+    const toStatus = approve ? 'Approved' : 'Rejected';
+    const [upd] = await tx
+      .update(leaves)
+      .set({
+        status: toStatus,
+        reviewerId: c.userId,
+        decidedAt: now,
+        decisionReason: reason || '',
+        updatedAt: now,
+      })
+      .where(and(eq(leaves.id, id), eq(leaves.status, 'Pending')))
+      .returning();
+    if (!upd) throw conflict('This request has already been decided or cancelled.');
+
+    await tx.insert(leaveHistory).values({
+      leaveId: upd.id,
+      action: toStatus,
+      byUserId: c.userId,
+      byName: c.displayName,
+      role: c.role,
+      at: now,
+      note: reason || '',
+      fromStatus: 'Pending',
+      toStatus,
+    });
+    const [splits, hist] = await Promise.all([
+      tx.select().from(leaveYearSplits).where(eq(leaveYearSplits.leaveId, upd.id)),
+      tx.select().from(leaveHistory).where(eq(leaveHistory.leaveId, upd.id)),
+    ]);
+    await audit(req, approve ? 'Leave approved' : 'Leave rejected', 'Leave', id, { reason }, tx);
+    return formatLeaveRow(upd, splits, hist);
+  });
+
   await notifyLeaveDecision({
-    leaveId: upd._id,
-    employeeId: upd.employeeId,
-    leaveType: upd.type,
-    from: upd.from,
-    to: upd.to,
+    leaveId: result.id,
+    employeeId: result.employeeId,
+    leaveType: result.type,
+    from: result.from,
+    to: result.to,
     approved: approve,
     reason,
     reviewerName: c.displayName,
     reviewerRole: c.role,
   });
-  return upd.toObject();
+  return result;
 }
 
 /**
@@ -131,65 +209,89 @@ export async function decideLeave(req: Request, id: string, approve: boolean, re
  */
 export async function cancelLeave(req: Request, id: string) {
   const c = ctx(req);
-  const lv = await Leave.findById(id).lean();
+  const db = getDb();
+  const [lv] = await db.select().from(leaves).where(eq(leaves.id, id)).limit(1);
   if (!lv) throw notFound('Leave request');
   const own = isSelf(c, lv.employeeId);
   if (!own && !isHR(c)) throw forbidden();
+  const lvFrom = fromDbDate(lv.from);
+  const lvTo = fromDbDate(lv.to);
   if (lv.status === 'Approved') {
-    if (own && !isHR(c) && lv.from <= todayIST()) throw unprocessable('Approved leave that has started can only be cancelled by HR.');
-    const locked = await PayrollRun.findOne({ status: 'Locked', period: { $gte: lv.from.slice(0, 7), $lte: lv.to.slice(0, 7) } }).lean();
+    if (own && !isHR(c) && lvFrom <= todayIST()) throw unprocessable('Approved leave that has started can only be cancelled by HR.');
+    const [locked] = await db
+      .select({ period: payrollRuns.period })
+      .from(payrollRuns)
+      .where(and(eq(payrollRuns.status, 'Locked'), gte(payrollRuns.period, lvFrom.slice(0, 7)), lte(payrollRuns.period, lvTo.slice(0, 7))))
+      .limit(1);
     if (locked) throw unprocessable(`Payroll for ${locked.period} is locked; this leave can no longer be cancelled. Use a payroll adjustment.`);
-  } else if (lv.status !== 'Pending') throw conflict('Only pending or approved leave can be cancelled.');
-  const upd = await Leave.findOneAndUpdate({ _id: id, status: lv.status }, { status: 'Cancelled', decidedAt: new Date() }, { returnDocument: 'after' });
+  } else if (lv.status !== 'Pending') {
+    throw conflict('Only pending or approved leave can be cancelled.');
+  }
+
+  const [upd] = await db
+    .update(leaves)
+    .set({ status: 'Cancelled', decidedAt: new Date(), updatedAt: new Date() })
+    .where(and(eq(leaves.id, id), eq(leaves.status, lv.status)))
+    .returning();
   if (!upd) throw conflict('This request changed. Refresh and try again.');
+  const [splits, hist] = await Promise.all([
+    db.select().from(leaveYearSplits).where(eq(leaveYearSplits.leaveId, upd.id)),
+    db.select().from(leaveHistory).where(eq(leaveHistory.leaveId, upd.id)),
+  ]);
   await audit(req, 'Leave cancelled', 'Leave', id, {});
-  return upd.toObject();
+  return formatLeaveRow(upd, splits, hist);
 }
 
 export async function reconsiderLeave(req: Request, id: string, reason?: string) {
   const c = ctx(req);
+  const db = getDb();
   if (!isHR(c)) throw forbidden('Only HR admins can reconsider rejected leave requests.');
-  const lv = await Leave.findById(id).lean();
+  const [lv] = await db.select().from(leaves).where(eq(leaves.id, id)).limit(1);
   if (!lv) throw notFound('Leave request');
   if (isSelf(c, lv.employeeId)) throw forbidden('You cannot reconsider your own leave request.');
   if (lv.status !== 'Rejected') throw conflict('Only rejected leave requests can be reconsidered.');
 
   const now = new Date();
-  const upd = await Leave.findOneAndUpdate(
-    { _id: id, status: 'Rejected' },
-    {
-      status: 'Pending',
-      $push: {
-        history: {
-          action: 'Reconsidered',
-          by: c.userId,
-          byName: c.displayName,
-          role: c.role,
-          at: now,
-          note: reason || '',
-          fromStatus: 'Rejected',
-          toStatus: 'Pending',
-        },
-      },
-    },
-    { returnDocument: 'after' },
-  );
-  if (!upd) throw conflict('This leave request has already been updated.');
-  await audit(req, 'Leave reconsidered', 'Leave', id, { reason: reason || '', previousReason: lv.decisionReason || '' });
+  const result = await withTxn(async (tx) => {
+    const [upd] = await tx
+      .update(leaves)
+      .set({ status: 'Pending', updatedAt: now })
+      .where(and(eq(leaves.id, id), eq(leaves.status, 'Rejected')))
+      .returning();
+    if (!upd) throw conflict('This leave request has already been updated.');
+    await tx.insert(leaveHistory).values({
+      leaveId: upd.id,
+      action: 'Reconsidered',
+      byUserId: c.userId,
+      byName: c.displayName,
+      role: c.role,
+      at: now,
+      note: reason || '',
+      fromStatus: 'Rejected',
+      toStatus: 'Pending',
+    });
+    const [splits, hist] = await Promise.all([
+      tx.select().from(leaveYearSplits).where(eq(leaveYearSplits.leaveId, upd.id)),
+      tx.select().from(leaveHistory).where(eq(leaveHistory.leaveId, upd.id)),
+    ]);
+    await audit(req, 'Leave reconsidered', 'Leave', id, { reason: reason || '', previousReason: lv.decisionReason || '' }, tx);
+    return formatLeaveRow(upd, splits, hist);
+  });
+
   try {
     const { createNotification } = await import('./notifications.js');
     await createNotification({
-      recipientEmployeeId: upd.employeeId,
+      recipientEmployeeId: result.employeeId,
       type: 'leave_decision',
       title: 'Leave Request Reopened for Review',
-      message: `Your ${upd.type} leave request (${upd.from} to ${upd.to}) was reopened for review by ${c.displayName}.${reason ? ` Note: ${reason}` : ''}`,
+      message: `Your ${result.type} leave request (${result.from} to ${result.to}) was reopened for review by ${c.displayName}.${reason ? ` Note: ${reason}` : ''}`,
       relatedEntity: 'Leave',
-      relatedId: String(upd._id),
+      relatedId: result.id,
       actionUrl: '/leave',
-      dedupeKey: `leave-reconsider:${upd._id}:${now.getTime()}`,
+      dedupeKey: `leave-reconsider:${result.id}:${now.getTime()}`,
     });
   } catch {
     // Non-blocking notification
   }
-  return upd.toObject();
+  return result;
 }

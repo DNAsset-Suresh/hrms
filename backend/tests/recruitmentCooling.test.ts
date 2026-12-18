@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Candidate, Interview, Requisition, Settings } from '../src/models/index.js';
+import * as dbMod from '../src/config/db.js';
+import * as settingsSvc from '../src/services/settings.js';
 import {
   addDays,
   buildIdentityOrQuery,
@@ -17,26 +18,51 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function mockLean(value: any) {
-  return {
-    select: () => ({
-      populate: () => ({
-        sort: () => ({
-          lean: async () => value,
-        }),
-      }),
-      sort: () => ({
-        lean: async () => value,
-      }),
-      lean: async () => value,
+function mockSelectChain(result: any) {
+  const chain: any = {
+    from: () => chain,
+    leftJoin: () => chain,
+    where: () => chain,
+    orderBy: () => chain,
+    limit: async () => result,
+    then: (resolve: (v: any) => any, reject?: (e: any) => any) => Promise.resolve(result).then(resolve, reject),
+  };
+  return chain;
+}
+
+function mockCoolingDb(opts: {
+  settings?: any;
+  interviewRows?: any[];
+  candidateRows?: any[];
+  requisitionRows?: (callIndex: number) => any[];
+}) {
+  vi.spyOn(settingsSvc, 'getSettings').mockResolvedValue(
+    (opts.settings ?? {
+      id: 'company',
+      company: 'DNAsset',
+      recruitmentCooling: { enabled: true, durationDays: 60, scope: 'all_jobs', startTrigger: 'rejection_date' },
+    }) as any,
+  );
+  let reqCall = 0;
+  let selectCall = 0;
+  const dbStub = {
+    select: vi.fn().mockImplementation((fields?: any) => {
+      selectCall++;
+      if (fields && 'date' in fields && 'startTime' in fields) {
+        return mockSelectChain(opts.interviewRows ?? []);
+      }
+      if (fields && 'cand' in fields && 'req' in fields) {
+        return mockSelectChain(opts.candidateRows ?? []);
+      }
+      if (fields && 'title' in fields) {
+        reqCall++;
+        return mockSelectChain(opts.requisitionRows ? opts.requisitionRows(reqCall) : []);
+      }
+      return mockSelectChain(selectCall ? [] : []);
     }),
-    sort: () => ({
-      select: () => ({
-        lean: async () => value,
-      }),
-    }),
-    lean: async () => value,
-  } as any;
+  };
+  vi.spyOn(dbMod, 'getDb').mockReturnValue(dbStub as any);
+  return dbStub;
 }
 
 describe('Candidate cooling policy helpers', () => {
@@ -85,10 +111,10 @@ describe('Candidate cooling policy helpers', () => {
       resumeHash: 'abc123sha256',
     });
     expect(or).toHaveLength(3);
-    expect(or[0]).toEqual({ email: 'candidate@example.com' });
-    expect(or[1].phone).toBeInstanceOf(RegExp);
-    expect(or[1].phone.test('+91 9876543210')).toBe(true);
-    expect(or[2]).toEqual({ resumeHash: 'abc123sha256' });
+    expect(buildIdentityOrQuery({ email: 'Candidate@Example.COM' })).toHaveLength(1);
+    expect(buildIdentityOrQuery({ phone: '+91-9876543210' })).toHaveLength(1);
+    expect(buildIdentityOrQuery({ resumeHash: 'abc123sha256' })).toHaveLength(1);
+    expect(buildIdentityOrQuery({})).toHaveLength(0);
   });
 
   it('expires active history items automatically once eligible date passes and preserves removal state', () => {
@@ -131,94 +157,97 @@ describe('Candidate cooling policy helpers', () => {
 
 describe('Cooling enforcement & rejection calculation', () => {
   it('computes cooling period when enabled from rejection date and creates active history', async () => {
-    vi.spyOn(Settings, 'findById').mockReturnValue(
-      mockLean({
+    mockCoolingDb({
+      settings: {
+        id: 'company',
         company: 'DNAsset',
         recruitmentCooling: { enabled: true, durationDays: 60, scope: 'all_jobs', startTrigger: 'rejection_date' },
-      }),
-    );
+      },
+    });
 
     const now = new Date('2026-03-01T10:00:00.000Z');
     const out = await computeCoolingFieldsOnReject({
       candidateId: 'cand1',
-      requisition: { _id: 'req1', code: 'JOB-001', title: 'Frontend Developer' },
+      requisition: { id: 'req1', code: 'JOB-001', title: 'Frontend Developer' },
       reason: 'Role mismatch',
       now,
     });
 
     expect(out.setFields.rejectionReason).toBe('Role mismatch');
     expect(out.setFields.coolingDurationDays).toBe(60);
-    expect(out.setFields.coolingPeriodUntil.getTime()).toBe(addDays(now, 60).getTime());
+    expect(out.setFields.coolingPeriodUntil!.getTime()).toBe(addDays(now, 60).getTime());
     expect(out.historyEntry?.status).toBe('active');
     expect(out.historyEntry?.requisitionCode).toBe('JOB-001');
   });
 
   it('skips creating active cooling period when disabled in Settings', async () => {
-    vi.spyOn(Settings, 'findById').mockReturnValue(
-      mockLean({
+    mockCoolingDb({
+      settings: {
+        id: 'company',
         company: 'DNAsset',
         recruitmentCooling: { enabled: false, durationDays: 90, scope: 'all_jobs', startTrigger: 'rejection_date' },
-      }),
-    );
+      },
+    });
 
     const out = await computeCoolingFieldsOnReject({
       candidateId: 'cand1',
-      requisition: { _id: 'req1', code: 'JOB-001', title: 'Frontend Developer' },
+      requisition: { id: 'req1', code: 'JOB-001', title: 'Frontend Developer' },
       reason: 'Budget freeze',
     });
 
-    expect(out.setFields.coolingPeriodUntil).toBeUndefined();
+    expect(out.setFields.coolingPeriodUntil).toBeNull();
     expect(out.historyEntry).toBeNull();
   });
 
   it('starts cooling from last completed interview when startTrigger is last_interview_date', async () => {
-    vi.spyOn(Settings, 'findById').mockReturnValue(
-      mockLean({
+    mockCoolingDb({
+      settings: {
+        id: 'company',
         company: 'DNAsset',
         recruitmentCooling: { enabled: true, durationDays: 30, scope: 'all_jobs', startTrigger: 'last_interview_date' },
-      }),
-    );
-    vi.spyOn(Interview, 'findOne').mockReturnValue(
-      mockLean({ date: '2026-02-01', startTime: '14:00' }),
-    );
+      },
+      interviewRows: [{ date: '2026-02-01', startTime: '14:00' }],
+    });
 
     const rejectedAt = new Date('2026-02-10T10:00:00.000Z');
     const out = await computeCoolingFieldsOnReject({
       candidateId: 'cand1',
-      requisition: { _id: 'req1', code: 'JOB-001', title: 'QA' },
+      requisition: { id: 'req1', code: 'JOB-001', title: 'QA' },
       reason: 'Interview feedback',
       now: rejectedAt,
     });
 
-    expect(out.setFields.coolingStartedAt.toISOString().startsWith('2026-02-01')).toBe(true);
-    expect(out.setFields.coolingPeriodUntil.getTime()).toBe(addDays(out.setFields.coolingStartedAt, 30).getTime());
+    expect((out.setFields.coolingStartedAt as Date).toISOString().startsWith('2026-02-01')).toBe(true);
+    expect(out.setFields.coolingPeriodUntil!.getTime()).toBe(addDays(out.setFields.coolingStartedAt as Date, 30).getTime());
   });
 
   it('enforces same_position scope vs all_jobs scope and matches resumeHash / phone / email', async () => {
     const future = addDays(new Date(), 20);
     const activeMatch = {
-      _id: 'cand-prev',
-      name: 'Riya',
-      email: 'riya@example.com',
-      phone: '9876543210',
-      stage: 'Rejected',
-      requisitionId: { _id: 'req-1', code: 'JOB-001', title: 'Backend Engineer' },
-      rejectedAt: new Date(),
-      coolingPeriodUntil: future,
-      coolingDurationDays: 30,
-      rejectionReason: 'Technical gap',
+      cand: {
+        id: 'cand-prev',
+        name: 'Riya',
+        email: 'riya@example.com',
+        phone: '9876543210',
+        stage: 'Rejected',
+        requisitionId: 'req-1',
+        rejectedAt: new Date(),
+        coolingPeriodUntil: future,
+        coolingDurationDays: 30,
+        rejectionReason: 'Technical gap',
+      },
+      req: { id: 'req-1', code: 'JOB-001', title: 'Backend Engineer', dept: 'Engineering' },
     };
 
-    vi.spyOn(Settings, 'findById').mockReturnValue(
-      mockLean({
+    mockCoolingDb({
+      settings: {
+        id: 'company',
         company: 'DNAsset',
         recruitmentCooling: { enabled: true, durationDays: 30, scope: 'same_position', startTrigger: 'rejection_date' },
-      }),
-    );
-    vi.spyOn(Candidate, 'find').mockReturnValue(mockLean([activeMatch]));
-    vi.spyOn(Requisition, 'findById').mockImplementation((id: any) =>
-      mockLean(id === 'req-2' ? { title: 'Product Designer' } : { title: 'Backend Engineer' }),
-    );
+      },
+      candidateRows: [activeMatch],
+      requisitionRows: (n) => (n === 1 ? [{ title: 'Product Designer' }] : [{ title: 'Backend Engineer' }]),
+    });
 
     // Different job position should NOT block under same_position policy
     const diffJob = await findActiveCoolingCandidate({
