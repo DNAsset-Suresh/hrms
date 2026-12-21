@@ -82,7 +82,7 @@ export const getEnvironment: RequestHandler = (_req, res) => {
   const env = loadEnv();
   const emailStatus = env.email.isConfigured
     ? `Enabled (SMTP host: ${env.email.smtp.host}:${env.email.smtp.port})`
-    : 'Not configured: missing SMTP_HOST, SMTP_USER, SMTP_PASS (setup links and offer letters are shared manually).';
+    : '';
   const aiStatus = env.gemini
     ? `Enabled (Google Gemini: ${env.gemini.model})`
     : env.anthropic

@@ -16,6 +16,7 @@ GPS_ATTENDANCE_SETUP.md
 RECRUITMENT_IMPLEMENTATION.md
 *.md
 !README.md
+DNAsset-HRMS-Workflow.html
 
 # Dependencies / modules and build output
 node_modules/
