@@ -20,9 +20,11 @@ from app.services import attendance as att_service
 from app.services import employees as emp_service
 from app.services import leave as leave_service
 from app.services import org as org_service
+from app.services import payroll as payroll_service
 from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
 from app.mcp.tools_h12 import register_h12_mcp_tools
 from app.mcp.tools_lifecycle import register_lifecycle_mcp_tools
+from app.mcp.tools_payroll import register_payroll_mcp_tools
 from app.mcp.tools_reporting import register_reporting_mcp_tools
 from app.mcp.tools_talent import register_talent_mcp_tools
 
@@ -33,6 +35,7 @@ def register_hrms_mcp_tools(mcp: FastMCP) -> None:
     register_h12_mcp_tools(mcp)
     register_reporting_mcp_tools(mcp)
     register_lifecycle_mcp_tools(mcp)
+    register_payroll_mcp_tools(mcp)
 
     @mcp.tool()
     async def org_list_branches() -> dict[str, Any]:
@@ -409,9 +412,11 @@ def register_hrms_mcp_tools(mcp: FastMCP) -> None:
             branch_id=target_branch,
         )
 
-        async def _run(_db, _active_caller: CallerIdentity) -> dict[str, Any]:
-            # Payroll module H7 routes will populate detailed run results when H7 is implemented.
-            return {"branch_id": branch_id, "items": []}
+        async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
+            items = await payroll_service.list_branch_payroll_results(
+                db, active_caller.company_id, target_branch
+            )
+            return {"branch_id": branch_id, "items": items}
 
         return await execute_pdp_guarded_tool(
             actions=("payroll.view",),
