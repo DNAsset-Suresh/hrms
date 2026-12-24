@@ -31,7 +31,7 @@ try {
 Write-Host "Creating role '$AppUser' and database '$DatabaseName' if missing..."
 & $psqlExe -h $PostgresHost -p $PostgresPort -U $SuperUser -d postgres -v ON_ERROR_STOP=1 -c "DO `$`$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$AppUser') THEN EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L', '$AppUser', '$AppPassword'); END IF; END `$`$;"
 $dbExists = & $psqlExe -h $PostgresHost -p $PostgresPort -U $SuperUser -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname = '$DatabaseName';"
-if ($dbExists.Trim() -ne "1") {
+if ("$dbExists".Trim() -ne "1") {
     & $psqlExe -h $PostgresHost -p $PostgresPort -U $SuperUser -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $DatabaseName OWNER $AppUser ENCODING 'UTF8';"
 }
 
@@ -52,9 +52,10 @@ Write-Host "Granting table and sequence privileges to '$AppUser'..."
 
 # Generate local .env if missing
 $envFile = Join-Path $backendRoot ".env"
-$bytes = New-Object byte[] 32
-[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-$encKey = [Convert]::ToBase64String($bytes)
+if (-not (Test-Path $envFile)) {
+    $bytes = New-Object byte[] 32
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $encKey = [Convert]::ToBase64String($bytes)
 
 @"
 APP_ENV=development
@@ -73,10 +74,11 @@ SERVICE_BUS_CONNECTION_STRING=
 AZURE_OPENAI_ENDPOINT=
 AZURE_OPENAI_DEPLOYMENT=
 "@ | Set-Content -Path $envFile -Encoding UTF8
+}
 
 # Clear superuser password and verify app connection + table count
 $env:PGPASSWORD = $AppPassword
 $tableCount = & $psqlExe -h $PostgresHost -p $PostgresPort -U $AppUser -d $DatabaseName -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';"
 $env:PGPASSWORD = ""
 
-Write-Host "Connected as '$AppUser' to '$DatabaseName'. Public base tables count: $tableCount"
+Write-Host "Connected as '$AppUser' to '$DatabaseName'. Public base tables count: $("$tableCount".Trim())"
