@@ -88,26 +88,32 @@ def decode_entra_token(token: str) -> CallerIdentity:
     return _identity_from_claims(claims)
 
 
-async def get_caller_identity(
-    request: Request,
-    authorization: str | None = Header(default=None),
-    x_dev_identity: str | None = Header(default=None, alias="X-Dev-Identity"),
+def resolve_identity_from_headers(
+    authorization: str | None,
+    x_dev_identity: str | None,
 ) -> CallerIdentity:
-    """Resolve authenticated CallerIdentity for FastAPI routes (fail closed if missing)."""
+    """Resolve CallerIdentity from Authorization bearer JWT or gated local dev header."""
     settings = get_settings()
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization.split(" ", 1)[1].strip()
-        identity = decode_entra_token(token)
-        request.state.caller = identity
-        return identity
+        return decode_entra_token(token)
 
     if x_dev_identity and settings.app_env in {"development", "test"}:
         try:
             claims = json.loads(x_dev_identity)
         except (json.JSONDecodeError, TypeError) as exc:
             raise UnauthorizedError("Malformed X-Dev-Identity header.") from exc
-        identity = _identity_from_claims(claims)
-        request.state.caller = identity
-        return identity
+        return _identity_from_claims(claims)
 
     raise UnauthorizedError("Missing authentication credentials.")
+
+
+async def get_caller_identity(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_dev_identity: str | None = Header(default=None, alias="X-Dev-Identity"),
+) -> CallerIdentity:
+    """Resolve authenticated CallerIdentity for FastAPI routes (fail closed if missing)."""
+    identity = resolve_identity_from_headers(authorization, x_dev_identity)
+    request.state.caller = identity
+    return identity
