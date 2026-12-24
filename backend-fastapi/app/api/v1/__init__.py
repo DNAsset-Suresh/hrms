@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 
+from app.api.v1.ai_assistant import router as ai_assistant_router
 from app.api.v1.attendance import router as attendance_router
 from app.api.v1.board import router as board_router
 from app.api.v1.districts import router as districts_router
@@ -34,3 +35,4 @@ api_v1_router.include_router(payroll_router)
 api_v1_router.include_router(performance_router)
 api_v1_router.include_router(districts_router)
 api_v1_router.include_router(reports_router)
+api_v1_router.include_router(ai_assistant_router)
