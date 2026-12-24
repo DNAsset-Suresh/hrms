@@ -18,10 +18,13 @@ from app.schemas.districts import (
     CrmsDistrictOfficeOut,
     CrmsFieldOfficerOut,
     DistrictManagerAssignRequest,
+    FranchiseAgreementActivateRequest,
     FranchiseAgreementCreate,
     FranchiseAgreementOut,
     FranchiseCreate,
+    FranchiseDetailOut,
     FranchiseOut,
+    FranchiseStatusUpdateRequest,
     FranchiseTerritoryCreate,
     FranchiseTerritoryOut,
     PersonaCatalogueOut,
@@ -110,16 +113,66 @@ async def list_available_field_officers_route(
     return await dist_service.list_available_field_officers(session)
 
 
+@router.get("/franchises", response_model=list[FranchiseDetailOut])
+async def list_franchises_route(
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("org.configure", "employee.lifecycle.manage", "operational.kpi.manage", "employee.view"),
+            resource_type="FRANCHISE",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            domain="config",
+        )
+    ),
+) -> list[FranchiseDetailOut]:
+    return await dist_service.list_franchises(session)
+
+
 @router.post("/franchises", response_model=FranchiseOut, status_code=status.HTTP_201_CREATED)
 async def create_franchise_route(
     payload: FranchiseCreate,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="FRANCHISE", domain="config")
+        require_any_pdp(
+            ("org.configure", "employee.lifecycle.manage", "operational.kpi.manage"),
+            resource_type="FRANCHISE",
+            domain="config",
+        )
     ),
 ) -> FranchiseOut:
     return await dist_service.create_franchise(session, caller, payload)  # type: ignore[return-value]
+
+
+@router.patch("/franchises/{franchise_id}/status", response_model=FranchiseOut)
+async def update_franchise_status_route(
+    franchise_id: UUID,
+    payload: FranchiseStatusUpdateRequest,
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("org.configure", "employee.lifecycle.manage", "operational.kpi.manage"),
+            resource_type="FRANCHISE",
+            domain="config",
+        )
+    ),
+) -> FranchiseOut:
+    return await dist_service.update_franchise_status(session, franchise_id, payload.status)  # type: ignore[return-value]
+
+
+@router.get("/franchises/{franchise_id}/staff", response_model=list[CrmsFieldOfficerOut])
+async def list_franchise_staff_route(
+    franchise_id: UUID,
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("employee.view", "employee.lifecycle.manage", "operational.kpi.manage"),
+            resource_type="FRANCHISE_STAFF",
+            sensitivity_class="PUBLIC_DIRECTORY",
+        )
+    ),
+) -> list[CrmsFieldOfficerOut]:
+    return await dist_service.list_franchise_staff(session, franchise_id)
 
 
 @router.post("/franchises/agreements", response_model=FranchiseAgreementOut, status_code=status.HTTP_201_CREATED)
@@ -128,10 +181,47 @@ async def create_franchise_agreement_route(
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="FRANCHISE_AGREEMENT", domain="config")
+        require_any_pdp(
+            ("org.configure", "employee.lifecycle.manage", "operational.kpi.manage"),
+            resource_type="FRANCHISE_AGREEMENT",
+            domain="config",
+        )
     ),
 ) -> FranchiseAgreementOut:
     return await dist_service.create_franchise_agreement(session, caller, payload)  # type: ignore[return-value]
+
+
+@router.post("/franchises/agreements/{agreement_id}/activate", response_model=FranchiseAgreementOut)
+async def activate_franchise_agreement_route(
+    agreement_id: UUID,
+    payload: FranchiseAgreementActivateRequest,
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("org.configure", "employee.lifecycle.manage", "operational.kpi.manage"),
+            resource_type="FRANCHISE_AGREEMENT",
+            domain="config",
+        )
+    ),
+) -> FranchiseAgreementOut:
+    return await dist_service.activate_franchise_agreement(
+        session, agreement_id, agreement_document_id=payload.agreement_document_id
+    )  # type: ignore[return-value]
+
+
+@router.post("/franchises/agreements/{agreement_id}/end", response_model=FranchiseAgreementOut)
+async def end_franchise_agreement_route(
+    agreement_id: UUID,
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("org.configure", "employee.lifecycle.manage", "operational.kpi.manage"),
+            resource_type="FRANCHISE_AGREEMENT",
+            domain="config",
+        )
+    ),
+) -> FranchiseAgreementOut:
+    return await dist_service.end_franchise_agreement(session, agreement_id)  # type: ignore[return-value]
 
 
 @router.post("/franchises/territories", response_model=FranchiseTerritoryOut, status_code=status.HTTP_201_CREATED)
@@ -140,7 +230,11 @@ async def add_franchise_territory_route(
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="FRANCHISE_TERRITORY", domain="config")
+        require_any_pdp(
+            ("org.configure", "employee.lifecycle.manage", "operational.kpi.manage"),
+            resource_type="FRANCHISE_TERRITORY",
+            domain="config",
+        )
     ),
 ) -> FranchiseTerritoryOut:
     return await dist_service.add_franchise_territory(session, caller, payload)  # type: ignore[return-value]

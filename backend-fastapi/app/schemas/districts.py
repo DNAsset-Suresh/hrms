@@ -118,6 +118,29 @@ class FranchiseTerritoryOut(BaseModel):
     is_exclusive: bool
 
 
+class FranchiseStatusUpdateRequest(BaseModel):
+    """Transition franchise status (`ACTIVE`, `SUSPENDED`, `ENDED`) — HR-FSD-035."""
+
+    status: FranchiseStatus
+
+
+class FranchiseAgreementActivateRequest(BaseModel):
+    """Activate a DRAFT agreement; requires signed document XREF."""
+
+    agreement_document_id: UUID | None = None
+
+
+class FranchiseDetailOut(BaseModel):
+    """Franchise aggregate projection with agreements and territory mappings."""
+
+    franchise_id: UUID
+    organisation_id: UUID
+    franchise_name: str
+    status: str
+    agreements: list[FranchiseAgreementOut] = Field(default_factory=list)
+    territories: list[FranchiseTerritoryOut] = Field(default_factory=list)
+
+
 class PersonaCatalogueOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

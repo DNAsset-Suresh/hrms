@@ -90,3 +90,25 @@ def register_h12_mcp_tools(mcp: FastMCP) -> None:
             prompt_summary="List CRMS persona catalogue",
             handler=_run,
         )
+
+    @mcp.tool()
+    async def districts_list_franchises() -> dict[str, Any]:
+        """List franchises, agreements, and exclusive/non-exclusive territory districts."""
+        caller = get_mcp_caller()
+        resource = ResourceContext(
+            resource_type="FRANCHISE",
+            company_id=caller.company_id,
+            sensitivity_class="PUBLIC_DIRECTORY",
+            domain="config",
+        )
+
+        async def _run(db, _active_caller: CallerIdentity) -> dict[str, Any]:
+            franchises = await dist_service.list_franchises(db)
+            return {"franchises": [f.model_dump(mode="json") for f in franchises]}
+
+        return await execute_pdp_guarded_tool(
+            actions=("org.configure", "employee.lifecycle.manage", "operational.kpi.manage", "employee.view"),
+            resource=resource,
+            prompt_summary="List franchise agreements and territories",
+            handler=_run,
+        )
