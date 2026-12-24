@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: btp-hrms-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hrms_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hrms_local_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-hrms}
+    ports:
+      - "5432:5432"
+    volumes:
+      - hrms_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hrms_app} -d ${POSTGRES_DB:-hrms}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  hrms_pg_data:

@@ -16,7 +16,14 @@ GPS_ATTENDANCE_SETUP.md
 RECRUITMENT_IMPLEMENTATION.md
 *.md
 !README.md
+!AGENTS.md
+!.agents/**/*.md
+!backend-fastapi/docs/
+!backend-fastapi/docs/**/*.md
 DNAsset-HRMS-Workflow.html
+
+# Reference specification artifacts (local only)
+Artifacts/
 
 # Dependencies / modules and build output
 node_modules/
