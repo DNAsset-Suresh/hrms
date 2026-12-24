@@ -1,0 +1,239 @@
+"""Central 6-step RBAC + ABAC Policy Decision Point (HRMS FSD §4.2)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Literal
+from uuid import UUID, uuid4
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.auth import CallerIdentity
+from app.core.logging import get_correlation_id, get_logger, redact_text
+from app.models.h10_governance import HrPolicyDecisions, HrRestrictedAccessLog
+from app.pdp.catalogue import (
+    HIGH_IMPACT_ACTIONS,
+    MFA_REQUIRED_ACTIONS,
+    PURPOSE_REQUIRED_ACTIONS,
+    ROLE_POLICIES,
+    SENSITIVITY_CLASSES,
+    RolePolicy,
+    SensitivityClass,
+)
+
+logger = get_logger(__name__)
+
+PdpChannel = Literal["UI", "API", "AI", "TEST"]
+PdpVerdict = Literal["ALLOW", "DENY"]
+PdpReasonCode = Literal[
+    "ALLOWED",
+    "MISSING_PERMISSION",
+    "OUT_OF_SCOPE",
+    "RESTRICTED_CLASS",
+    "EXPLICIT_DENY",
+    "HIGH_IMPACT_ACTION",
+]
+
+CONSOLIDATED_MIN_GROUP_SIZE = 5
+
+
+@dataclass(frozen=True)
+class ResourceContext:
+    """Immutable attributes of the target resource evaluated by the PDP."""
+
+    resource_type: str
+    company_id: UUID
+    sensitivity_class: SensitivityClass = "INTERNAL"
+    resource_id: UUID | None = None
+    branch_id: UUID | None = None
+    department_id: UUID | None = None
+    team_id: UUID | None = None
+    owner_employee_id: UUID | None = None
+    aggregation_level: Literal["individual", "consolidated"] = "individual"
+    group_size: int | None = None
+    domain: str = "hr"
+
+
+@dataclass(frozen=True)
+class PdpDecisionResult:
+    """Immutable outcome produced by evaluate_policy."""
+
+    decision_id: UUID
+    decision: PdpVerdict
+    reason_code: PdpReasonCode
+    detail: str
+    decided_at: datetime
+    matched_roles: tuple[str, ...] = ()
+
+
+def _deny(reason_code: PdpReasonCode, detail: str) -> PdpDecisionResult:
+    return PdpDecisionResult(
+        decision_id=uuid4(),
+        decision="DENY",
+        reason_code=reason_code,
+        detail=detail,
+        decided_at=datetime.now(timezone.utc),
+    )
+
+
+def _matches_abac_scope(policy: RolePolicy, caller: CallerIdentity, resource: ResourceContext) -> bool:
+    if resource.company_id != caller.company_id:
+        return False
+
+    scope = policy.scope
+    if scope == "COMPANY":
+        return True
+    if scope == "BRANCH":
+        return resource.branch_id is not None and resource.branch_id in caller.assigned_branch_ids
+    if scope == "DEPARTMENT_SUBTREE":
+        return resource.department_id is not None and resource.department_id in caller.department_subtree_ids
+    if scope == "TEAM":
+        return resource.team_id is not None and resource.team_id in caller.team_ids
+    if scope == "CONSOLIDATED":
+        if resource.aggregation_level != "consolidated":
+            return False
+        return resource.group_size is None or resource.group_size >= CONSOLIDATED_MIN_GROUP_SIZE
+    if scope == "TECHNOLOGY":
+        return (
+            resource.domain == "technology"
+            or resource.sensitivity_class == "PUBLIC_DIRECTORY"
+            or (resource.domain == "governance" and resource.resource_type == "POLICY_TEST_HARNESS")
+        )
+    if scope == "SELF":
+        return caller.employee_id is not None and resource.owner_employee_id == caller.employee_id
+    if scope == "CONFIG_ONLY":
+        return resource.domain in {"config", "governance"}
+    return False
+
+
+def evaluate_policy(
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    action: str,
+    *,
+    channel: PdpChannel = "API",
+    purpose: str | None = None,
+) -> PdpDecisionResult:
+    """Evaluate the 6-step RBAC + ABAC PDP order; any failure returns DENY."""
+    try:
+        # Step 1: Account active
+        if not caller.is_active:
+            return _deny("MISSING_PERMISSION", "Account is inactive or separated.")
+
+        # Step 2: Explicit deny overrides any allow
+        if action in caller.explicit_denies or f"class:{resource.sensitivity_class}" in caller.explicit_denies:
+            return _deny("EXPLICIT_DENY", "Access blocked by explicit user override.")
+
+        active_policies = [ROLE_POLICIES[r] for r in caller.roles if r in ROLE_POLICIES]
+        if any(resource.sensitivity_class in p.denied_classes for p in active_policies):
+            # Self-access roles (EMPLOYEE) still allow own medical/payslip unless explicitly denied.
+            non_self_policies = [p for p in active_policies if p.scope != "SELF"]
+            self_granting = [
+                p for p in active_policies if p.scope == "SELF" and action in p.permissions
+            ]
+            if not self_granting and any(
+                resource.sensitivity_class in p.denied_classes for p in non_self_policies
+            ):
+                return _deny(
+                    "EXPLICIT_DENY",
+                    f"Sensitivity class {resource.sensitivity_class} is explicitly denied for caller role.",
+                )
+
+        # AI / MCP guardrail check for high-impact actions (HR-FR-049)
+        if channel == "AI" and action in HIGH_IMPACT_ACTIONS:
+            return _deny(
+                "HIGH_IMPACT_ACTION",
+                f"Action '{action}' is blocked via AI/MCP; complete it in the authorised HRMS UI.",
+            )
+
+        # Step 3: Role permission present
+        permitting = [p for p in active_policies if action in p.permissions]
+        if not permitting:
+            return _deny("MISSING_PERMISSION", f"No assigned role grants permission '{action}'.")
+
+        # Step 4: ABAC scope attributes match
+        in_scope = [p for p in permitting if _matches_abac_scope(p, caller, resource)]
+        if not in_scope:
+            return _deny("OUT_OF_SCOPE", f"Resource is outside caller ABAC scope for '{action}'.")
+
+        # Step 5: Sensitivity class allowed for scope-matched role
+        class_allowed = [p for p in in_scope if resource.sensitivity_class in p.allowed_classes]
+        if not class_allowed:
+            return _deny(
+                "RESTRICTED_CLASS",
+                f"Role is not permitted to access sensitivity class '{resource.sensitivity_class}'.",
+            )
+
+        # Step 6: Purpose & MFA step-up where required
+        sens_rule = SENSITIVITY_CLASSES[resource.sensitivity_class]
+        needs_purpose = sens_rule.requires_purpose or action in PURPOSE_REQUIRED_ACTIONS
+        needs_mfa = sens_rule.requires_mfa_step_up or action in MFA_REQUIRED_ACTIONS
+        is_self_view_only = all(p.scope == "SELF" for p in class_allowed)
+
+        if needs_purpose and not is_self_view_only and not (purpose and purpose.strip()):
+            return _deny("RESTRICTED_CLASS", "A stated business purpose is required for restricted access.")
+
+        if needs_mfa and not is_self_view_only and not caller.mfa_verified:
+            return _deny("RESTRICTED_CLASS", "Step-up MFA verification is required for restricted access.")
+
+        return PdpDecisionResult(
+            decision_id=uuid4(),
+            decision="ALLOW",
+            reason_code="ALLOWED",
+            detail="Authorised by RBAC + ABAC policy.",
+            decided_at=datetime.now(timezone.utc),
+            matched_roles=tuple(p.role_code for p in class_allowed),
+        )
+    except Exception:
+        # Fail closed on any unexpected PDP evaluation failure (HR-FSD-030)
+        logger.exception("PDP evaluation error; defaulting to DENY.")
+        return _deny("MISSING_PERMISSION", "Policy decision engine unavailable; default deny applied.")
+
+
+async def record_policy_decision(
+    session: AsyncSession,
+    *,
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    action: str,
+    channel: PdpChannel,
+    purpose: str | None,
+    result: PdpDecisionResult,
+) -> None:
+    """Persist decision to partitioned hr_policy_decisions and hr_restricted_access_log."""
+    safe_purpose = redact_text(purpose.strip()) if purpose else None
+    decision_row = HrPolicyDecisions(
+        decision_id=result.decision_id,
+        subject_user_id=caller.user_id,
+        action=action,
+        resource_type=resource.resource_type,
+        resource_id=resource.resource_id,
+        resource_branch_id=resource.branch_id,
+        sensitivity_class=resource.sensitivity_class,
+        channel=channel,
+        decision=result.decision,
+        reason_code=result.reason_code,
+        purpose=safe_purpose,
+        decided_at=result.decided_at,
+        correlation_id=get_correlation_id(),
+    )
+    session.add(decision_row)
+
+    if (
+        result.decision == "ALLOW"
+        and channel != "TEST"
+        and resource.sensitivity_class.startswith("RESTRICTED_")
+        and resource.owner_employee_id is not None
+        and resource.resource_id is not None
+    ):
+        restricted_row = HrRestrictedAccessLog(
+            decision_id=result.decision_id,
+            user_id=caller.user_id,
+            employee_id=resource.owner_employee_id,
+            record_type=resource.resource_type,
+            record_id=resource.resource_id,
+            purpose=safe_purpose or "Self-service access",
+            accessed_at=result.decided_at,
+        )
+        session.add(restricted_row)
