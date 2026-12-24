@@ -66,6 +66,7 @@ def require_any_pdp(
     sensitivity_class: SensitivityClass = "INTERNAL",
     domain: str = "hr",
     aggregation_level: Literal["individual", "consolidated"] = "individual",
+    self_scoped: bool = False,
 ) -> Callable[..., object]:
     """Build a FastAPI dependency that authorises if any listed action passes the 6-step PDP."""
 
@@ -78,6 +79,7 @@ def require_any_pdp(
             resource_type=resource_type,
             company_id=caller.company_id,
             sensitivity_class=sensitivity_class,
+            owner_employee_id=caller.employee_id if self_scoped else None,
             aggregation_level=aggregation_level,
             domain=domain,
         )
@@ -99,6 +101,7 @@ def require_pdp(
     sensitivity_class: SensitivityClass = "INTERNAL",
     domain: str = "hr",
     aggregation_level: Literal["individual", "consolidated"] = "individual",
+    self_scoped: bool = False,
 ) -> Callable[..., object]:
     """Build a FastAPI dependency that enforces the 6-step PDP for a single permission."""
     return require_any_pdp(
@@ -107,4 +110,5 @@ def require_pdp(
         sensitivity_class=sensitivity_class,
         domain=domain,
         aggregation_level=aggregation_level,
+        self_scoped=self_scoped,
     )
