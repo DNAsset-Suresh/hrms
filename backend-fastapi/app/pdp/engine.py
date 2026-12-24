@@ -89,6 +89,8 @@ def _matches_abac_scope(policy: RolePolicy, caller: CallerIdentity, resource: Re
             return len(caller.assigned_branch_ids) > 0
         return resource.branch_id is not None and resource.branch_id in caller.assigned_branch_ids
     if scope == "DEPARTMENT_SUBTREE":
+        if resource.department_id is None and resource.domain == "governance":
+            return len(caller.department_subtree_ids) > 0
         return resource.department_id is not None and resource.department_id in caller.department_subtree_ids
     if scope == "TEAM":
         return resource.team_id is not None and resource.team_id in caller.team_ids

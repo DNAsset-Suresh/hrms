@@ -1,0 +1,181 @@
+"""District offices, Field Officers, Franchises & CRMS Persona Grants routes (H12)."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.auth import CallerIdentity, get_caller_identity
+from app.db.session import get_db
+from app.pdp.dependencies import require_any_pdp
+from app.pdp.engine import PdpDecisionResult
+from app.schemas.districts import (
+    AccessGrantOut,
+    BranchDistrictCreate,
+    BranchDistrictOut,
+    CrmsDistrictOfficeOut,
+    CrmsFieldOfficerOut,
+    DistrictManagerAssignRequest,
+    FranchiseAgreementCreate,
+    FranchiseAgreementOut,
+    FranchiseCreate,
+    FranchiseOut,
+    FranchiseTerritoryCreate,
+    FranchiseTerritoryOut,
+    PersonaCatalogueOut,
+    PersonaGrantCreate,
+    PersonaRevokeRequest,
+    WorkerLocationOut,
+    WorkerLocationUpsert,
+)
+from app.services import districts as dist_service
+
+router = APIRouter(tags=["districts-and-crms"])
+
+
+@router.post("/districts/mappings", response_model=BranchDistrictOut, status_code=status.HTTP_201_CREATED)
+async def map_branch_district_route(
+    payload: BranchDistrictCreate,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="BRANCH_DISTRICT", domain="config")
+    ),
+) -> BranchDistrictOut:
+    return await dist_service.map_branch_district(session, caller, payload)  # type: ignore[return-value]
+
+
+@router.post("/districts/branches/{branch_id}/manager")
+async def assign_district_manager_route(
+    branch_id: UUID,
+    payload: DistrictManagerAssignRequest,
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="BRANCH", domain="config")
+    ),
+) -> dict[str, str]:
+    branch = await dist_service.assign_district_manager(session, branch_id, payload.branch_manager_position_id)
+    return {
+        "branch_id": str(branch.branch_id),
+        "branch_manager_position_id": str(branch.branch_manager_position_id),
+    }
+
+
+@router.put("/districts/field-officers/{employee_id}/base-location", response_model=WorkerLocationOut)
+async def upsert_worker_location_route(
+    employee_id: UUID,
+    payload: WorkerLocationUpsert,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("employee.lifecycle.manage", "employee.view"), resource_type="WORKER_LOCATION")
+    ),
+) -> WorkerLocationOut:
+    loc = await dist_service.upsert_worker_base_location(session, caller, employee_id, payload)
+    return WorkerLocationOut(
+        worker_location_id=loc.worker_location_id,
+        employee_id=loc.employee_id,
+        updated_by_user_id=loc.updated_by_user_id,
+    )
+
+
+@router.get("/districts/offices", response_model=list[CrmsDistrictOfficeOut])
+async def list_crms_district_offices_route(
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("org.configure", "employee.directory.view", "employee.view", "branch.summary.view"),
+            resource_type="BRANCH_DISTRICT",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            domain="config",
+        )
+    ),
+) -> list[CrmsDistrictOfficeOut]:
+    return await dist_service.list_crms_district_offices(session)
+
+
+@router.get("/districts/field-officers", response_model=list[CrmsFieldOfficerOut])
+async def list_available_field_officers_route(
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("employee.view", "employee.directory.view", "branch.summary.view"),
+            resource_type="FIELD_OFFICER",
+            sensitivity_class="PUBLIC_DIRECTORY",
+        )
+    ),
+) -> list[CrmsFieldOfficerOut]:
+    return await dist_service.list_available_field_officers(session)
+
+
+@router.post("/franchises", response_model=FranchiseOut, status_code=status.HTTP_201_CREATED)
+async def create_franchise_route(
+    payload: FranchiseCreate,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="FRANCHISE", domain="config")
+    ),
+) -> FranchiseOut:
+    return await dist_service.create_franchise(session, caller, payload)  # type: ignore[return-value]
+
+
+@router.post("/franchises/agreements", response_model=FranchiseAgreementOut, status_code=status.HTTP_201_CREATED)
+async def create_franchise_agreement_route(
+    payload: FranchiseAgreementCreate,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="FRANCHISE_AGREEMENT", domain="config")
+    ),
+) -> FranchiseAgreementOut:
+    return await dist_service.create_franchise_agreement(session, caller, payload)  # type: ignore[return-value]
+
+
+@router.post("/franchises/territories", response_model=FranchiseTerritoryOut, status_code=status.HTTP_201_CREATED)
+async def add_franchise_territory_route(
+    payload: FranchiseTerritoryCreate,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="FRANCHISE_TERRITORY", domain="config")
+    ),
+) -> FranchiseTerritoryOut:
+    return await dist_service.add_franchise_territory(session, caller, payload)  # type: ignore[return-value]
+
+
+@router.get("/crms-access/personas", response_model=list[PersonaCatalogueOut])
+async def list_crms_personas_route(
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("user.administer", "role.mapping.manage", "employee.view"), resource_type="PERSONA_CATALOGUE", domain="governance")
+    ),
+) -> list[PersonaCatalogueOut]:
+    return await dist_service.list_personas(session)  # type: ignore[return-value]
+
+
+@router.post("/crms-access/grants", response_model=AccessGrantOut, status_code=status.HTTP_201_CREATED)
+async def grant_crms_persona_route(
+    payload: PersonaGrantCreate,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("user.administer", "role.mapping.manage", "employee.view"), resource_type="CRMS_ACCESS_GRANT", domain="governance")
+    ),
+) -> AccessGrantOut:
+    return await dist_service.grant_crms_persona(session, caller, payload)
+
+
+@router.post("/crms-access/grants/{grant_id}/revoke", response_model=AccessGrantOut)
+async def revoke_crms_persona_route(
+    grant_id: UUID,
+    payload: PersonaRevokeRequest,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("user.administer", "role.mapping.manage", "employee.lifecycle.manage"), resource_type="CRMS_ACCESS_GRANT", domain="governance")
+    ),
+) -> AccessGrantOut:
+    return await dist_service.revoke_crms_persona(session, caller, grant_id, payload.reason)

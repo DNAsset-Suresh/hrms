@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from app.api.v1.attendance import router as attendance_router
 from app.api.v1.board import router as board_router
+from app.api.v1.districts import router as districts_router
 from app.api.v1.employees import router as employees_router
 from app.api.v1.governance import router as governance_router
 from app.api.v1.health import router as health_router
@@ -24,3 +25,4 @@ api_v1_router.include_router(attendance_router)
 api_v1_router.include_router(leave_router)
 api_v1_router.include_router(talent_router)
 api_v1_router.include_router(onboarding_router)
+api_v1_router.include_router(districts_router)
