@@ -33,6 +33,7 @@ const Expenses = lazyPage(() => import('./pages/Expenses'), 'Expenses');
 const Performance = lazyPage(() => import('./pages/Performance'), 'Performance');
 const Learning = lazyPage(() => import('./pages/Learning'), 'Learning');
 const Cases = lazyPage(() => import('./pages/Cases'), 'Cases');
+const CrmsAccess = lazyPage(() => import('./pages/CrmsAccess'), 'CrmsAccess');
 const Assets = lazyPage(() => import('./pages/Assets'), 'Assets');
 const Offboarding = lazyPage(() => import('./pages/Offboarding'), 'Offboarding');
 const Audit = lazyPage(() => import('./pages/Audit'), 'Audit');
@@ -85,6 +86,7 @@ export function App() {
         <Route path="employees/profiles/:id" element={<Gate path="/employees/profiles"><EmployeeProfiles /></Gate>} />
         <Route path="org-chart" element={<Gate path="/org-chart"><OrgChart /></Gate>} />
         <Route path="governance" element={<Gate path="/governance"><GovernancePolicy /></Gate>} />
+        <Route path="crms-access" element={<Gate path="/crms-access"><CrmsAccess /></Gate>} />
         <Route path="ai-assistant" element={<Gate path="/ai-assistant"><AiAssistant /></Gate>} />
         <Route path="attendance" element={<Gate path="/attendance"><Attendance /></Gate>} />
         <Route path="work-locations" element={<Gate path="/work-locations"><WorkLocations /></Gate>} />

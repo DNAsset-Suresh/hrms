@@ -1,5 +1,5 @@
 /** Strictly typed FastAPI v1 service adapters for BTP HRMS modules. */
-import { get, post } from './api';
+import { get, patch, post } from './api';
 
 export interface SensitivityClassSummary {
   class_code: string;
@@ -120,6 +120,111 @@ export interface FmsProjectionItem {
   is_associate_finance_officer: boolean;
 }
 
+export interface FranchiseAgreementItem {
+  franchise_agreement_id: string;
+  franchise_id: string;
+  agreement_document_id: string;
+  valid_from: string;
+  valid_to: string | null;
+  status: string;
+}
+
+export interface FranchiseTerritoryItem {
+  franchise_territory_id: string;
+  franchise_agreement_id: string;
+  district_code: string;
+  is_exclusive: boolean;
+}
+
+export interface FranchiseDetailItem {
+  franchise_id: string;
+  organisation_id: string;
+  franchise_name: string;
+  status: string;
+  agreements: FranchiseAgreementItem[];
+  territories: FranchiseTerritoryItem[];
+}
+
+export interface PersonaCatalogueItem {
+  persona_id: string;
+  system_code: string;
+  persona_code: string;
+  role_ids: string[];
+  grantable_by: string[];
+  scope_type: 'ALL' | 'DISTRICT' | 'OWN' | string;
+}
+
+export interface PersonaGrantCreatePayload {
+  employee_id?: string | null;
+  board_member_id?: string | null;
+  persona_id: string;
+  scope_office_id?: string | null;
+  reason: string;
+  caller_department_code?: string | null;
+}
+
+export interface AccessGrantItem {
+  grant_id: string;
+  employee_id: string | null;
+  board_member_id: string | null;
+  persona_id: string;
+  scope_office_id: string | null;
+  granted_by_user_id: string;
+  reason: string;
+  valid_from: string;
+  revoked_at: string | null;
+}
+
+export type ReportingMetricCode =
+  | 'HEADCOUNT'
+  | 'JOINERS'
+  | 'LEAVERS'
+  | 'ATTRITION'
+  | 'VACANCIES'
+  | 'ATTENDANCE_EXCEPTIONS'
+  | 'LEAVE_UTILISATION'
+  | 'OVERTIME'
+  | 'PAYROLL_COST'
+  | 'EXPENSE_TOTAL';
+
+export interface ExecutiveMetricSummaryItem {
+  metric_code: string;
+  total_group_size: number;
+  total_value: string | null;
+  suppressed: boolean;
+}
+
+export interface ExecutiveSummaryResponse {
+  from_date: string;
+  to_date: string;
+  branch_id: string | null;
+  department_id: string | null;
+  suppressed_metric_count: number;
+  metrics: ExecutiveMetricSummaryItem[];
+}
+
+export interface ExportJobCreatePayload {
+  report_code: ReportingMetricCode;
+  export_format: 'CSV' | 'XLSX';
+  from_date: string;
+  to_date: string;
+  dimensions: string[];
+  purpose: string;
+  is_unmasked: boolean;
+}
+
+export interface ExportJobItem {
+  export_job_id: string;
+  requested_by_user_id: string;
+  report_code: string;
+  filters_json: Record<string, unknown>;
+  purpose: string;
+  is_unmasked: boolean;
+  result_document_id: string | null;
+  expires_at: string | null;
+  job_status: string;
+}
+
 export const fetchSensitivityClasses = () => get<SensitivityClassSummary[]>('/governance/sensitivity-classes');
 export const fetchRolePolicies = () => get<RolePolicySummary[]>('/governance/roles');
 export const runPolicySimulation = (payload: PolicyTestPayload) =>
@@ -132,5 +237,23 @@ export const fetchOrgBranches = () => get<OrgBranchItem[]>('/org/branches');
 export const fetchOrgChart = () => get<OrgChartResponse>('/org/chart');
 export const fetchDistrictOffices = () => get<CrmsDistrictOfficeItem[]>('/districts/offices');
 
+export const fetchFranchises = () => get<FranchiseDetailItem[]>('/franchises');
+export const updateFranchiseStatus = (franchiseId: string, status: 'ACTIVE' | 'SUSPENDED' | 'ENDED') =>
+  patch<{ franchise_id: string; status: string }>(`/franchises/${franchiseId}/status`, { status });
+
+export const fetchPersonas = () => get<PersonaCatalogueItem[]>('/crms-access/personas');
+export const grantCrmsPersona = (payload: PersonaGrantCreatePayload) =>
+  post<AccessGrantItem>('/crms-access/grants', payload);
+export const revokeCrmsPersona = (grantId: string, reason: string) =>
+  post<AccessGrantItem>(`/crms-access/grants/${grantId}/revoke`, { reason });
+
 export const fetchFmsBoundaryProjections = (branchId?: string) =>
   get<FmsProjectionItem[]>(branchId ? `/payroll/fms-projections?branch_id=${encodeURIComponent(branchId)}` : '/payroll/fms-projections');
+
+export const fetchExecutiveSummary = (payload: { from_date: string; to_date: string; branch_id?: string | null }) =>
+  post<ExecutiveSummaryResponse>('/reports/executive-summary', payload);
+export const fetchExportJobs = () => get<ExportJobItem[]>('/reports/exports');
+export const createExportJob = (payload: ExportJobCreatePayload) =>
+  post<ExportJobItem>('/reports/exports', payload);
+export const refreshReportingProjections = (payload: { from_date: string; to_date: string }) =>
+  post<{ period_date: string; rows_written: number; metrics_refreshed: string[] }>('/reports/projections/refresh', payload);

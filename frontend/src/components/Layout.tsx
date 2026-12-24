@@ -62,7 +62,7 @@ export const NAV: ([string] | [string, string, Role[], boolean?])[] = [
   ['Pay'], ['/payroll', 'Payroll', ALL], ['/compliance', 'Statutory compliance', HR], ['/compensation', 'Compensation & benefits', ALL], ['/expenses', 'Expenses', ALL],
   ['Growth'], ['/performance', 'Performance', ALL], ['/learning', 'Learning', ALL],
   ['Workplace'], ['/cases', 'Helpdesk & cases', ALL], ['/assets', 'Assets', ALL], ['/offboarding', 'Offboarding', ALL],
-  ['System'], ['/governance', 'Policy Governance', HR], ['/audit', 'Audit log', HR], ['/settings', 'Settings', HR],
+  ['System'], ['/governance', 'Policy Governance', HR], ['/crms-access', 'CRMS Personas & Franchises', HR], ['/audit', 'Audit log', HR], ['/settings', 'Settings', HR],
 ];
 
 type Theme = 'light' | 'dark';

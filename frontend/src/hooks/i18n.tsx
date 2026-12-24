@@ -17,6 +17,10 @@ const DICT: Record<UiLang, Record<string, string>> = {
     'org.desc': 'HR-SCR-03 · Solid operational lines, dotted functional lines, and district coverage.',
     'fms.title': 'Expenses & Branch Finance (BTP FMS Boundary)',
     'fms.desc': 'HR-SCR-12 / FMS-SCR-09 · Expense claims live in BTP FMS; HRMS supplies projections only.',
+    'crms.title': 'CRMS Logins, Personas & Franchises',
+    'crms.desc': 'HR-SCR-15 & HR-SCR-02 · Manage CRMS persona grants and franchise territory agreements.',
+    'rep.execTitle': 'Executive Summary & Audited Exports (HR-SCR-16)',
+    'rep.execDesc': 'Role-scoped rollups (<= 366 days, consolidated group size >= 5) & purpose-logged exports.',
   },
   ta: {
     'nav.orgChart': 'நிறுவன வரைபடம் & மாவட்டங்கள்',
@@ -31,6 +35,10 @@ const DICT: Record<UiLang, Record<string, string>> = {
     'org.desc': 'HR-SCR-03 · நேரடி மற்றும் செயல்பாட்டு அறிக்கை கோடுகள் மற்றும் மாவட்ட ஒதுக்கீடு.',
     'fms.title': 'செலவுகள் & கிளை நிதி (BTP FMS எல்லை)',
     'fms.desc': 'HR-SCR-12 / FMS-SCR-09 · செலவு கோரிக்கைகள் BTP FMS-இல் இயங்கும்; HRMS தரவு இணைப்பு மட்டும்.',
+    'crms.title': 'CRMS உள்நுழைவு & உரிம ஒப்பந்தங்கள்',
+    'crms.desc': 'HR-SCR-15 & HR-SCR-02 · CRMS பயனர் உரிமைகள் மற்றும் கிளை ஒப்பந்த மேலாண்மை.',
+    'rep.execTitle': 'செயலாக்க சுருக்கம் & தணிக்கை ஏற்றுமதி (HR-SCR-16)',
+    'rep.execDesc': 'பங்கு-அடிப்படையிலான அளவீடுகள் (<= 366 நாட்கள், குழு >= 5) மற்றும் நோக்க-பதிவு ஏற்றுமதி.',
   },
 };
 
