@@ -85,6 +85,8 @@ def _matches_abac_scope(policy: RolePolicy, caller: CallerIdentity, resource: Re
     if scope == "COMPANY":
         return True
     if scope == "BRANCH":
+        if resource.branch_id is None and resource.sensitivity_class == "PUBLIC_DIRECTORY":
+            return len(caller.assigned_branch_ids) > 0
         return resource.branch_id is not None and resource.branch_id in caller.assigned_branch_ids
     if scope == "DEPARTMENT_SUBTREE":
         return resource.department_id is not None and resource.department_id in caller.department_subtree_ids

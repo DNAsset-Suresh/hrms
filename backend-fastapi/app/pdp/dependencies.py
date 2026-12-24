@@ -15,15 +15,59 @@ from app.pdp.catalogue import SensitivityClass
 from app.pdp.engine import PdpDecisionResult, ResourceContext, evaluate_policy, record_policy_decision
 
 
-def require_pdp(
-    action: str,
+async def _evaluate_and_enforce(
+    *,
+    actions: tuple[str, ...],
+    caller: CallerIdentity,
+    session: AsyncSession,
+    resource: ResourceContext,
+    purpose: str | None,
+) -> PdpDecisionResult:
+    """Evaluate one or more candidate actions and enforce the winning ALLOW or final DENY."""
+    final_action = actions[0]
+    final_result = evaluate_policy(caller, resource, final_action, channel="API", purpose=purpose)
+
+    if final_result.decision != "ALLOW" and len(actions) > 1:
+        for candidate_action in actions[1:]:
+            candidate_result = evaluate_policy(
+                caller, resource, candidate_action, channel="API", purpose=purpose
+            )
+            if candidate_result.decision == "ALLOW":
+                final_action = candidate_action
+                final_result = candidate_result
+                break
+
+    await record_policy_decision(
+        session,
+        caller=caller,
+        resource=resource,
+        action=final_action,
+        channel="API",
+        purpose=purpose,
+        result=final_result,
+    )
+    await session.commit()
+
+    if final_result.decision != "ALLOW":
+        raise ForbiddenError(final_result.detail, code=final_result.reason_code)
+
+    await apply_rls_context(
+        session,
+        company_id=caller.company_id,
+        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
+    )
+    return final_result
+
+
+def require_any_pdp(
+    actions: tuple[str, ...],
     *,
     resource_type: str,
     sensitivity_class: SensitivityClass = "INTERNAL",
     domain: str = "hr",
     aggregation_level: Literal["individual", "consolidated"] = "individual",
 ) -> Callable[..., object]:
-    """Build a FastAPI dependency that enforces the 6-step PDP and binds RLS GUCs."""
+    """Build a FastAPI dependency that authorises if any listed action passes the 6-step PDP."""
 
     async def _dependency(
         caller: CallerIdentity = Depends(get_caller_identity),
@@ -37,26 +81,30 @@ def require_pdp(
             aggregation_level=aggregation_level,
             domain=domain,
         )
-        result = evaluate_policy(caller, resource, action, channel="API", purpose=x_access_purpose)
-        await record_policy_decision(
-            session,
+        return await _evaluate_and_enforce(
+            actions=actions,
             caller=caller,
+            session=session,
             resource=resource,
-            action=action,
-            channel="API",
             purpose=x_access_purpose,
-            result=result,
         )
-        await session.commit()
-
-        if result.decision != "ALLOW":
-            raise ForbiddenError(result.detail, code=result.reason_code)
-
-        await apply_rls_context(
-            session,
-            company_id=caller.company_id,
-            branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
-        )
-        return result
 
     return _dependency
+
+
+def require_pdp(
+    action: str,
+    *,
+    resource_type: str,
+    sensitivity_class: SensitivityClass = "INTERNAL",
+    domain: str = "hr",
+    aggregation_level: Literal["individual", "consolidated"] = "individual",
+) -> Callable[..., object]:
+    """Build a FastAPI dependency that enforces the 6-step PDP for a single permission."""
+    return require_any_pdp(
+        (action,),
+        resource_type=resource_type,
+        sensitivity_class=sensitivity_class,
+        domain=domain,
+        aggregation_level=aggregation_level,
+    )

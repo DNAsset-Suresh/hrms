@@ -167,7 +167,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         role_code="OVERALL_ADMIN",
         permissions=frozenset({"org.configure", "user.administer", "role.mapping.manage", "policy.test.run"}),
         scope="CONFIG_ONLY",
-        allowed_classes=frozenset({"INTERNAL"}),
+        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL"}),
         denied_classes=frozenset({"CONFIDENTIAL", "RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL", "RESTRICTED_LEGAL"}),
     ),
     "FINANCIAL_ADMIN": RolePolicy(
