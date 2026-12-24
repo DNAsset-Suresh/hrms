@@ -10,7 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from app.core.auth import CallerIdentity
 from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
 from app.pdp.engine import ResourceContext
-from app.schemas.reporting import MetricCode, ReportingQueryRequest
+from app.schemas.reporting import ExecutiveSummaryRequest, MetricCode, ReportingQueryRequest
 from app.services import reporting as reporting_service
 
 
@@ -54,5 +54,31 @@ def register_reporting_mcp_tools(mcp: FastMCP) -> None:
             resource=resource,
             prompt_summary=f"Query {metric_code} metrics from {from_date} to {to_date}",
             purpose="Workforce reporting query" if is_payroll_metric else None,
+            handler=_run,
+        )
+
+    @mcp.tool()
+    async def reporting_get_executive_summary(from_date: str, to_date: str) -> dict[str, Any]:
+        """Return consolidated role-scoped executive summary metrics (group_size >= 5)."""
+        caller = get_mcp_caller()
+        resource = ResourceContext(
+            resource_type="REPORTING_PROJECTION",
+            company_id=caller.company_id,
+            sensitivity_class="INTERNAL",
+            aggregation_level="consolidated",
+        )
+
+        async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
+            req = ExecutiveSummaryRequest(
+                from_date=date.fromisoformat(from_date),
+                to_date=date.fromisoformat(to_date),
+            )
+            res = await reporting_service.get_executive_summary(db, active_caller, req)
+            return res.model_dump(mode="json")
+
+        return await execute_pdp_guarded_tool(
+            actions=("hr.dashboard.view", "branch.summary.view", "org.performance.view", "payroll.cost.view"),
+            resource=resource,
+            prompt_summary=f"Get executive summary from {from_date} to {to_date}",
             handler=_run,
         )

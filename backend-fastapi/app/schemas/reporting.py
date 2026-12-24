@@ -93,3 +93,56 @@ class ExportJobOut(BaseModel):
     result_document_id: UUID | None
     expires_at: datetime | None
     job_status: str
+
+
+class ProjectionRefreshRequest(BaseModel):
+    """Materialise reporting projections over an operational period (<= 366 days)."""
+
+    from_date: date
+    to_date: date
+    as_of_date: date | None = None
+
+    @model_validator(mode="after")
+    def validate_refresh_window(self) -> "ProjectionRefreshRequest":
+        if self.to_date < self.from_date:
+            raise ValueError("to_date must be on or after from_date.")
+        if (self.to_date - self.from_date).days > MAX_REPORTING_RANGE_DAYS:
+            raise ValueError(f"Projection window cannot exceed {MAX_REPORTING_RANGE_DAYS} days.")
+        return self
+
+
+class ProjectionRefreshOut(BaseModel):
+    period_date: date
+    rows_written: int
+    metrics_refreshed: list[str]
+
+
+class ExecutiveSummaryRequest(BaseModel):
+    from_date: date
+    to_date: date
+    branch_id: UUID | None = None
+    department_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_summary_window(self) -> "ExecutiveSummaryRequest":
+        if self.to_date < self.from_date:
+            raise ValueError("to_date must be on or after from_date.")
+        if (self.to_date - self.from_date).days > MAX_REPORTING_RANGE_DAYS:
+            raise ValueError(f"Executive summary range cannot exceed {MAX_REPORTING_RANGE_DAYS} days.")
+        return self
+
+
+class ExecutiveMetricSummaryOut(BaseModel):
+    metric_code: str
+    total_group_size: int
+    total_value: Decimal | None
+    suppressed: bool = False
+
+
+class ExecutiveSummaryResponse(BaseModel):
+    from_date: date
+    to_date: date
+    branch_id: UUID | None = None
+    department_id: UUID | None = None
+    suppressed_metric_count: int
+    metrics: list[ExecutiveMetricSummaryOut]
