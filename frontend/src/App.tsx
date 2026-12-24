@@ -11,6 +11,7 @@ const lazyPage = <T extends Record<string, any>>(loader: () => Promise<T>, name:
 const Dashboard = lazyPage(() => import('./pages/Dashboard'), 'Dashboard');
 const MyWorkspace = lazyPage(() => import('./pages/MyWorkspace'), 'MyWorkspace');
 const Approvals = lazyPage(() => import('./pages/Approvals'), 'Approvals');
+const AiAssistant = lazyPage(() => import('./pages/AiAssistant'), 'AiAssistant');
 const Analytics = lazyPage(() => import('./pages/Analytics'), 'Analytics');
 const TeamReports = lazyPage(() => import('./pages/TeamReports'), 'TeamReports');
 const Planning = lazyPage(() => import('./pages/Planning'), 'Planning');
@@ -19,6 +20,8 @@ const Interviews = lazyPage(() => import('./pages/Interviews'), 'Interviews');
 const Onboarding = lazyPage(() => import('./pages/Onboarding'), 'Onboarding');
 const Employees = lazyPage(() => import('./pages/Employees'), 'Employees');
 const EmployeeProfiles = lazyPage(() => import('./pages/EmployeeProfiles'), 'EmployeeProfiles');
+const GovernancePolicy = lazyPage(() => import('./pages/GovernancePolicy'), 'GovernancePolicy');
+const OrgChart = lazyPage(() => import('./pages/OrgChart'), 'OrgChart');
 const Attendance = lazyPage(() => import('./pages/Attendance'), 'Attendance');
 const WorkLocations = lazyPage(() => import('./pages/WorkLocations'), 'WorkLocations');
 const Leave = lazyPage(() => import('./pages/Leave'), 'Leave');
@@ -80,6 +83,9 @@ export function App() {
         <Route path="employees" element={<Gate path="/employees"><Employees /></Gate>} />
         <Route path="employees/profiles" element={<Gate path="/employees/profiles"><EmployeeProfiles /></Gate>} />
         <Route path="employees/profiles/:id" element={<Gate path="/employees/profiles"><EmployeeProfiles /></Gate>} />
+        <Route path="org-chart" element={<Gate path="/org-chart"><OrgChart /></Gate>} />
+        <Route path="governance" element={<Gate path="/governance"><GovernancePolicy /></Gate>} />
+        <Route path="ai-assistant" element={<Gate path="/ai-assistant"><AiAssistant /></Gate>} />
         <Route path="attendance" element={<Gate path="/attendance"><Attendance /></Gate>} />
         <Route path="work-locations" element={<Gate path="/work-locations"><WorkLocations /></Gate>} />
         <Route path="leave" element={<Gate path="/leave"><Leave /></Gate>} />

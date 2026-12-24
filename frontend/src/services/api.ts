@@ -8,8 +8,25 @@ let csrf = '';
 export const setCsrf = (t: string) => {
   csrf = t;
 };
+let bearerToken = '';
+export const setBearerToken = (t: string) => {
+  bearerToken = t;
+};
+let devIdentityHeader = '';
+export const setDevIdentityHeader = (rawJson: string) => {
+  devIdentityHeader = rawJson;
+};
 let onUnauthenticated: () => void = () => undefined;
 export const setUnauthenticatedHandler = (fn: () => void) => (onUnauthenticated = fn);
+
+function buildAuthHeaders(method: string, hasBody: boolean): Record<string, string> {
+  return {
+    ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+    ...(method !== 'GET' ? { 'x-csrf-token': csrf } : {}),
+    ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+    ...(devIdentityHeader ? { 'X-Dev-Identity': devIdentityHeader } : {}),
+  };
+}
 
 async function ensureCsrf(force = false): Promise<string> {
   if (csrf && !force) return csrf;
@@ -34,10 +51,7 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
     fetch(`/api/v1${path}`, {
       method,
       credentials: 'same-origin',
-      headers: {
-        ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        ...(method !== 'GET' ? { 'x-csrf-token': csrf } : {}),
-      },
+      headers: buildAuthHeaders(method, opts.body !== undefined),
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     });
   let res = await send();

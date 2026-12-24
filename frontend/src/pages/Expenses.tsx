@@ -1,21 +1,25 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMe } from '../hooks/auth';
+import { useI18n } from '../hooks/i18n';
 import { useAction, useDialog, useGet } from '../hooks/data';
 import { useStorage } from '../hooks/options';
 import { Async, Card, ClampText, Confirm, FormModal, PageHead, Pill, Table, Tabs } from '../components/ui';
 import { AddFilterBar, matchesAmount, matchesDateRange, type FilterValue } from '../components/AddFilter';
 import { openFile, post, uploadFile } from '../services/api';
+import { type FmsProjectionItem } from '../services/hrmsApi';
 import { fdate, inr } from '../services/format';
 
-type Tab = 'mine' | 'review' | 'payable';
+type Tab = 'fms-boundary' | 'mine' | 'review' | 'payable';
 
 export function Expenses() {
+  const { t } = useI18n();
   const me = useMe();
   const role = me.user.role;
-  const [tab, setTab] = useState<Tab>(me.employee ? 'mine' : 'review');
+  const [tab, setTab] = useState<Tab>('fms-boundary');
   const [search, setSearch] = useState('');
   const [filterVal, setFilterVal] = useState<FilterValue>({});
+  const fmsProj = useGet<FmsProjectionItem[]>(tab === 'fms-boundary' ? '/payroll/fms-projections' : null);
   const mine = useGet<any>(tab === 'mine' ? '/expenses?mine=1' : null);
   const review = useGet<any>(tab === 'review' ? '/expenses' : null);
   const payable = useGet<any>(tab === 'payable' ? '/expenses?status=Approved' : null);
@@ -23,10 +27,10 @@ export function Expenses() {
   const storage = useStorage();
   const act = useAction();
   const [dlg, open, close] = useDialog<any>();
-  const tabs: [Tab, string][] = [];
-  if (me.employee) tabs.push(['mine', 'My claims']);
-  if (role !== 'employee') tabs.push(['review', role === 'hr' ? 'All claims' : 'Team claims']);
-  if (role === 'hr') tabs.push(['payable', 'Approved, unpaid']);
+  const tabs: [Tab, string][] = [['fms-boundary', 'BTP FMS Boundary (FMS-SCR-09)']];
+  if (me.employee) tabs.push(['mine', 'Legacy: My claims']);
+  if (role !== 'employee') tabs.push(['review', role === 'hr' ? 'Legacy: All claims' : 'Legacy: Team claims']);
+  if (role === 'hr') tabs.push(['payable', 'Legacy: Approved']);
   const cats = Object.keys(policy.data?.limitsPaise || {});
   const filterExpenses = (items: any[]) => {
     const term = search.trim().toLowerCase();
@@ -89,10 +93,34 @@ export function Expenses() {
   return (
     <>
       <PageHead
-        title="Expenses"
-        actions={me.employee && <button className="btn primary" onClick={() => open({ kind: 'new' })}>Submit claim</button>}
+        title={t('fms.title')}
+        desc={t('fms.desc')}
+        actions={me.employee && tab !== 'fms-boundary' && <button className="btn primary" onClick={() => open({ kind: 'new' })}>Submit claim</button>}
       />
+      <div className="alert info" role="status" style={{ marginBottom: 14 }}>
+        <b>BTP FMS Integration Boundary (HR-FR-035 &amp; HR-FR-036):</b> Employee expense claims and branch finance submissions persist exclusively in <b>BTP FMS (F5 / FMS-SCR-09)</b>. HRMS provides employee, solid-line manager, and tokenised bank projections below and ingests <code>ExpenseApproved</code> events into the next payroll run.
+      </div>
       {tabs.length > 1 && <Tabs tabs={tabs} value={tab} onChange={setTab} />}
+      {tab === 'fms-boundary' && (
+        <Card title="HRMS Projections Exposed to BTP FMS (Tokenised & Scoped)">
+          <Async q={fmsProj}>
+            {(rows) => (
+              <Table<FmsProjectionItem>
+                rows={rows}
+                keyOf={(r) => r.employee_id}
+                empty="No employee projections in current ABAC scope."
+                cols={[
+                  { h: 'Emp #', k: 'employee_number' },
+                  { h: 'Branch ID', k: 'branch_id' },
+                  { h: 'Solid Manager ID', f: (r) => r.solid_manager_employee_id || '—' },
+                  { h: 'Bank Account', f: (r) => (r.account_last4 ? `••••${r.account_last4} (${r.ifsc_code || ''})` : '—') },
+                  { h: 'AFO Role', f: (r) => <Pill kind={r.is_associate_finance_officer ? 'warn' : 'info'}>{r.is_associate_finance_officer ? 'AFO (Branch Scoped)' : 'Standard'}</Pill> },
+                ]}
+              />
+            )}
+          </Async>
+        </Card>
+      )}
       <AddFilterBar
         search={{ value: search, onChange: setSearch, placeholder: 'Search description, category, or employee…', ariaLabel: 'Search expenses' }}
         date={{ label: 'Claim date' }}

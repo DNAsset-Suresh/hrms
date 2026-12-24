@@ -1,9 +1,10 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-// The production build goes to frontend/dist, which Vercel serves as static files
-// and `npm run start` serves locally. In development, /api is proxied to the
-// Express backend on port 5000 so the browser stays same-origin.
+// The production build goes to frontend/dist. In development, /api is proxied
+// to the FastAPI backend on port 8000 (override via VITE_API_TARGET if needed).
+const apiTarget = process.env.VITE_API_TARGET || 'http://localhost:8000';
+
 export default defineConfig({
   plugins: [react()],
   build: { outDir: 'dist', emptyOutDir: true, sourcemap: false },
@@ -11,15 +12,15 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      '/api': { target: 'http://localhost:5000', changeOrigin: false },
-      '/socket.io': { target: 'http://localhost:5000', ws: true, changeOrigin: false },
+      '/api': { target: apiTarget, changeOrigin: true },
+      '/mcp': { target: apiTarget, changeOrigin: true },
     },
   },
   preview: {
     port: 5173,
     proxy: {
-      '/api': { target: 'http://localhost:5000' },
-      '/socket.io': { target: 'http://localhost:5000', ws: true },
+      '/api': { target: apiTarget, changeOrigin: true },
+      '/mcp': { target: apiTarget, changeOrigin: true },
     },
   },
 });

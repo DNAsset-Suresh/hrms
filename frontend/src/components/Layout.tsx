@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth, useMe } from '../hooks/auth';
 import { useGet } from '../hooks/data';
+import { useI18n } from '../hooks/i18n';
 import { greetingName, initials, ROLE_LABEL, safeDisplayName } from '../services/format';
 import { NotificationBell } from './NotificationBell';
 import logo from '../assets/dnasset-logo-white.png';
@@ -53,7 +54,7 @@ export function canViewNav(me: Me, path: string): boolean {
 }
 /** Navigation mirrors the reference. Hiding links is convenience only: the API enforces every permission. */
 export const NAV: ([string] | [string, string, Role[], boolean?])[] = [
-  ['Overview'], ['/', 'Dashboard', ALL], ['/me', 'My workspace', ALL, true], ['/approvals', 'Approvals', HR], ['/interviews', 'Interviews', ['manager']],
+  ['Overview'], ['/', 'Dashboard', ALL], ['/me', 'My workspace', ALL, true], ['/ai-assistant', 'AI Assistant', ALL], ['/org-chart', 'Org Chart', ALL], ['/approvals', 'Approvals', HR], ['/interviews', 'Interviews', ['manager']],
   ['Work Management'], ['/tasks', 'Tasks', ALL], ['/work-reports', 'Work Progress', ALL],
   ['Reports & Analytics'], ['/team-reports', 'Team reports', MG], ['/analytics', 'Analytics', HR],
   ['Talent'], ['/planning', 'Workforce planning', HR], ['/recruitment', 'Recruitment', HR], ['/onboarding', 'Onboarding', ALL], ['/employees/profiles', 'Employee profiles', ALL],
@@ -61,7 +62,7 @@ export const NAV: ([string] | [string, string, Role[], boolean?])[] = [
   ['Pay'], ['/payroll', 'Payroll', ALL], ['/compliance', 'Statutory compliance', HR], ['/compensation', 'Compensation & benefits', ALL], ['/expenses', 'Expenses', ALL],
   ['Growth'], ['/performance', 'Performance', ALL], ['/learning', 'Learning', ALL],
   ['Workplace'], ['/cases', 'Helpdesk & cases', ALL], ['/assets', 'Assets', ALL], ['/offboarding', 'Offboarding', ALL],
-  ['System'], ['/audit', 'Audit log', HR], ['/settings', 'Settings', HR],
+  ['System'], ['/governance', 'Policy Governance', HR], ['/audit', 'Audit log', HR], ['/settings', 'Settings', HR],
 ];
 
 type Theme = 'light' | 'dark';
@@ -87,6 +88,7 @@ function timeOfDayGreeting() {
 
 export function Layout() {
   const me = useMe();
+  const { lang, setLang } = useI18n();
   const { logout } = useAuth();
   const loc = useLocation();
   const nav = useNavigate();
@@ -368,6 +370,26 @@ export function Layout() {
                 )}
               </div>
             )}
+          </div>
+          <div className="theme-seg" role="group" aria-label="Language toggle" style={{ marginRight: 6 }}>
+            <button
+              type="button"
+              className={lang === 'en' ? 'on' : ''}
+              onClick={() => setLang('en')}
+              aria-pressed={lang === 'en'}
+              title="English"
+            >
+              <span>EN</span>
+            </button>
+            <button
+              type="button"
+              className={lang === 'ta' ? 'on' : ''}
+              onClick={() => setLang('ta')}
+              aria-pressed={lang === 'ta'}
+              title="Tamil"
+            >
+              <span>தமிழ்</span>
+            </button>
           </div>
           <div className="theme-seg" role="group" aria-label="Color theme">
             <button
