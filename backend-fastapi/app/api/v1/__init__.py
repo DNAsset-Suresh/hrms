@@ -12,6 +12,7 @@ from app.api.v1.leave import router as leave_router
 from app.api.v1.me import router as me_router
 from app.api.v1.onboarding import router as onboarding_router
 from app.api.v1.org import router as org_router
+from app.api.v1.reports import router as reports_router
 from app.api.v1.talent import router as talent_router
 
 api_v1_router = APIRouter(prefix="/api/v1")
@@ -26,3 +27,4 @@ api_v1_router.include_router(leave_router)
 api_v1_router.include_router(talent_router)
 api_v1_router.include_router(onboarding_router)
 api_v1_router.include_router(districts_router)
+api_v1_router.include_router(reports_router)

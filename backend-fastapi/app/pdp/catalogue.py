@@ -194,6 +194,8 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
             "leave.manage",
             "leave.approve",
             "hr.records.view",
+            "hr.dashboard.view",
+            "report.export.unmasked",
             "medical_records.view",
             "hr.statutory.unmask",
             "recruitment.manage",
