@@ -9,6 +9,7 @@ from app.api.v1.employees import router as employees_router
 from app.api.v1.governance import router as governance_router
 from app.api.v1.health import router as health_router
 from app.api.v1.leave import router as leave_router
+from app.api.v1.lifecycle import router as lifecycle_router
 from app.api.v1.me import router as me_router
 from app.api.v1.onboarding import router as onboarding_router
 from app.api.v1.org import router as org_router
@@ -26,5 +27,6 @@ api_v1_router.include_router(attendance_router)
 api_v1_router.include_router(leave_router)
 api_v1_router.include_router(talent_router)
 api_v1_router.include_router(onboarding_router)
+api_v1_router.include_router(lifecycle_router)
 api_v1_router.include_router(districts_router)
 api_v1_router.include_router(reports_router)

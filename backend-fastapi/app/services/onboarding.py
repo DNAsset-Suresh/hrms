@@ -71,6 +71,50 @@ async def create_checklist_template(
     return template
 
 
+async def instantiate_checklist_from_template(
+    session: AsyncSession,
+    *,
+    employee_id: UUID,
+    checklist_type: str,
+    reference_date: date,
+    created_by_user_id: UUID,
+) -> UUID | None:
+    """Instantiate an ONBOARDING or OFFBOARDING checklist from matching active template."""
+    template = (
+        await session.execute(
+            select(HrChecklistTemplates)
+            .where(HrChecklistTemplates.checklist_type == checklist_type)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if template is None:
+        return None
+
+    checklist = HrChecklists(
+        employee_id=employee_id,
+        template_id=template.template_id,
+        checklist_type=checklist_type,
+        checklist_status="OPEN",
+        created_by_user_id=created_by_user_id,
+    )
+    session.add(checklist)
+    await session.flush()
+
+    items_list = template.items_json if isinstance(template.items_json, list) else []
+    for raw in items_list:
+        offset = int(raw.get("due_offset_days", 0))
+        session.add(
+            HrChecklistItems(
+                checklist_id=checklist.checklist_id,
+                item_code=str(raw.get("item_code", "TASK")),
+                due_date=reference_date + timedelta(days=offset),
+                item_status="OPEN",
+                created_by_user_id=created_by_user_id,
+            )
+        )
+    return checklist.checklist_id
+
+
 async def create_prejoining_from_offer(
     session: AsyncSession,
     *,
@@ -124,39 +168,14 @@ async def create_prejoining_from_offer(
         )
     )
 
-    template = (
-        await session.execute(
-            select(HrChecklistTemplates)
-            .where(HrChecklistTemplates.checklist_type == "ONBOARDING")
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if template is None:
-        return emp.employee_id, None
-
-    checklist = HrChecklists(
+    checklist_id = await instantiate_checklist_from_template(
+        session,
         employee_id=emp.employee_id,
-        template_id=template.template_id,
         checklist_type="ONBOARDING",
-        checklist_status="OPEN",
+        reference_date=offer.proposed_joining_date,
         created_by_user_id=caller.user_id,
     )
-    session.add(checklist)
-    await session.flush()
-
-    items_list = template.items_json if isinstance(template.items_json, list) else []
-    for raw in items_list:
-        offset = int(raw.get("due_offset_days", 0))
-        session.add(
-            HrChecklistItems(
-                checklist_id=checklist.checklist_id,
-                item_code=str(raw.get("item_code", "TASK")),
-                due_date=offer.proposed_joining_date + timedelta(days=offset),
-                item_status="OPEN",
-                created_by_user_id=caller.user_id,
-            )
-        )
-    return emp.employee_id, checklist.checklist_id
+    return emp.employee_id, checklist_id
 
 
 async def complete_checklist_item(

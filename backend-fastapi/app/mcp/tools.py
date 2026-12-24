@@ -22,6 +22,7 @@ from app.services import leave as leave_service
 from app.services import org as org_service
 from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
 from app.mcp.tools_h12 import register_h12_mcp_tools
+from app.mcp.tools_lifecycle import register_lifecycle_mcp_tools
 from app.mcp.tools_reporting import register_reporting_mcp_tools
 from app.mcp.tools_talent import register_talent_mcp_tools
 
@@ -31,6 +32,7 @@ def register_hrms_mcp_tools(mcp: FastMCP) -> None:
     register_talent_mcp_tools(mcp)
     register_h12_mcp_tools(mcp)
     register_reporting_mcp_tools(mcp)
+    register_lifecycle_mcp_tools(mcp)
 
     @mcp.tool()
     async def org_list_branches() -> dict[str, Any]:
