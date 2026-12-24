@@ -14,6 +14,7 @@ from app.api.v1.me import router as me_router
 from app.api.v1.onboarding import router as onboarding_router
 from app.api.v1.org import router as org_router
 from app.api.v1.payroll import router as payroll_router
+from app.api.v1.performance import router as performance_router
 from app.api.v1.reports import router as reports_router
 from app.api.v1.talent import router as talent_router
 
@@ -30,5 +31,6 @@ api_v1_router.include_router(talent_router)
 api_v1_router.include_router(onboarding_router)
 api_v1_router.include_router(lifecycle_router)
 api_v1_router.include_router(payroll_router)
+api_v1_router.include_router(performance_router)
 api_v1_router.include_router(districts_router)
 api_v1_router.include_router(reports_router)
