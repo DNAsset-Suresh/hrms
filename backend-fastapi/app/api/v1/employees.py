@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Path, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -27,7 +27,7 @@ from app.schemas.employees import (
     StatutoryIdUnmaskRequest,
     StatutoryIdUpsert,
 )
-from app.services import employees as emp_service
+from app.services import employee as emp_service
 
 router = APIRouter(prefix="/employees", tags=["employees"])
 
@@ -82,17 +82,21 @@ async def upsert_statutory_id_route(
 @router.get("/{employee_id}/statutory-ids", response_model=list[StatutoryIdMaskedOut])
 async def list_statutory_ids_route(
     employee_id: UUID,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
 ) -> list[StatutoryIdMaskedOut]:
-    return await emp_service.list_masked_statutory_ids(session, caller, employee_id)  # type: ignore[return-value]
+    return await emp_service.list_masked_statutory_ids(
+        session, caller, employee_id, limit=limit, offset=offset
+    )  # type: ignore[return-value]
 
 
 @router.post("/{employee_id}/statutory-ids/{id_type}/unmask", response_model=StatutoryIdUnmaskedOut)
 async def unmask_statutory_id_route(
     employee_id: UUID,
-    id_type: str,
     payload: StatutoryIdUnmaskRequest,
+    id_type: str = Path(min_length=2, max_length=20),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
 ) -> StatutoryIdUnmaskedOut:

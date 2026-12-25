@@ -1,13 +1,21 @@
 """Unit, validation, encryption, and PDP tests for Module H2 (Employees & Self-Service)."""
 
+import asyncio
+import json
 from datetime import date
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError as PydanticValidationError
 
-from app.core.auth import CallerIdentity
-from app.core.errors import ValidationAppError
+from app.api.v1.employees import router as employees_router
+from app.core.auth import CallerIdentity, get_caller_identity
+from app.core.crypto import encrypt_field
+from app.core.errors import ForbiddenError, NotFoundError, ValidationAppError, register_exception_handlers
+from app.db.session import get_db
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.employees import (
     BankAccountCreate,
@@ -16,7 +24,14 @@ from app.schemas.employees import (
     EmployeeDocumentCreate,
     StatutoryIdUpsert,
 )
-from app.services.employees import enforce_emergency_contact_limit
+from app.services.employee import (
+    add_bank_account,
+    create_employee,
+    decide_change_request,
+    enforce_emergency_contact_limit,
+    get_employee_profile,
+    unmask_statutory_id,
+)
 
 COMPANY_ID = uuid4()
 BRANCH_A = uuid4()
@@ -56,7 +71,7 @@ def test_joining_age_and_tokenised_bank_account_rules() -> None:
         valid_from=date(2027, 1, 15),
     )
     assert bank.ifsc_code == "HDFC0001234"
-    assert "account_number" not in bank.model_fields
+    assert "account_number" not in BankAccountCreate.model_fields
 
 
 def test_emergency_contact_limit_and_document_upload_rules() -> None:
@@ -119,3 +134,119 @@ def test_statutory_unmask_and_cross_branch_employee_pdp() -> None:
     assert evaluate_policy(bm_a, emp_b_res, "employee.view").decision == "DENY"
     assert evaluate_policy(bm_a, stat_res, "hr.statutory.unmask", purpose="Audit").decision == "DENY"
     assert evaluate_policy(hr_mfa, stat_res, "hr.statutory.unmask", purpose="Statutory filing").decision == "ALLOW"
+
+
+def test_create_employee_and_lookups_enforce_company_isolation() -> None:
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    session = MagicMock()
+    missing_res = MagicMock()
+    missing_res.scalar_one_or_none.return_value = None
+    session.execute = AsyncMock(return_value=missing_res)
+
+    cross_company_payload = EmployeeCreate(
+        company_id=uuid4(),
+        employee_number="BTP-E-00100",
+        first_name="Asha",
+        joining_date=date(2027, 2, 1),
+        branch_id=BRANCH_A,
+        designation_id=uuid4(),
+    )
+    with pytest.raises(ForbiddenError, match="another company"):
+        asyncio.run(create_employee(session, caller, cross_company_payload))
+
+    with pytest.raises(NotFoundError):
+        asyncio.run(get_employee_profile(session, caller, uuid4()))
+
+    with pytest.raises(NotFoundError):
+        asyncio.run(
+            add_bank_account(
+                session,
+                caller,
+                uuid4(),
+                BankAccountCreate(
+                    account_token="tok_vault_xyz987",
+                    account_last4="9988",
+                    ifsc_code="SBIN0001234",
+                    valid_from=date(2027, 2, 1),
+                ),
+            )
+        )
+
+
+def test_unmask_rejects_unsupported_id_type_with_422() -> None:
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",), mfa_verified=True)
+    session = MagicMock()
+    with pytest.raises(ValidationAppError, match="Unsupported statutory ID type"):
+        asyncio.run(unmask_statutory_id(session, caller, uuid4(), "LICENSE", "Tax verification"))
+
+
+def test_decide_change_request_enforces_sod_and_rejects_corrupt_dob_payload() -> None:
+    req_id = uuid4()
+    emp_id = uuid4()
+    requester_user_id = uuid4()
+
+    req_obj = MagicMock()
+    req_obj.change_request_id = req_id
+    req_obj.employee_id = emp_id
+    req_obj.change_type = "DOB"
+    req_obj.request_status = "PENDING"
+    req_obj.created_by_user_id = requester_user_id
+    req_obj.proposed_values_encrypted = encrypt_field(json.dumps({"date_of_birth": "not-a-date"}))
+
+    emp_obj = MagicMock()
+    emp_obj.employee_id = emp_id
+    emp_obj.user_id = requester_user_id
+
+    def _mock_session() -> MagicMock:
+        session = MagicMock()
+        r1 = MagicMock()
+        r1.scalar_one_or_none.return_value = req_obj
+        r2 = MagicMock()
+        r2.scalar_one_or_none.return_value = emp_obj
+        r3 = MagicMock()
+        r3.scalar_one_or_none.return_value = None
+        session.execute = AsyncMock(side_effect=[r1, r2, r3])
+        return session
+
+    same_user = CallerIdentity(user_id=requester_user_id, company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    with pytest.raises(ForbiddenError, match="Segregation of duties"):
+        asyncio.run(
+            decide_change_request(
+                _mock_session(),
+                same_user,
+                req_id,
+                ChangeRequestDecide(decision="APPROVED"),
+            )
+        )
+
+    other_hr = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    with pytest.raises(ValidationAppError, match="malformed"):
+        asyncio.run(
+            decide_change_request(
+                _mock_session(),
+                other_hr,
+                req_id,
+                ChangeRequestDecide(decision="APPROVED"),
+            )
+        )
+
+
+def test_statutory_list_route_rejects_excessive_pagination_limit() -> None:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(employees_router, prefix="/api/v1")
+
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, employee_id=uuid4(), roles=("HR_ADMIN",))
+    fake_session = MagicMock()
+
+    async def _override_db():
+        yield fake_session
+
+    app.dependency_overrides[get_caller_identity] = lambda: caller
+    app.dependency_overrides[get_db] = _override_db
+    client = TestClient(app)
+
+    bad_limit = client.get(f"/api/v1/employees/{uuid4()}/statutory-ids?limit=201")
+    bad_offset = client.get(f"/api/v1/employees/{uuid4()}/statutory-ids?offset=-1")
+    assert bad_limit.status_code == 422
+    assert bad_offset.status_code == 422

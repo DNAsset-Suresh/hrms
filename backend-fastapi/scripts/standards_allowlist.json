@@ -5,7 +5,6 @@
   "legacy_python_files": {
     "app/mcp/tools.py": 492,
     "app/services/attendance.py": 529,
-    "app/services/employees.py": 576,
     "app/services/reporting.py": 460
   },
   "legacy_python_functions": {
@@ -24,7 +23,6 @@
     "app/services/ai_assistant.py:handle_ai_chat": 65,
     "app/services/attendance.py:record_punch": 56,
     "app/services/attendance.py:import_device_punches": 56,
-    "app/services/employees.py:create_employee": 77,
     "app/services/leave.py:apply_leave": 70,
     "app/services/leave.py:decide_leave": 63,
     "app/services/leave.py:read_leave_document": 57,

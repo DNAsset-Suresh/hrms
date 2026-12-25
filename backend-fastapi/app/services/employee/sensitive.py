@@ -1,0 +1,287 @@
+"""Submodule B4.2 — Encrypted statutory IDs, tokenised bank accounts & documents (Module H2)."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.auth import CallerIdentity
+from app.core.crypto import decrypt_field, encrypt_field, mask_identifier, sha256_hash
+from app.core.errors import ConflictError, NotFoundError, ValidationAppError
+from app.models.h2_employees import (
+    HrEmployeeBankAccounts,
+    HrEmployeeDocuments,
+    HrEmployeeStatutoryIds,
+)
+from app.schemas.employees import (
+    STATUTORY_PATTERNS,
+    BankAccountCreate,
+    EmployeeDocumentCreate,
+    StatutoryIdUnmaskedOut,
+    StatutoryIdUpsert,
+)
+from app.services.employee.directory import (
+    enforce_employee_access,
+    load_employee_and_primary_assignment,
+)
+
+_DOC_VIEW_ACTION: dict[str, str] = {
+    "RESTRICTED_MEDICAL": "medical_records.view",
+    "RESTRICTED_PAYROLL": "payroll.view",
+    "RESTRICTED_LEGAL": "legal.records.view",
+}
+
+
+async def _assert_unique_statutory_hash(
+    session: AsyncSession, employee_id: UUID, id_type: str, value_hash: str
+) -> None:
+    dup_hash = (
+        await session.execute(
+            select(HrEmployeeStatutoryIds.statutory_id_row).where(
+                HrEmployeeStatutoryIds.id_type == id_type,
+                HrEmployeeStatutoryIds.value_hash == value_hash,
+                HrEmployeeStatutoryIds.employee_id != employee_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if dup_hash is not None:
+        raise ConflictError(f"Duplicate {id_type} already registered for another employee.")
+
+
+# @nist sc-13 "Encrypt statutory identifiers and store SHA-256 hash for uniqueness"
+async def upsert_statutory_id(
+    session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: StatutoryIdUpsert
+) -> HrEmployeeStatutoryIds:
+    """Create or update an encrypted statutory ID in caller company scope."""
+    emp, _ = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id
+    )
+    value_hash = sha256_hash(payload.value)
+    await _assert_unique_statutory_hash(session, employee_id, payload.id_type, value_hash)
+
+    existing = (
+        await session.execute(
+            select(HrEmployeeStatutoryIds)
+            .where(
+                HrEmployeeStatutoryIds.employee_id == employee_id,
+                HrEmployeeStatutoryIds.id_type == payload.id_type,
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+
+    encrypted = encrypt_field(payload.value)
+    masked = mask_identifier(payload.value)
+    if existing is not None:
+        existing.value_encrypted = encrypted
+        existing.value_hash = value_hash
+        existing.masked_value = masked
+        row = existing
+    else:
+        row = HrEmployeeStatutoryIds(
+            employee_id=emp.employee_id,
+            id_type=payload.id_type,
+            value_encrypted=encrypted,
+            value_hash=value_hash,
+            masked_value=masked,
+            sensitivity_class="RESTRICTED_PAYROLL",
+            created_by_user_id=caller.user_id,
+        )
+        session.add(row)
+
+    await session.commit()
+    await session.refresh(row)
+    return row
+
+
+async def list_masked_statutory_ids(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    employee_id: UUID,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[HrEmployeeStatutoryIds]:
+    """List masked statutory IDs for a company-scoped employee with bounded pagination."""
+    emp, assignment = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id
+    )
+    action = "self.view" if caller.employee_id == employee_id else "employee.view"
+    await enforce_employee_access(
+        session,
+        caller=caller,
+        emp=emp,
+        assignment=assignment,
+        action=action,
+        sensitivity_class="CONFIDENTIAL",
+        resource_type="STATUTORY_ID_MASKED",
+    )
+    rows = (
+        await session.execute(
+            select(HrEmployeeStatutoryIds)
+            .where(HrEmployeeStatutoryIds.employee_id == employee_id)
+            .order_by(HrEmployeeStatutoryIds.id_type.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+    ).scalars().all()
+    await session.commit()
+    return list(rows)
+
+
+# @nist ac-6 "Require MFA + explicit purpose audit to unmask statutory ID"
+# @nist au-2 "Bind unmask output to recorded hr_policy_decisions decision_id"
+async def unmask_statutory_id(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    employee_id: UUID,
+    id_type: str,
+    purpose: str,
+) -> StatutoryIdUnmaskedOut:
+    """Decrypt a statutory ID only after PDP approval with explicit access purpose."""
+    normalized_type = id_type.strip().upper()
+    if normalized_type not in STATUTORY_PATTERNS:
+        raise ValidationAppError(f"Unsupported statutory ID type: '{id_type}'.")
+
+    emp, assignment = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id
+    )
+    row = (
+        await session.execute(
+            select(HrEmployeeStatutoryIds).where(
+                HrEmployeeStatutoryIds.employee_id == employee_id,
+                HrEmployeeStatutoryIds.id_type == normalized_type,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise NotFoundError("Statutory ID")
+
+    decision_id = await enforce_employee_access(
+        session,
+        caller=caller,
+        emp=emp,
+        assignment=assignment,
+        action="hr.statutory.unmask",
+        sensitivity_class="CONFIDENTIAL",
+        resource_type="STATUTORY_ID",
+        resource_id=row.statutory_id_row,
+        purpose=purpose,
+    )
+    plaintext = decrypt_field(row.value_encrypted)
+    await session.commit()
+    return StatutoryIdUnmaskedOut(
+        statutory_id_row=row.statutory_id_row,
+        employee_id=employee_id,
+        id_type=row.id_type,
+        value=plaintext,
+        decision_id=decision_id,
+    )
+
+
+async def add_bank_account(
+    session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: BankAccountCreate
+) -> HrEmployeeBankAccounts:
+    """Add a tokenised bank account in company scope, locking prior primary accounts."""
+    await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id, for_update=True
+    )
+    if payload.is_primary:
+        current_primary = (
+            await session.execute(
+                select(HrEmployeeBankAccounts)
+                .where(
+                    HrEmployeeBankAccounts.employee_id == employee_id,
+                    HrEmployeeBankAccounts.is_primary.is_(True),
+                    HrEmployeeBankAccounts.valid_until.is_(None),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        for acc in current_primary:
+            acc.valid_until = payload.valid_from
+
+    bank = HrEmployeeBankAccounts(
+        employee_id=employee_id,
+        account_token=payload.account_token,
+        account_last4=payload.account_last4,
+        ifsc_code=payload.ifsc_code,
+        is_primary=payload.is_primary,
+        valid_from=payload.valid_from,
+        verified_by_user_id=caller.user_id,
+        created_by_user_id=caller.user_id,
+    )
+    session.add(bank)
+    await session.commit()
+    await session.refresh(bank)
+    return bank
+
+
+async def register_employee_document(
+    session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: EmployeeDocumentCreate
+) -> HrEmployeeDocuments:
+    """Register employee document metadata and sensitivity class in caller company scope."""
+    await load_employee_and_primary_assignment(session, employee_id, company_id=caller.company_id)
+    doc = HrEmployeeDocuments(
+        employee_id=employee_id,
+        document_id=payload.document_id,
+        document_type=payload.document_type,
+        sensitivity_class=payload.sensitivity_class,
+        retention_until=payload.retention_until,
+        created_by_user_id=caller.user_id,
+    )
+    session.add(doc)
+    await session.commit()
+    await session.refresh(doc)
+    return doc
+
+
+def _resolve_document_action(caller: CallerIdentity, employee_id: UUID, sensitivity_class: str) -> str:
+    is_self = caller.employee_id == employee_id
+    if sensitivity_class == "RESTRICTED_PAYROLL":
+        return "payslip.self" if is_self else "payroll.view"
+    if sensitivity_class == "RESTRICTED_LEGAL":
+        return "legal.records.view"
+    if is_self:
+        return "self.view"
+    return _DOC_VIEW_ACTION.get(sensitivity_class, "hr.records.view")
+
+
+async def read_employee_document(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    employee_id: UUID,
+    employee_document_id: UUID,
+    purpose: str | None,
+) -> HrEmployeeDocuments:
+    """Authorize and return employee document metadata respecting sensitivity classification."""
+    emp, assignment = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id
+    )
+    doc = (
+        await session.execute(
+            select(HrEmployeeDocuments).where(
+                HrEmployeeDocuments.employee_document_id == employee_document_id,
+                HrEmployeeDocuments.employee_id == employee_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if doc is None:
+        raise NotFoundError("Employee document")
+
+    action = _resolve_document_action(caller, employee_id, doc.sensitivity_class)
+    await enforce_employee_access(
+        session,
+        caller=caller,
+        emp=emp,
+        assignment=assignment,
+        action=action,
+        sensitivity_class=doc.sensitivity_class,  # type: ignore[arg-type]
+        resource_type="EMPLOYEE_DOCUMENT",
+        resource_id=doc.employee_document_id,
+        purpose=purpose,
+    )
+    await session.commit()
+    return doc

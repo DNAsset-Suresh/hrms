@@ -24,7 +24,7 @@ from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.employees import SelfContactCreate
 from app.schemas.time import AttendancePunchRequest, ExceptionReviewRequest, LeaveApplyRequest
 from app.services import attendance as att_service
-from app.services import employees as emp_service
+from app.services import employee as emp_service
 from app.services import leave as leave_service
 from app.services import organisation as org_service
 from app.services import payroll as payroll_service

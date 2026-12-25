@@ -15,7 +15,7 @@ from app.schemas.employees import (
     SelfContactCreate,
     SelfContactOut,
 )
-from app.services import employees as emp_service
+from app.services import employee as emp_service
 
 router = APIRouter(prefix="/me", tags=["self-service"])
 
