@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError as PydanticValidationError
 
 from app.core.auth import CallerIdentity
-from app.core.errors import ConflictError, ForbiddenError
+from app.core.errors import ConflictError, ForbiddenError, ValidationAppError
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.lifecycle import SeparationInitiateRequest
 from app.services.lifecycle import (
@@ -16,6 +16,7 @@ from app.services.lifecycle import (
     build_mover_access_delta,
     compute_leaver_sla_status,
 )
+from app.services.lifecycle.transfers import _parse_uuid
 
 COMPANY_ID = uuid4()
 BRANCH_A = uuid4()
@@ -135,3 +136,8 @@ def test_mcp_employee_terminate_blocked_as_high_impact_action() -> None:
     # Assert
     assert verdict.decision == "DENY"
     assert verdict.reason_code == "HIGH_IMPACT_ACTION"
+
+
+def test_parse_uuid_rejects_malformed_lifecycle_reference_with_422_app_error() -> None:
+    with pytest.raises(ValidationAppError, match="branch_id"):
+        _parse_uuid("not-a-uuid", field="branch_id")
