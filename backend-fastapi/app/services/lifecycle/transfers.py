@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
-from app.core.errors import ConflictError, NotFoundError, ValidationAppError
+from app.core.errors import ConflictError, ValidationAppError
 from app.models.h1_org import HrReportingLines
 from app.models.h2_employees import HrEmployeeAssignments
 from app.models.h4_lifecycle import HrAccessProvisioningRequests, HrLifecycleEvents
@@ -18,7 +18,7 @@ from app.models.h12_district import HrAccessGrants
 from app.schemas.lifecycle import LifecycleEventOut
 from app.services.lifecycle.events import (
     build_mover_access_delta,
-    load_employee_in_company,
+    load_event_in_company,
     snapshot_current_assignment_and_manager,
     to_lifecycle_event_out,
 )
@@ -278,14 +278,9 @@ async def apply_lifecycle_event(
     session: AsyncSession, caller: CallerIdentity, lifecycle_event_id: UUID
 ) -> LifecycleEventOut:
     """Apply an approved lifecycle event, update effective-dated rows, and raise MOVER access."""
-    event = (
-        await session.execute(
-            select(HrLifecycleEvents).where(HrLifecycleEvents.lifecycle_event_id == lifecycle_event_id)
-        )
-    ).scalar_one_or_none()
-    if event is None:
-        raise NotFoundError("Lifecycle event")
-    await load_employee_in_company(session, event.employee_id, caller.company_id)
+    event = await load_event_in_company(
+        session, lifecycle_event_id, caller.company_id, for_update=True
+    )
     if event.event_status != "APPROVED":
         raise ConflictError("Only APPROVED lifecycle events can be applied.")
 

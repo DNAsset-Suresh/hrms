@@ -135,6 +135,24 @@ async def load_employee_in_company(session: AsyncSession, employee_id: UUID, com
     return emp
 
 
+async def load_event_in_company(
+    session: AsyncSession,
+    lifecycle_event_id: UUID,
+    company_id: UUID,
+    *,
+    for_update: bool = False,
+) -> HrLifecycleEvents:
+    """Fetch a lifecycle event verifying company scope, optionally locking the row."""
+    stmt = select(HrLifecycleEvents).where(HrLifecycleEvents.lifecycle_event_id == lifecycle_event_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    event = (await session.execute(stmt)).scalar_one_or_none()
+    if event is None:
+        raise NotFoundError("Lifecycle event")
+    await load_employee_in_company(session, event.employee_id, company_id)
+    return event
+
+
 async def _get_latest_locked_period_end(session: AsyncSession, company_id: UUID) -> date | None:
     return (
         await session.execute(
@@ -254,11 +272,13 @@ async def _load_and_authorize_step(
         )
     step = (
         await session.execute(
-            select(HrApprovals).where(
+            select(HrApprovals)
+            .where(
                 HrApprovals.subject_type == "LIFECYCLE_EVENT",
                 HrApprovals.subject_id == event.lifecycle_event_id,
                 HrApprovals.step_no == step_no,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if step is None:
@@ -296,14 +316,9 @@ async def decide_lifecycle_step(
     payload: LifecycleApprovalRequest,
 ) -> LifecycleEventOut:
     """Decide one approval step for a lifecycle event with strict SoD."""
-    event = (
-        await session.execute(
-            select(HrLifecycleEvents).where(HrLifecycleEvents.lifecycle_event_id == lifecycle_event_id)
-        )
-    ).scalar_one_or_none()
-    if event is None:
-        raise NotFoundError("Lifecycle event")
-    await load_employee_in_company(session, event.employee_id, caller.company_id)
+    event = await load_event_in_company(
+        session, lifecycle_event_id, caller.company_id, for_update=True
+    )
 
     step = await _load_and_authorize_step(session, caller, event, step_no)
     step.decision = payload.decision
@@ -333,7 +348,12 @@ async def decide_lifecycle_step(
 
 
 async def list_lifecycle_events(
-    session: AsyncSession, caller: CallerIdentity, *, employee_id: UUID | None = None
+    session: AsyncSession,
+    caller: CallerIdentity,
+    *,
+    employee_id: UUID | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[LifecycleEventOut]:
     """List lifecycle events within the caller's company and branch ABAC scope."""
     stmt = (
@@ -353,5 +373,5 @@ async def list_lifecycle_events(
             & (HrEmployeeAssignments.valid_until.is_(None)),
         ).where(HrEmployeeAssignments.branch_id.in_(caller.assigned_branch_ids))
 
-    rows = (await session.execute(stmt)).scalars().all()
+    rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
     return [to_lifecycle_event_out(row) for row in rows]

@@ -56,11 +56,16 @@ def _to_separation_out(
 
 
 async def _load_separation_and_employee(
-    session: AsyncSession, separation_id: UUID, company_id: UUID
+    session: AsyncSession,
+    separation_id: UUID,
+    company_id: UUID,
+    *,
+    for_update: bool = False,
 ) -> tuple[HrSeparations, HrEmployees]:
-    separation = (
-        await session.execute(select(HrSeparations).where(HrSeparations.separation_id == separation_id))
-    ).scalar_one_or_none()
+    stmt = select(HrSeparations).where(HrSeparations.separation_id == separation_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    separation = (await session.execute(stmt)).scalar_one_or_none()
     if separation is None:
         raise NotFoundError("Separation record")
     emp = await load_employee_in_company(session, separation.employee_id, company_id)
@@ -308,7 +313,9 @@ async def execute_leaver_exit(
     revoked_at_override: datetime | None = None,
 ) -> SeparationOut:
     """Finalize exit, revoke shared user/CRMS access within 1h SLA, and emit EmployeeSeparated."""
-    separation, emp = await _load_separation_and_employee(session, separation_id, caller.company_id)
+    separation, emp = await _load_separation_and_employee(
+        session, separation_id, caller.company_id, for_update=True
+    )
     if separation.separation_status != "ON_NOTICE":
         raise ConflictError("Leaver exit has already been executed.")
     await _assert_clearance_complete(session, emp.employee_id, separation, payload.require_clearance_complete)
@@ -350,7 +357,9 @@ async def update_fnf_status(
     session: AsyncSession, caller: CallerIdentity, separation_id: UUID, payload: FnfStatusUpdateRequest
 ) -> SeparationOut:
     """Update full-and-final payroll settlement status (`CALCULATED` -> `PAID`)."""
-    separation, _ = await _load_separation_and_employee(session, separation_id, caller.company_id)
+    separation, _ = await _load_separation_and_employee(
+        session, separation_id, caller.company_id, for_update=True
+    )
     separation.fnf_status = payload.fnf_status
     if payload.fnf_status == "PAID" and separation.separation_status == "CLEARED":
         separation.separation_status = "CLOSED"

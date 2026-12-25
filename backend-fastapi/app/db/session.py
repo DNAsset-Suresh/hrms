@@ -84,7 +84,11 @@ async def apply_rls_context(
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """Yield an async database session per FastAPI/MCP request."""
+    """Yield an async database session per FastAPI/MCP request with rollback on error."""
     session_maker = get_session_maker()
     async with session_maker() as session:
-        yield session
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise

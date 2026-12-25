@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Path, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -40,20 +40,24 @@ async def create_lifecycle_event_route(
 @router.get("/events", response_model=list[LifecycleEventOut])
 async def list_lifecycle_events_route(
     employee_id: UUID | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("employee.lifecycle.manage", "employee.view"), resource_type="LIFECYCLE_EVENT", sensitivity_class="CONFIDENTIAL")
     ),
 ) -> list[LifecycleEventOut]:
-    return await lifecycle_service.list_lifecycle_events(session, caller, employee_id=employee_id)
+    return await lifecycle_service.list_lifecycle_events(
+        session, caller, employee_id=employee_id, limit=limit, offset=offset
+    )
 
 
 @router.post("/events/{lifecycle_event_id}/approvals/{step_no}", response_model=LifecycleEventOut)
 async def decide_lifecycle_step_route(
     lifecycle_event_id: UUID,
-    step_no: int,
     payload: LifecycleApprovalRequest,
+    step_no: int = Path(ge=1),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(

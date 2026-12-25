@@ -6,6 +6,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 
 from app.core.logging import get_correlation_id, get_logger
 
@@ -91,10 +92,24 @@ def register_exception_handlers(app: FastAPI) -> None:
             content=_error_payload("REQUEST_VALIDATION_ERROR", first_msg),
         )
 
+    _register_db_exception_handlers(app)
+
     @app.exception_handler(Exception)
     async def handle_unexpected_error(_req: Request, exc: Exception) -> JSONResponse:
         logger.exception("Unhandled exception: %s", type(exc).__name__)
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content=_error_payload("INTERNAL_ERROR", "An internal error occurred."),
+        )
+
+
+def _register_db_exception_handlers(app: FastAPI) -> None:
+    """Map database constraint violations to conflict responses without leaking SQL."""
+
+    @app.exception_handler(IntegrityError)
+    async def handle_integrity_error(_req: Request, exc: IntegrityError) -> JSONResponse:
+        logger.warning("Database integrity conflict: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content=_error_payload("CONFLICT", "Operation conflicts with an existing record or constraint."),
         )
