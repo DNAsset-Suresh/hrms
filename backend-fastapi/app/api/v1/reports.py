@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -77,6 +77,8 @@ async def query_workforce_metrics_route(
 
 @router.get("/exports", response_model=list[ExportJobOut])
 async def list_export_jobs_route(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
@@ -89,12 +91,15 @@ async def list_export_jobs_route(
         )
     ),
 ) -> list[ExportJobOut]:
-    return await reporting_service.list_export_jobs(session, caller)  # type: ignore[return-value]
+    return await reporting_service.list_export_jobs(
+        session, caller, limit=limit, offset=offset
+    )  # type: ignore[return-value]
 
 
 @router.post("/exports", response_model=ExportJobOut, status_code=status.HTTP_201_CREATED)
 async def create_export_job_route(
     payload: ExportJobCreate,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
@@ -106,7 +111,9 @@ async def create_export_job_route(
         )
     ),
 ) -> ExportJobOut:
-    return await reporting_service.create_export_job(session, caller, payload)  # type: ignore[return-value]
+    created = await reporting_service.create_export_job(session, caller, payload)
+    response.headers["Location"] = f"/api/v1/reports/exports/{created.export_job_id}"
+    return created  # type: ignore[return-value]
 
 
 @router.post("/exports/expire-stale")

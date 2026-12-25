@@ -3,12 +3,9 @@
   "max_python_function_lines": 50,
   "max_frontend_file_lines": 400,
   "legacy_python_files": {
-    "app/mcp/tools.py": 492,
-    "app/services/reporting.py": 460
+    "app/mcp/tools.py": 492
   },
   "legacy_python_functions": {
-    "app/api/v1/governance.py:run_policy_test": 66,
-    "app/api/v1/governance.py:decide_recertification": 65,
     "app/mcp/guardrails.py:execute_pdp_guarded_tool": 106,
     "app/mcp/guardrails.py:_run_in_session": 71,
     "app/mcp/tools.py:register_hrms_mcp_tools": 460,
@@ -19,14 +16,9 @@
     "app/mcp/tools_talent.py:register_talent_mcp_tools": 96,
     "app/pdp/engine.py:evaluate_policy": 82,
     "app/services/ai_assistant.py:resolve_ai_intent": 152,
-    "app/services/ai_assistant.py:handle_ai_chat": 65,
-    "app/services/reporting.py:create_export_job": 68,
-    "app/services/reporting.py:refresh_reporting_projections": 144
+    "app/services/ai_assistant.py:handle_ai_chat": 65
   },
-  "legacy_router_db_imports": [
-    "app/api/v1/governance.py",
-    "app/api/v1/health.py"
-  ],
+  "legacy_router_db_imports": [],
   "legacy_frontend_files": {
     "src/components/AddFilter.tsx": 560,
     "src/components/Icons.tsx": 466,

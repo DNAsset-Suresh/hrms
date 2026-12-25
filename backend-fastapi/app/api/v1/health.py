@@ -5,11 +5,10 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
-from app.db.session import get_db
+from app.db.session import get_db, ping_database
 
 router = APIRouter(tags=["health"])
 db_less_router = APIRouter(tags=["health"])
@@ -19,7 +18,7 @@ db_less_router = APIRouter(tags=["health"])
 async def api_health(session: AsyncSession = Depends(get_db)) -> dict[str, str]:
     """Verify FastAPI readiness and PostgreSQL connectivity."""
     settings = get_settings()
-    await session.execute(text("SELECT 1"))
+    await ping_database(session)
     return {
         "status": "ok",
         "service": f"btp-hrms-{settings.service_name}",

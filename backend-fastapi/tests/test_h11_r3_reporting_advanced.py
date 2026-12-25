@@ -9,9 +9,9 @@ import pytest
 from app.core.auth import CallerIdentity
 from app.core.errors import ForbiddenError
 from app.services.reporting import (
-    _assert_metric_allowed,
     aggregate_executive_metrics,
     assert_dimensions_permitted_for_caller,
+    assert_metric_allowed,
 )
 
 COMPANY_ID = uuid4()
@@ -52,6 +52,6 @@ def test_board_granular_dimension_and_cto_finance_metrics_denied() -> None:
     assert_dimensions_permitted_for_caller(board, ["company", "branch"])
 
     with pytest.raises(ForbiddenError, match="CTO role"):
-        _assert_metric_allowed(cto, "EXPENSE_TOTAL")
+        assert_metric_allowed(cto, "EXPENSE_TOTAL")
 
-    _assert_metric_allowed(cfo, "PAYROLL_COST")
+    assert_metric_allowed(cfo, "PAYROLL_COST")

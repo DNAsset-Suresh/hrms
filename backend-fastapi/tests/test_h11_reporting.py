@@ -1,17 +1,22 @@
 """Tests for Module H11 (Reporting Projections, group_size >= 5 Suppression & Exports)."""
 
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError as PydanticValidationError
 
-from app.core.auth import CallerIdentity
-from app.core.errors import ForbiddenError
+from app.api.v1.reports import router as reports_router
+from app.core.auth import CallerIdentity, get_caller_identity
+from app.core.errors import ForbiddenError, register_exception_handlers
+from app.db.session import get_db
 from app.schemas.reporting import ExportJobCreate, ReportingQueryRequest
-from app.services.reporting import _assert_metric_allowed, filter_and_suppress_projections
+from app.services.reporting import assert_metric_allowed, filter_and_suppress_projections
 
 COMPANY_ID = uuid4()
 BRANCH_A = uuid4()
@@ -95,9 +100,9 @@ def test_payroll_cost_metric_denied_for_coo_and_allowed_for_cfo() -> None:
     cfo = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("CFO",), mfa_verified=True)
 
     with pytest.raises(ForbiddenError):
-        _assert_metric_allowed(coo, "PAYROLL_COST")
+        assert_metric_allowed(coo, "PAYROLL_COST")
 
-    _assert_metric_allowed(cfo, "PAYROLL_COST")
+    assert_metric_allowed(cfo, "PAYROLL_COST")
 
 
 def test_export_job_requires_purpose_and_defaults_masked() -> None:
@@ -116,3 +121,54 @@ def test_export_job_requires_purpose_and_defaults_masked() -> None:
             to_date=date(2027, 1, 31),
             purpose="  ",
         )
+
+
+def test_reports_exports_route_enforces_pagination_and_sets_location(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(reports_router, prefix="/api/v1")
+
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    fake_session = MagicMock()
+    fake_session.execute = AsyncMock()
+    fake_session.add = MagicMock()
+    fake_session.commit = AsyncMock()
+
+    async def _override_db():
+        yield fake_session
+
+    app.dependency_overrides[get_caller_identity] = lambda: caller
+    app.dependency_overrides[get_db] = _override_db
+
+    job_id = uuid4()
+
+    async def _fake_export(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            export_job_id=job_id,
+            requested_by_user_id=caller.user_id,
+            report_code="HEADCOUNT",
+            filters_json={"dimensions": ["branch"]},
+            purpose="Board review",
+            is_unmasked=False,
+            result_document_id=None,
+            job_status="QUEUED",
+            expires_at=datetime(2027, 2, 1, tzinfo=UTC),
+        )
+
+    monkeypatch.setattr("app.api.v1.reports.reporting_service.create_export_job", _fake_export)
+    client = TestClient(app)
+
+    assert client.get("/api/v1/reports/exports?limit=201").status_code == 422
+    created = client.post(
+        "/api/v1/reports/exports",
+        json={
+            "report_code": "HEADCOUNT",
+            "from_date": "2027-01-01",
+            "to_date": "2027-01-31",
+            "purpose": "Board review",
+        },
+    )
+    assert created.status_code == 201
+    assert created.headers["Location"] == f"/api/v1/reports/exports/{job_id}"

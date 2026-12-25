@@ -1,15 +1,29 @@
 """Tests for Module H9 — KPIs, SOP Publications, 100%-Weight Goals & Dual-Reporting Reviews."""
 
+import asyncio
 from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from app.core.auth import CallerIdentity
-from app.core.errors import ValidationAppError
+from app.api.v1.governance import router as governance_router
+from app.api.v1.performance import router as performance_router
+from app.core.auth import CallerIdentity, get_caller_identity
+from app.core.errors import ConflictError, ForbiddenError, ValidationAppError, register_exception_handlers
+from app.db.session import get_db
 from app.pdp.engine import ResourceContext, evaluate_policy
-from app.schemas.performance import GoalItemInput
-from app.services.performance import build_review_participants, validate_goal_weights
+from app.schemas.governance import RecertificationDecisionRequest
+from app.schemas.performance import GoalItemInput, ReviewCycleInitRequest, ReviewSubmitRequest
+from app.services.governance import decide_recertification
+from app.services.performance import (
+    build_review_participants,
+    initiate_review_cycle,
+    submit_review,
+    validate_goal_weights,
+)
 
 COMPANY_ID = uuid4()
 DEPT_OPS = uuid4()
@@ -86,3 +100,85 @@ def test_coo_and_scoped_department_head_pdp_for_kpis_and_sops() -> None:
         owner_employee_id=afo.employee_id,
     )
     assert evaluate_policy(afo, self_review_res, "review.self", channel="API").decision == "ALLOW"
+
+
+def test_review_cycle_rejects_duplicate_and_finalized_shared_review_and_recert_sod() -> None:
+    hr = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, employee_id=uuid4(), roles=("HR_ADMIN",))
+    emp_id = uuid4()
+    emp_res, assign_res, dup_res = MagicMock(), MagicMock(), MagicMock()
+    emp_res.scalar_one_or_none.return_value = MagicMock(employee_id=emp_id)
+    assign_res.scalar_one_or_none.return_value = None
+    dup_res.scalar_one_or_none.return_value = uuid4()
+    init_session = MagicMock()
+    init_session.execute = AsyncMock(side_effect=[emp_res, assign_res, dup_res])
+
+    with pytest.raises(ConflictError, match="already initiated"):
+        asyncio.run(
+            initiate_review_cycle(
+                init_session,
+                hr,
+                ReviewCycleInitRequest(employee_id=emp_id, review_cycle_code="FY27-Q1"),
+            )
+        )
+
+    shared_review = MagicMock(review_status="SHARED", reviewer_employee_id=hr.employee_id)
+    sr_res = MagicMock()
+    sr_res.scalar_one_or_none.return_value = shared_review
+    sub_session = MagicMock()
+    sub_session.execute = AsyncMock(return_value=sr_res)
+
+    with pytest.raises(ConflictError, match="Shared performance reviews"):
+        asyncio.run(
+            submit_review(
+                sub_session,
+                hr,
+                uuid4(),
+                ReviewSubmitRequest(rating=4, review_status="CALIBRATED"),
+            )
+        )
+
+    self_emp_id = uuid4()
+    recert_caller = CallerIdentity(
+        user_id=uuid4(), company_id=COMPANY_ID, employee_id=self_emp_id, roles=("HR_ADMIN",)
+    )
+    recert_row = MagicMock(decision="PENDING", subject_employee_id=self_emp_id)
+    r_rec, r_user = MagicMock(), MagicMock()
+    r_rec.scalar_one_or_none.return_value = recert_row
+    r_user.scalar_one_or_none.return_value = recert_caller.user_id
+    g_session = MagicMock()
+    g_session.execute = AsyncMock(side_effect=[r_rec, r_user])
+
+    with pytest.raises(ForbiddenError, match="Segregation of duties"):
+        asyncio.run(
+            decide_recertification(
+                g_session,
+                recert_caller,
+                uuid4(),
+                RecertificationDecisionRequest(decision="KEEP"),
+            )
+        )
+
+
+def test_performance_list_routes_enforce_pagination_bounds() -> None:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(performance_router, prefix="/api/v1")
+    app.include_router(governance_router, prefix="/api/v1")
+
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, employee_id=uuid4(), roles=("HR_ADMIN", "COO"))
+    fake_session = MagicMock()
+    fake_session.execute = AsyncMock()
+    fake_session.add = MagicMock()
+    fake_session.commit = AsyncMock()
+
+    async def _override_db():
+        yield fake_session
+
+    app.dependency_overrides[get_caller_identity] = lambda: caller
+    app.dependency_overrides[get_db] = _override_db
+    client = TestClient(app)
+
+    assert client.get("/api/v1/performance/kpis?limit=201").status_code == 422
+    assert client.get("/api/v1/performance/sops/pending?offset=-1").status_code == 422
+    assert client.get("/api/v1/performance/reviews?limit=0").status_code == 422
+    assert client.get("/api/v1/governance/roles").status_code == 200

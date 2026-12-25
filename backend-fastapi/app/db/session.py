@@ -83,6 +83,11 @@ async def apply_rls_context(
         )
 
 
+async def ping_database(session: AsyncSession) -> None:
+    """Execute lightweight readiness query against PostgreSQL."""
+    await session.execute(text("SELECT 1"))
+
+
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """Yield an async database session per FastAPI/MCP request with rollback on error."""
     session_maker = get_session_maker()
