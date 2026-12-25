@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -234,7 +234,7 @@ async def lock_attendance_period(
     if period.locked_at is not None:
         raise ConflictError("Attendance period is already locked.")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     period.locked_at = now
     period.locked_by_user_id = caller.user_id
     enqueue_outbox_event(
@@ -265,7 +265,7 @@ async def record_punch(
     if period.locked_at is not None:
         raise ConflictError("Attendance period is locked; submit an HR-approved regularisation.")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     lat, lng = strip_unconsented_geotag(
         latitude=payload.latitude,
         longitude=payload.longitude,

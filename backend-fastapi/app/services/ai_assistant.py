@@ -11,8 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.mcp.guardrails import bind_mcp_caller, execute_pdp_guarded_tool, redact_ai_text
-from app.models.h10_governance import HrAiInteractions
 from app.models.h5_attendance import HrAttendanceExceptions
+from app.models.h10_governance import HrAiInteractions
 from app.pdp.engine import ResourceContext
 from app.schemas.ai_assistant import AiChatRequest, AiChatResponse
 from app.services import employees as emp_service

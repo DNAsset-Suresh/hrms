@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -229,7 +229,7 @@ async def recommend_leave(
             actor_user_id=caller.user_id,
             decision=payload.decision,
             comment=payload.comment,
-            decided_at=datetime.now(timezone.utc),
+            decided_at=datetime.now(UTC),
         )
     )
     await session.commit()
@@ -255,7 +255,7 @@ async def decide_leave(
     if req.request_status not in {"PENDING", "RECOMMENDED"}:
         raise ConflictError("Leave request has already been finalised.")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     req.request_status = payload.decision
     session.add(
         HrLeaveApprovals(

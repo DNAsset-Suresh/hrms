@@ -1,6 +1,6 @@
 """Unit and PDP tests for Modules H5 (Attendance) and H6 (Leave & RESTRICTED_MEDICAL)."""
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
@@ -58,9 +58,9 @@ def test_geotag_stripped_without_consent_and_haversine_distance() -> None:
 
 def test_merge_duplicate_biometric_punches() -> None:
     rows = [
-        DevicePunchRow(employee_number="BTP-E-00045", punched_at=datetime(2027, 1, 15, 9, 30, 0, tzinfo=timezone.utc)),
-        DevicePunchRow(employee_number="btp-e-00045", punched_at=datetime(2027, 1, 15, 9, 30, 45, tzinfo=timezone.utc)),
-        DevicePunchRow(employee_number="BTP-E-00045", punched_at=datetime(2027, 1, 15, 18, 35, 0, tzinfo=timezone.utc)),
+        DevicePunchRow(employee_number="BTP-E-00045", punched_at=datetime(2027, 1, 15, 9, 30, 0, tzinfo=UTC)),
+        DevicePunchRow(employee_number="btp-e-00045", punched_at=datetime(2027, 1, 15, 9, 30, 45, tzinfo=UTC)),
+        DevicePunchRow(employee_number="BTP-E-00045", punched_at=datetime(2027, 1, 15, 18, 35, 0, tzinfo=UTC)),
     ]
     merged = merge_duplicate_punches(rows)
     in_at, out_at = merged[("BTP-E-00045", date(2027, 1, 15))]

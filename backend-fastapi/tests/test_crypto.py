@@ -4,6 +4,7 @@ import base64
 import os
 
 import pytest
+from cryptography.exceptions import InvalidTag
 
 from app.core.crypto import decrypt_field, encrypt_field, mask_identifier, sha256_hash
 from app.core.logging import redact_text, scrub_mapping
@@ -21,7 +22,7 @@ def test_tampered_ciphertext_is_rejected() -> None:
     key_b64 = base64.b64encode(os.urandom(32)).decode("ascii")
     blob = bytearray(encrypt_field("1994-05-12", key_b64=key_b64))
     blob[-1] ^= 0xFF
-    with pytest.raises(Exception):
+    with pytest.raises(InvalidTag):
         decrypt_field(bytes(blob), key_b64=key_b64)
 
 

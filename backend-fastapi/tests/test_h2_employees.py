@@ -111,7 +111,7 @@ def test_statutory_unmask_and_cross_branch_employee_pdp() -> None:
     stat_res = ResourceContext(
         resource_type="STATUTORY_ID",
         company_id=COMPANY_ID,
-        sensitivity_class="RESTRICTED_PAYROLL",
+        sensitivity_class="CONFIDENTIAL",
         branch_id=BRANCH_A,
         owner_employee_id=uuid4(),
     )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
 from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
@@ -12,7 +12,7 @@ from app.pdp.engine import ResourceContext
 from app.services import districts as dist_service
 
 
-def register_h12_mcp_tools(mcp: FastMCP) -> None:
+def register_h12_mcp_tools(mcp: MCPServer) -> None:
     """Register read-only PDP-gated H12 MCP tools."""
 
     @mcp.tool()

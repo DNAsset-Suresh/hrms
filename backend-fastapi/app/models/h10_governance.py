@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time
-from decimal import Decimal
-from typing import Any
+from datetime import datetime
 from uuid import UUID
 
-from geoalchemy2 import Geography
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, LargeBinary, Numeric, SmallInteger, String, Text, Time, text
-from sqlalchemy.dialects.postgresql import ARRAY, CHAR, JSONB, UUID as PG_UUID
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import AuditColumnsMixin, Base, new_uuid
@@ -124,7 +131,7 @@ class HrPolicyDecisions(Base):
     """Purpose: Policy decision log (restricted classes, denials, tests, AI)."""
 
     __tablename__ = "hr_policy_decisions"
-    __table_args__ = ({"postgresql_partition_by": "RANGE (decided_at)"})
+    __table_args__ = ({"postgresql_partition_by": "RANGE (decided_at)"},)
 
     decision_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True, default=new_uuid, nullable=False, comment="ID",

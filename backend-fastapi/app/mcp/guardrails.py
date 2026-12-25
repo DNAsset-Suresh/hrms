@@ -6,17 +6,16 @@ import re
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Literal
-from uuid import UUID
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import AppError, ForbiddenError, UnauthorizedError
-from app.core.logging import get_correlation_id, redact_text, scrub_mapping
+from app.core.logging import get_correlation_id, redact_text
 from app.db.session import AsyncSessionLocal, apply_rls_context
 from app.models.h10_governance import HrAiInteractions
-from app.pdp.catalogue import HIGH_IMPACT_ACTIONS, SensitivityClass
+from app.pdp.catalogue import HIGH_IMPACT_ACTIONS
 from app.pdp.engine import PdpDecisionResult, ResourceContext, evaluate_policy, record_policy_decision
 
 _mcp_caller_var: ContextVar[CallerIdentity | None] = ContextVar("mcp_caller", default=None)

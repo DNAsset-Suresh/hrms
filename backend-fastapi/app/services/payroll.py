@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -19,7 +19,7 @@ from app.models.h2_employees import (
     HrEmployeeBankAccounts,
     HrEmployees,
 )
-from app.models.h4_lifecycle import HrLifecycleEvents, HrSeparations
+from app.models.h4_lifecycle import HrSeparations
 from app.models.h5_attendance import HrAttendancePeriods
 from app.models.h6_leave import HrLeaveRequests
 from app.models.h7_payroll import (
@@ -67,7 +67,7 @@ FINALISE_DISALLOWED_ROLES = frozenset(
     {"HR_ADMIN", "BRANCH_MANAGER", "ASSOCIATE_FINANCE_OFFICER"}
 )
 FINALISE_ALLOWED_ROLES = frozenset({"FINANCIAL_ADMIN", "CFO"})
-MONTHS_PER_YEAR = Decimal("12")
+MONTHS_PER_YEAR = Decimal(12)
 
 
 def assert_finaliser_allowed(
@@ -105,7 +105,7 @@ def compute_variance_pct(
     """Return variance percentage vs prior regular run and whether variance_note is mandatory."""
     if prior_net_total is None or prior_net_total <= ZERO:
         return None, False
-    pct = ((current_net_total - prior_net_total) / prior_net_total * Decimal("100")).quantize(
+    pct = ((current_net_total - prior_net_total) / prior_net_total * Decimal(100)).quantize(
         TWO_DP, rounding=ROUND_HALF_UP
     )
     return pct, abs(pct) > VARIANCE_NOTE_THRESHOLD_PCT
@@ -642,7 +642,7 @@ async def submit_payroll_run(
         )
 
     run.variance_note = payload.variance_note
-    run.submitted_at = datetime.now(timezone.utc)
+    run.submitted_at = datetime.now(UTC)
     run.run_status = "SUBMITTED"
     enqueue_outbox_event(
         session,
@@ -701,7 +701,7 @@ async def finalise_payroll_run(
 
     assert_finaliser_allowed(caller=caller, prepared_by_user_id=run.prepared_by_user_id)
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     results = (
         await session.execute(
             select(HrPayrollResults).where(HrPayrollResults.payroll_run_id == run.payroll_run_id)
@@ -899,7 +899,7 @@ async def create_payroll_export(
         document_id=payload.document_id,
         checksum_sha256=digest,
         exported_by_user_id=caller.user_id,
-        exported_at=datetime.now(timezone.utc),
+        exported_at=datetime.now(UTC),
     )
     session.add(exp)
     await session.commit()
@@ -968,9 +968,11 @@ async def get_fms_boundary_projections(
 ) -> list[FmsBoundaryEmployeeProjectionOut]:
     """Supply employee, manager, bank-token & AFO projections to BTP FMS (HR-FR-035..036)."""
     effective_branch = branch_id
-    if "ASSOCIATE_FINANCE_OFFICER" in caller.roles or "BRANCH_MANAGER" in caller.roles:
-        if caller.assigned_branch_ids:
-            effective_branch = caller.assigned_branch_ids[0]
+    if (
+        ("ASSOCIATE_FINANCE_OFFICER" in caller.roles or "BRANCH_MANAGER" in caller.roles)
+        and caller.assigned_branch_ids
+    ):
+        effective_branch = caller.assigned_branch_ids[0]
 
     stmt = (
         select(HrEmployees, HrEmployeeAssignments)

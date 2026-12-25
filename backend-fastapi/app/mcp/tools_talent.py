@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
 
 from app.core.auth import CallerIdentity
@@ -16,7 +16,7 @@ from app.services import onboarding as onboarding_service
 from app.services import talent as talent_service
 
 
-def register_talent_mcp_tools(mcp: FastMCP) -> None:
+def register_talent_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-gated recruitment and onboarding MCP tools."""
 
     @mcp.tool()

@@ -51,7 +51,7 @@ class ShiftAssignmentCreate(BaseModel):
     valid_until: date | None = None
 
     @model_validator(mode="after")
-    def check_target_and_dates(self) -> "ShiftAssignmentCreate":
+    def check_target_and_dates(self) -> ShiftAssignmentCreate:
         if not any([self.branch_id, self.team_id, self.employee_id]):
             raise ValueError("Specify at least one of branch_id, team_id, or employee_id.")
         if self.valid_until and self.valid_until < self.valid_from:
@@ -89,7 +89,7 @@ class AttendancePeriodCreate(BaseModel):
     period_end: date
 
     @model_validator(mode="after")
-    def check_dates(self) -> "AttendancePeriodCreate":
+    def check_dates(self) -> AttendancePeriodCreate:
         if self.period_end < self.period_start:
             raise ValueError("period_end must be on or after period_start.")
         return self
@@ -179,7 +179,7 @@ class RegularisationCreate(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
     @model_validator(mode="after")
-    def check_times(self) -> "RegularisationCreate":
+    def check_times(self) -> RegularisationCreate:
         if self.requested_in_at and self.requested_out_at and self.requested_out_at <= self.requested_in_at:
             raise ValueError("requested_out_at must be after requested_in_at.")
         return self
@@ -267,7 +267,7 @@ class LeaveApplyRequest(BaseModel):
     confirm_loss_of_pay: bool = False
 
     @model_validator(mode="after")
-    def check_dates_and_half_day(self) -> "LeaveApplyRequest":
+    def check_dates_and_half_day(self) -> LeaveApplyRequest:
         if self.to_date < self.from_date:
             raise ValueError("to_date must be on or after from_date.")
         if self.half_day_session is not None and self.from_date != self.to_date:
@@ -306,7 +306,7 @@ class LeaveDecideRequest(BaseModel):
     comment: str | None = Field(default=None, max_length=1000)
 
     @model_validator(mode="after")
-    def require_comment_on_reject(self) -> "LeaveDecideRequest":
+    def require_comment_on_reject(self) -> LeaveDecideRequest:
         if self.decision == "REJECTED" and not (self.comment and self.comment.strip()):
             raise ValueError("comment is required when rejecting leave.")
         return self

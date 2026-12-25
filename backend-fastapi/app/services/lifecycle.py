@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
 from app.models.h1_org import HrReportingLines
-from app.models.h12_district import HrAccessGrants
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h3_talent import HrApprovals, HrChecklistItems, HrChecklists
 from app.models.h4_lifecycle import (
@@ -20,6 +19,7 @@ from app.models.h4_lifecycle import (
     HrSeparations,
 )
 from app.models.h7_payroll import HrPayrollPeriods
+from app.models.h12_district import HrAccessGrants
 from app.schemas.lifecycle import (
     FnfStatusUpdateRequest,
     LeaverExecuteRequest,
@@ -338,7 +338,7 @@ async def decide_lifecycle_step(
     step.decision = payload.decision
     step.reason = payload.reason
     step.approver_user_id = caller.user_id
-    step.decided_at = datetime.now(timezone.utc)
+    step.decided_at = datetime.now(UTC)
     await session.flush()
 
     if payload.decision == "REJECTED":
@@ -419,23 +419,23 @@ async def _apply_assignment_change(
             branch_id=new_branch,
             department_id=(
                 UUID(to_values["department_id"])
-                if "department_id" in to_values and to_values["department_id"]
+                if to_values.get("department_id")
                 else (current_assignment.department_id if current_assignment else None)
             ),
             team_id=(
                 UUID(to_values["team_id"])
-                if "team_id" in to_values and to_values["team_id"]
+                if to_values.get("team_id")
                 else (current_assignment.team_id if current_assignment else None)
             ),
             designation_id=new_designation,
             position_id=(
                 UUID(to_values["position_id"])
-                if "position_id" in to_values and to_values["position_id"]
+                if to_values.get("position_id")
                 else (current_assignment.position_id if current_assignment else None)
             ),
             grade_id=(
                 UUID(to_values["grade_id"])
-                if "grade_id" in to_values and to_values["grade_id"]
+                if to_values.get("grade_id")
                 else (current_assignment.grade_id if current_assignment else None)
             ),
             is_primary=True,
@@ -568,7 +568,7 @@ async def apply_lifecycle_event(
     if event.event_status != "APPROVED":
         raise ConflictError("Only APPROVED lifecycle events can be applied.")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     current_assignment, current_solid_line, from_snapshot = (
         await _snapshot_current_assignment_and_manager(session, event.employee_id)
     )
@@ -834,7 +834,7 @@ async def execute_leaver_exit(
                 code="OFFBOARDING_CLEARANCE_INCOMPLETE",
             )
 
-    now = revoked_at_override or datetime.now(timezone.utc)
+    now = revoked_at_override or datetime.now(UTC)
     exit_time = payload.exit_time or separation.exit_time or now
     sla_within_1h = compute_leaver_sla_status(exit_time=exit_time, revoked_at=now)
     separation.exit_time = exit_time
@@ -851,9 +851,7 @@ async def execute_leaver_exit(
     primary_branch_id = next((a.branch_id for a in active_assignments if a.is_primary), None)
     for assignment in active_assignments:
         assignment.valid_until = (
-            separation.last_working_day
-            if separation.last_working_day >= assignment.valid_from
-            else assignment.valid_from
+            max(separation.last_working_day, assignment.valid_from)
         )
 
     active_lines = (
@@ -866,9 +864,7 @@ async def execute_leaver_exit(
     ).scalars().all()
     for line in active_lines:
         line.valid_until = (
-            separation.last_working_day
-            if separation.last_working_day >= line.valid_from
-            else line.valid_from
+            max(separation.last_working_day, line.valid_from)
         )
 
     # Revoke active CRMS persona grants immediately (HR-FR-063).

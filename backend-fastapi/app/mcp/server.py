@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from uuid import UUID
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -15,7 +15,7 @@ from app.core.logging import get_correlation_id, set_correlation_id
 from app.mcp.guardrails import bind_mcp_caller
 from app.mcp.tools import register_hrms_mcp_tools
 
-mcp = FastMCP("btp-hrms-mcp", stateless_http=True)
+mcp = MCPServer("btp-hrms-mcp")
 register_hrms_mcp_tools(mcp)
 
 
@@ -58,7 +58,11 @@ class McpAuthMiddleware:
 
 def create_mcp_asgi_app() -> ASGIApp:
     """Return the authenticated ASGI application to mount at /mcp on FastAPI."""
-    inner = mcp.streamable_http_app() if hasattr(mcp, "streamable_http_app") else mcp.sse_app()
+    inner = (
+        mcp.streamable_http_app(streamable_http_path="/", stateless_http=True)
+        if hasattr(mcp, "streamable_http_app")
+        else mcp.sse_app()
+    )
     return McpAuthMiddleware(inner)
 
 

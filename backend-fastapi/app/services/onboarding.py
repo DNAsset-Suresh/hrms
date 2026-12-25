@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
@@ -198,8 +199,8 @@ async def complete_checklist_item(
         )
     ).scalar_one()
 
-    items_list = template.items_json if isinstance(template.items_json, list) else []
-    item_def = next((d for d in items_list if d.get("item_code") == item.item_code), {})
+    items_list: list[dict[str, Any]] = template.items_json if isinstance(template.items_json, list) else []
+    item_def: dict[str, Any] = next((d for d in items_list if d.get("item_code") == item.item_code), {})
     requires_evidence = bool(item_def.get("requires_evidence", False))
 
     assert_checklist_evidence_satisfied(
@@ -210,7 +211,7 @@ async def complete_checklist_item(
 
     item.item_status = payload.item_status
     item.evidence_document_id = payload.evidence_document_id or item.evidence_document_id
-    item.completed_at = datetime.now(timezone.utc) if payload.item_status == "DONE" else None
+    item.completed_at = datetime.now(UTC) if payload.item_status == "DONE" else None
 
     await session.flush()
     open_remaining = (
@@ -243,7 +244,7 @@ async def activate_joiner(
     if payload.user_id == caller.user_id and payload.privileged_role_requested:
         raise ForbiddenError("Segregation of duties: self-approval of privileged joiner access is prohibited.", code="SOD_VIOLATION")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     emp.user_id = payload.user_id
     emp.employee_status = "ACTIVE"
 
@@ -368,7 +369,7 @@ async def decide_probation(
         },
         reason=payload.reason,
         event_status="APPLIED",
-        applied_at=datetime.now(timezone.utc),
+        applied_at=datetime.now(UTC),
         created_by_user_id=caller.user_id,
     )
     session.add(event)

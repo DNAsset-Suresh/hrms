@@ -27,17 +27,25 @@ ExportFormat = Literal["CSV", "XLSX"]
 MAX_REPORTING_RANGE_DAYS = 366
 
 
+def _default_company_dimensions() -> list[AllowedDimension]:
+    return ["company"]
+
+
+def _default_branch_dimensions() -> list[AllowedDimension]:
+    return ["branch"]
+
+
 class ReportingQueryRequest(BaseModel):
     metric_code: MetricCode
     from_date: date
     to_date: date
-    dimensions: list[AllowedDimension] = Field(default_factory=lambda: ["company"])
+    dimensions: list[AllowedDimension] = Field(default_factory=_default_company_dimensions)
     branch_id: UUID | None = None
     department_id: UUID | None = None
     consolidated: bool = True
 
     @model_validator(mode="after")
-    def validate_date_window(self) -> "ReportingQueryRequest":
+    def validate_date_window(self) -> ReportingQueryRequest:
         if self.to_date < self.from_date:
             raise ValueError("to_date must be on or after from_date.")
         if (self.to_date - self.from_date).days > MAX_REPORTING_RANGE_DAYS:
@@ -68,12 +76,12 @@ class ExportJobCreate(BaseModel):
     export_format: ExportFormat = "CSV"
     from_date: date
     to_date: date
-    dimensions: list[AllowedDimension] = Field(default_factory=lambda: ["branch"])
+    dimensions: list[AllowedDimension] = Field(default_factory=_default_branch_dimensions)
     purpose: str = Field(min_length=3, max_length=1000)
     is_unmasked: bool = False
 
     @model_validator(mode="after")
-    def validate_export_window(self) -> "ExportJobCreate":
+    def validate_export_window(self) -> ExportJobCreate:
         if self.to_date < self.from_date:
             raise ValueError("to_date must be on or after from_date.")
         if (self.to_date - self.from_date).days > MAX_REPORTING_RANGE_DAYS:
@@ -103,7 +111,7 @@ class ProjectionRefreshRequest(BaseModel):
     as_of_date: date | None = None
 
     @model_validator(mode="after")
-    def validate_refresh_window(self) -> "ProjectionRefreshRequest":
+    def validate_refresh_window(self) -> ProjectionRefreshRequest:
         if self.to_date < self.from_date:
             raise ValueError("to_date must be on or after from_date.")
         if (self.to_date - self.from_date).days > MAX_REPORTING_RANGE_DAYS:
@@ -124,7 +132,7 @@ class ExecutiveSummaryRequest(BaseModel):
     department_id: UUID | None = None
 
     @model_validator(mode="after")
-    def validate_summary_window(self) -> "ExecutiveSummaryRequest":
+    def validate_summary_window(self) -> ExecutiveSummaryRequest:
         if self.to_date < self.from_date:
             raise ValueError("to_date must be on or after from_date.")
         if (self.to_date - self.from_date).days > MAX_REPORTING_RANGE_DAYS:

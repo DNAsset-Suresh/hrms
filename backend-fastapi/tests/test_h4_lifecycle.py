@@ -1,6 +1,6 @@
 """Tests for Module H4 — Lifecycle Movers, Separation, <=1h Leaver SLA & MCP Guardrail."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -108,7 +108,7 @@ def test_separation_date_validation_and_leaver_1h_sla() -> None:
     assert death_req.separation_type == "DEATH"
 
     # SLA check: 45 minutes passes, 61 minutes fails <= 1h SLA
-    exit_at = datetime(2027, 2, 15, 17, 0, tzinfo=timezone.utc)
+    exit_at = datetime(2027, 2, 15, 17, 0, tzinfo=UTC)
     assert compute_leaver_sla_status(exit_time=exit_at, revoked_at=exit_at + timedelta(minutes=45)) is True
     assert compute_leaver_sla_status(exit_time=exit_at, revoked_at=exit_at + timedelta(minutes=61)) is False
 

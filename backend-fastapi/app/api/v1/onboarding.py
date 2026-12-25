@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.db.session import get_db
-from app.pdp.dependencies import require_any_pdp, require_pdp
+from app.pdp.dependencies import require_any_pdp
 from app.pdp.engine import PdpDecisionResult
 from app.schemas.talent import (
     AccessProvisioningOut,

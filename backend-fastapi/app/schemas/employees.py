@@ -89,7 +89,7 @@ class EmployeeCreate(BaseModel):
     grade_id: UUID | None = None
 
     @model_validator(mode="after")
-    def check_age_and_dates(self) -> "EmployeeCreate":
+    def check_age_and_dates(self) -> EmployeeCreate:
         validate_joining_age(self.date_of_birth, self.joining_date)
         if self.probation_end_date and self.probation_end_date < self.joining_date:
             raise ValueError("probation_end_date cannot precede joining_date.")
@@ -150,7 +150,7 @@ class StatutoryIdUpsert(BaseModel):
     value: str = Field(min_length=4, max_length=64)
 
     @model_validator(mode="after")
-    def check_format(self) -> "StatutoryIdUpsert":
+    def check_format(self) -> StatutoryIdUpsert:
         self.value = validate_statutory_value(self.id_type, self.value)
         return self
 
@@ -241,7 +241,7 @@ class ChangeRequestDecide(BaseModel):
     decision_reason: str | None = Field(default=None, max_length=1000)
 
     @model_validator(mode="after")
-    def require_reason_on_reject(self) -> "ChangeRequestDecide":
+    def require_reason_on_reject(self) -> ChangeRequestDecide:
         if self.decision == "REJECTED" and not (self.decision_reason and self.decision_reason.strip()):
             raise ValueError("decision_reason is required when rejecting a change request.")
         return self

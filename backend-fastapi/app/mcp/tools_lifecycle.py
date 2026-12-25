@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
 from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
@@ -13,7 +13,7 @@ from app.pdp.engine import ResourceContext
 from app.services import lifecycle as lifecycle_service
 
 
-def register_lifecycle_mcp_tools(mcp: FastMCP) -> None:
+def register_lifecycle_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H4 lifecycle tools on the FastMCP server."""
 
     @mcp.tool()

@@ -1,31 +1,41 @@
-"""FastAPI application factory for BTP HRMS (REST API v1 + /mcp Server)."""
+"""FastAPI application factory for BTP HRMS (supports unified 'all', 3-unit MVP, or 10-service split)."""
 
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import FastAPI, Request, Response
 
-from app.api.v1 import api_v1_router
+from app.core.config import ServiceName, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import get_correlation_id, set_correlation_id
 from app.mcp.server import create_mcp_asgi_app, mcp
+from app.services.service_registry import (
+    build_v1_router_for_service,
+    resolve_service_names,
+    should_mount_mcp,
+)
 
 
-@asynccontextmanager
-async def _lifespan(_app: FastAPI):
-    if hasattr(mcp, "session_manager"):
-        async with mcp.session_manager.run():
+def create_app(service_name: ServiceName | None = None) -> FastAPI:
+    """Create the BTP HRMS FastAPI app scoped to SERVICE_NAME (default: 'all')."""
+    settings = get_settings()
+    active_profile: ServiceName = service_name or settings.service_name
+    mount_mcp = should_mount_mcp(active_profile)
+    mounted_services = list(resolve_service_names(active_profile))
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        if mount_mcp and hasattr(mcp, "session_manager"):
+            async with mcp.session_manager.run():
+                yield
+        else:
             yield
-    else:
-        yield
 
-
-def create_app() -> FastAPI:
-    """Create and configure the BTP HRMS FastAPI application with mounted /mcp server."""
     app = FastAPI(
-        title="BTP HRMS API & MCP Server",
+        title=f"BTP HRMS ({active_profile})",
         version="0.1.0",
         description="BTP HRMS PostgreSQL + FastAPI + Central 6-Step PDP + MCP Server",
         lifespan=_lifespan,
@@ -42,15 +52,19 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
 
     @app.get("/health", tags=["health"])
-    async def liveness() -> dict[str, str]:
+    async def liveness() -> dict[str, Any]:
         return {
             "status": "ok",
-            "service": "btp-hrms-api",
-            "time": datetime.now(timezone.utc).isoformat(),
+            "service": f"btp-hrms-{active_profile}",
+            "service_name": active_profile,
+            "integration_mode": settings.integration_mode,
+            "mounted_services": mounted_services,
+            "time": datetime.now(UTC).isoformat(),
         }
 
-    app.include_router(api_v1_router)
-    app.mount("/mcp", create_mcp_asgi_app())
+    app.include_router(build_v1_router_for_service(active_profile))
+    if mount_mcp:
+        app.mount("/mcp", create_mcp_asgi_app())
     return app
 
 

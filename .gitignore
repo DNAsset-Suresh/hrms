@@ -33,6 +33,15 @@ coverage/
 .vite/
 *.tsbuildinfo
 
+# Python / uv / test / lint artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
 # Logs, uploads, and OS/editor files
 logs/
 *.log

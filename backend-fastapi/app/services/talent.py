@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
-from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from app.models.h1_org import HrPositions
 from app.models.h2_employees import HrEmployees
 from app.models.h3_talent import (
@@ -168,7 +168,7 @@ async def decide_requisition_step(
     step.decision = payload.decision
     step.reason = payload.reason
     step.approver_user_id = caller.user_id
-    step.decided_at = datetime.now(timezone.utc)
+    step.decided_at = datetime.now(UTC)
 
     if payload.decision == "REJECTED":
         req.requisition_status = "CANCELLED"

@@ -2,12 +2,12 @@
 
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+import app.models  # noqa: F401 - register all 78+2 models on Base.metadata
+from alembic import context
 from app.core.config import get_settings
 from app.db.base import Base
-import app.models  # noqa: F401 - register all 78+2 models on Base.metadata
 
 config = context.config
 if config.config_file_name is not None:
@@ -23,9 +23,7 @@ def include_object(object_, name, type_, reflected, compare_to):
     """Exclude PostGIS spatial_ref_sys and partition child tables from autogenerate."""
     if type_ == "table" and name in {"spatial_ref_sys", "geography_columns", "geometry_columns"}:
         return False
-    if type_ == "table" and name.startswith("hr_policy_decisions_20"):
-        return False
-    return True
+    return not (type_ == "table" and name.startswith("hr_policy_decisions_20"))
 
 
 def run_migrations_offline() -> None:

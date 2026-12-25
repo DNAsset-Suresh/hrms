@@ -1,0 +1,125 @@
+"""Typed Ports (Protocol interfaces) & immutable DTOs for HRMS external integrations."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+from uuid import UUID
+
+
+@dataclass(frozen=True)
+class ConnectorReceipt:
+    """Standard acknowledgement returned by mock or live peer adapters."""
+
+    accepted: bool
+    mode: Literal["mock", "live"]
+    target_system: str
+    reference_id: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class AccessRequestSubmission:
+    """Flow #24 payload sent from HRMS Lifecycle to Shared Core admin_access_requests."""
+
+    provisioning_request_id: UUID
+    user_id: UUID
+    request_type: Literal["JOINER", "MOVER", "LEAVER"]
+    requested_roles: tuple[str, ...]
+    sla_deadline_iso: str
+    correlation_id: str
+
+
+@dataclass(frozen=True)
+class PersonaDeltaPayload:
+    """Flow #5 CRMS persona grant/revoke delta emitted via Shared Catalogue."""
+
+    user_id: UUID
+    persona_code: str
+    grant_status: Literal["ACTIVE", "REVOKED"]
+    district_codes: tuple[str, ...]
+    correlation_id: str
+
+
+@dataclass(frozen=True)
+class ExpenseEmbedSession:
+    """H8 -> FMS F5 embedded expense portal (FMS-SCR-09) session reference."""
+
+    embed_url: str
+    target_screen: str
+    mode: Literal["mock", "live"]
+    company_id: UUID
+
+
+@dataclass(frozen=True)
+class NotificationMessage:
+    """Flow #23 reference-only notification payload to Sales Notification Service."""
+
+    recipient_user_id: UUID
+    template_code: str
+    reference_type: str
+    reference_id: str
+    metadata: dict[str, Any]
+    correlation_id: str
+
+
+class SharedCorePort(Protocol):
+    """Port for Shared Platform Core (Flows #24 and #26)."""
+
+    async def submit_access_request(self, req: AccessRequestSubmission) -> ConnectorReceipt: ...
+
+    async def create_document_grant(
+        self, document_id: UUID, actor_user_id: UUID, *, purpose: str
+    ) -> dict[str, str]: ...
+
+    async def write_audit_event(
+        self, *, actor_user_id: UUID, action: str, resource_type: str, resource_id: str, correlation_id: str
+    ) -> ConnectorReceipt: ...
+
+
+class CrmsPort(Protocol):
+    """Port for CRMS District & Field-Officer Integration (Flows #5 and #10)."""
+
+    async def publish_persona_delta(self, delta: PersonaDeltaPayload) -> ConnectorReceipt: ...
+
+    async def notify_officer_availability(
+        self, *, employee_id: UUID, availability_status: str, district_codes: tuple[str, ...], correlation_id: str
+    ) -> ConnectorReceipt: ...
+
+
+class FmsPort(Protocol):
+    """Port for BTP Finance Management System (Flows #19, #20, #21, and FMS-SCR-09)."""
+
+    async def notify_payroll_finalised(
+        self, *, payroll_run_id: UUID, company_id: UUID, correlation_id: str
+    ) -> ConnectorReceipt: ...
+
+    async def get_expense_embed_session(
+        self, *, user_id: UUID, company_id: UUID, branch_id: UUID | None
+    ) -> ExpenseEmbedSession: ...
+
+
+class SalesNotificationPort(Protocol):
+    """Port for Sales Platform Notification Service (Flow #23 — references only, zero PII/salary)."""
+
+    async def send_notification(self, message: NotificationMessage) -> ConnectorReceipt: ...
+
+
+class EventBusPort(Protocol):
+    """Port for publishing sanitized outbox events to hrms.* Service Bus topics."""
+
+    async def publish_event(
+        self, *, topic: str, event_type: str, payload: dict[str, Any], correlation_id: str
+    ) -> ConnectorReceipt: ...
+
+
+@dataclass(frozen=True)
+class ConnectorBundle:
+    """Active adapter bundle resolved from Settings.integration_mode."""
+
+    mode: Literal["mock", "live"]
+    shared_core: SharedCorePort
+    crms: CrmsPort
+    fms: FmsPort
+    sales_notify: SalesNotificationPort
+    event_bus: EventBusPort

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from uuid import UUID
 
 from sqlalchemy import select
@@ -637,7 +637,7 @@ async def publish_board_document(
         document_id=payload.document_id,
         title=payload.title,
         sensitivity_class="BOARD",
-        published_at=payload.published_at or datetime.now(timezone.utc),
+        published_at=payload.published_at or datetime.now(UTC),
         created_by_user_id=caller.user_id,
     )
     session.add(doc)

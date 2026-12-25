@@ -145,7 +145,7 @@ class GradeCreate(BaseModel):
     currency_code: str = Field(default="INR", min_length=3, max_length=3)
 
     @model_validator(mode="after")
-    def validate_band_range(self) -> "GradeCreate":
+    def validate_band_range(self) -> GradeCreate:
         if self.band_min is not None and self.band_max is not None and self.band_max < self.band_min:
             raise ValueError("band_max must be greater than or equal to band_min.")
         return self
@@ -199,7 +199,7 @@ class ReportingLineCreate(BaseModel):
     replace_existing_solid: bool = False
 
     @model_validator(mode="after")
-    def validate_line_rules(self) -> "ReportingLineCreate":
+    def validate_line_rules(self) -> ReportingLineCreate:
         if self.employee_id == self.manager_employee_id:
             raise ValueError("An employee cannot report to themselves.")
         if self.line_type == "DOTTED" and self.purpose_code is None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
 
 from app.core.auth import CallerIdentity
@@ -15,7 +15,7 @@ from app.pdp.engine import ResourceContext
 from app.services import payroll as payroll_service
 
 
-def register_payroll_mcp_tools(mcp: FastMCP) -> None:
+def register_payroll_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H7 payroll tools on the FastMCP server."""
 
     @mcp.tool()

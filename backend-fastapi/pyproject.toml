@@ -15,18 +15,18 @@ dependencies = [
   "psycopg[binary]>=3.2.0",
   "geoalchemy2>=0.15.2",
   "alembic>=1.14.0",
-  "pydantic>=2.10.0",
+  "pydantic[email]>=2.10.0",
   "pydantic-settings>=2.6.0",
   "cryptography>=44.0.0",
   "pyjwt[crypto]>=2.10.0",
-  "mcp>=1.2.0",
+  "mcp>=2.0.0",
+  "httpx>=0.28.0",
 ]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.3.0",
   "pytest-asyncio>=0.24.0",
-  "httpx>=0.28.0",
   "ruff>=0.8.0",
   "mypy>=1.13.0",
 ]
@@ -37,8 +37,12 @@ include = ["app*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 110
 target-version = "py311"
+
+[tool.ruff.lint]
+ignore = ["B008"]

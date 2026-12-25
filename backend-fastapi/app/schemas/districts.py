@@ -84,7 +84,7 @@ class FranchiseAgreementCreate(BaseModel):
     status: AgreementStatus = "DRAFT"
 
     @model_validator(mode="after")
-    def validate_dates_and_active(self) -> "FranchiseAgreementCreate":
+    def validate_dates_and_active(self) -> FranchiseAgreementCreate:
         if self.valid_to is not None and self.valid_to < self.valid_from:
             raise ValueError("valid_to must be on or after valid_from.")
         if self.status == "ACTIVE" and self.agreement_document_id is None:
@@ -161,7 +161,7 @@ class PersonaGrantCreate(BaseModel):
     caller_department_code: str | None = Field(default=None, max_length=40)
 
     @model_validator(mode="after")
-    def require_subject(self) -> "PersonaGrantCreate":
+    def require_subject(self) -> PersonaGrantCreate:
         if self.employee_id is None and self.board_member_id is None:
             raise ValueError("Specify either employee_id or board_member_id.")
         return self

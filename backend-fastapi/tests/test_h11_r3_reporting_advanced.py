@@ -19,9 +19,9 @@ COMPANY_ID = uuid4()
 
 def test_combined_filter_rollup_suppresses_cells_below_5() -> None:
     rows = [
-        SimpleNamespace(metric_code="HEADCOUNT", group_size=2, metric_value=Decimal("2")),
-        SimpleNamespace(metric_code="HEADCOUNT", group_size=2, metric_value=Decimal("2")),
-        SimpleNamespace(metric_code="VACANCIES", group_size=6, metric_value=Decimal("3")),
+        SimpleNamespace(metric_code="HEADCOUNT", group_size=2, metric_value=Decimal(2)),
+        SimpleNamespace(metric_code="HEADCOUNT", group_size=2, metric_value=Decimal(2)),
+        SimpleNamespace(metric_code="VACANCIES", group_size=6, metric_value=Decimal(3)),
     ]
 
     summaries, suppressed_count = aggregate_executive_metrics(rows)
@@ -33,7 +33,7 @@ def test_combined_filter_rollup_suppresses_cells_below_5() -> None:
     assert by_code["HEADCOUNT"].total_group_size == 4
 
     assert by_code["VACANCIES"].suppressed is False
-    assert by_code["VACANCIES"].total_value == Decimal("3")
+    assert by_code["VACANCIES"].total_value == Decimal(3)
 
 
 def test_board_granular_dimension_and_cto_finance_metrics_denied() -> None:

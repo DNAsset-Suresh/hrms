@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -596,7 +596,7 @@ async def grant_crms_persona(
         caller_department_code=payload.caller_department_code,
     )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if payload.board_member_id is not None and payload.employee_id is None:
         # HR-FR-062 [To confirm]: non-employee Board directors link via hr_board_members without employee payroll row.
         bm = (
@@ -684,7 +684,7 @@ async def revoke_crms_persona(
     if grant.revoked_at is not None:
         raise ConflictError("Access grant is already revoked.")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     grant.revoked_at = now
     enqueue_outbox_event(
         session,

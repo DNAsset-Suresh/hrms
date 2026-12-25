@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends
@@ -12,9 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from app.db.session import get_db
-from app.models.h10_governance import HrAccessRecertifications
 from app.models.h2_employees import HrEmployees
 from app.models.h4_lifecycle import HrAccessProvisioningRequests
+from app.models.h10_governance import HrAccessRecertifications
 from app.pdp.catalogue import ROLE_POLICIES, SENSITIVITY_CLASSES
 from app.pdp.dependencies import require_pdp
 from app.pdp.engine import PdpDecisionResult, ResourceContext, evaluate_policy, record_policy_decision
@@ -183,7 +183,7 @@ async def decide_recertification(
     if rec.subject_employee_id == caller.employee_id:
         raise ForbiddenError("Segregation of duties: reviewer cannot certify own access.", code="SOD_VIOLATION")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     rec.decision = payload.decision
     rec.decided_at = now
     rec.reviewer_user_id = caller.user_id

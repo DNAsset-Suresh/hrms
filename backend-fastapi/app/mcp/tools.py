@@ -7,10 +7,17 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
 
 from app.core.auth import CallerIdentity
+from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
+from app.mcp.tools_h12 import register_h12_mcp_tools
+from app.mcp.tools_lifecycle import register_lifecycle_mcp_tools
+from app.mcp.tools_payroll import register_payroll_mcp_tools
+from app.mcp.tools_performance import register_performance_mcp_tools
+from app.mcp.tools_reporting import register_reporting_mcp_tools
+from app.mcp.tools_talent import register_talent_mcp_tools
 from app.models.h5_attendance import HrAttendanceExceptions
 from app.pdp.catalogue import SENSITIVITY_CLASSES
 from app.pdp.engine import ResourceContext, evaluate_policy
@@ -21,16 +28,9 @@ from app.services import employees as emp_service
 from app.services import leave as leave_service
 from app.services import org as org_service
 from app.services import payroll as payroll_service
-from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
-from app.mcp.tools_h12 import register_h12_mcp_tools
-from app.mcp.tools_lifecycle import register_lifecycle_mcp_tools
-from app.mcp.tools_payroll import register_payroll_mcp_tools
-from app.mcp.tools_performance import register_performance_mcp_tools
-from app.mcp.tools_reporting import register_reporting_mcp_tools
-from app.mcp.tools_talent import register_talent_mcp_tools
 
 
-def register_hrms_mcp_tools(mcp: FastMCP) -> None:
+def register_hrms_mcp_tools(mcp: MCPServer) -> None:
     """Register all PDP-enforced HRMS tools and resources on the FastMCP instance."""
     register_talent_mcp_tools(mcp)
     register_h12_mcp_tools(mcp)

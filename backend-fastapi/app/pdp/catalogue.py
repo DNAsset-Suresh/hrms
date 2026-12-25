@@ -86,7 +86,21 @@ _SELF_PERMISSIONS = frozenset({
     "review.self",
 })
 
-_NON_MEDICAL_STANDARD = frozenset({"PUBLIC_DIRECTORY", "INTERNAL", "CONFIDENTIAL"})
+_INTERNAL_CLASSES: frozenset[SensitivityClass] = frozenset({"PUBLIC_DIRECTORY", "INTERNAL"})
+_NON_MEDICAL_STANDARD: frozenset[SensitivityClass] = frozenset({"PUBLIC_DIRECTORY", "INTERNAL", "CONFIDENTIAL"})
+_HR_MEDICAL_CLASSES: frozenset[SensitivityClass] = frozenset({
+    "PUBLIC_DIRECTORY",
+    "INTERNAL",
+    "CONFIDENTIAL",
+    "RESTRICTED_MEDICAL",
+})
+_SELF_ALL_CLASSES: frozenset[SensitivityClass] = frozenset({
+    "PUBLIC_DIRECTORY",
+    "INTERNAL",
+    "CONFIDENTIAL",
+    "RESTRICTED_MEDICAL",
+    "RESTRICTED_PAYROLL",
+})
 
 ROLE_POLICIES: dict[str, RolePolicy] = {
     "BOARD_CHAIRPERSON": RolePolicy(
@@ -147,7 +161,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         role_code="CMO",
         permissions=frozenset({"employee.directory.view", "team.view"}),
         scope="DEPARTMENT_SUBTREE",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL"}),
+        allowed_classes=_INTERNAL_CLASSES,
         denied_classes=frozenset({"RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"}),
     ),
     "COO": RolePolicy(
@@ -167,7 +181,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         role_code="OVERALL_ADMIN",
         permissions=frozenset({"org.configure", "user.administer", "role.mapping.manage", "policy.test.run"}),
         scope="CONFIG_ONLY",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL"}),
+        allowed_classes=_INTERNAL_CLASSES,
         denied_classes=frozenset({"CONFIDENTIAL", "RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL", "RESTRICTED_LEGAL"}),
     ),
     "FINANCIAL_ADMIN": RolePolicy(
@@ -203,7 +217,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
             "policy.test.run",
         }),
         scope="COMPANY",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL", "CONFIDENTIAL", "RESTRICTED_MEDICAL"}),
+        allowed_classes=_HR_MEDICAL_CLASSES,
         denied_classes=frozenset({"RESTRICTED_PAYROLL"}),
     ),
     "LEGAL_ADMIN": RolePolicy(
@@ -247,14 +261,14 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         role_code="TEAM_LEAD",
         permissions=frozenset({"team.view", "attendance.exception.review", "leave.recommend"}),
         scope="TEAM",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL"}),
+        allowed_classes=_INTERNAL_CLASSES,
         denied_classes=frozenset({"RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"}),
     ),
     "BRANCH_SUPERVISOR": RolePolicy(
         role_code="BRANCH_SUPERVISOR",
         permissions=frozenset({"team.view", "attendance.exception.review", "leave.recommend"}),
         scope="TEAM",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL"}),
+        allowed_classes=_INTERNAL_CLASSES,
         denied_classes=frozenset({"RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"}),
     ),
     "BRANCH_MANAGER": RolePolicy(
@@ -280,7 +294,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
             "review.self",
         }),
         scope="BRANCH",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL"}),
+        allowed_classes=_INTERNAL_CLASSES,
         denied_classes=frozenset({"RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"}),
     ),
     "ASSOCIATE_LEGAL_OFFICER": RolePolicy(
@@ -294,20 +308,20 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         role_code="SITE_INSPECTION_OFFICER",
         permissions=frozenset({"self.view", "attendance.self", "leave.self", "review.self"}),
         scope="SELF",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL", "CONFIDENTIAL"}),
+        allowed_classes=_NON_MEDICAL_STANDARD,
         denied_classes=frozenset({"RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"}),
     ),
     "EMPLOYEE": RolePolicy(
         role_code="EMPLOYEE",
         permissions=_SELF_PERMISSIONS,
         scope="SELF",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL", "CONFIDENTIAL", "RESTRICTED_MEDICAL", "RESTRICTED_PAYROLL"}),
+        allowed_classes=_SELF_ALL_CLASSES,
     ),
     "DEPARTMENT_EMPLOYEE": RolePolicy(
         role_code="DEPARTMENT_EMPLOYEE",
         permissions=_SELF_PERMISSIONS,
         scope="SELF",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL", "CONFIDENTIAL", "RESTRICTED_MEDICAL", "RESTRICTED_PAYROLL"}),
+        allowed_classes=_SELF_ALL_CLASSES,
     ),
     "BRANCH_DEPT_MANAGER": RolePolicy(
         role_code="BRANCH_DEPT_MANAGER",
@@ -327,7 +341,7 @@ ROLE_POLICIES: dict[str, RolePolicy] = {
         role_code="BRANCH_TEAM_LEAD",
         permissions=frozenset({"team.view", "attendance.exception.review", "leave.recommend"}),
         scope="TEAM",
-        allowed_classes=frozenset({"PUBLIC_DIRECTORY", "INTERNAL"}),
+        allowed_classes=_INTERNAL_CLASSES,
         denied_classes=frozenset({"RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"}),
     ),
 }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -73,13 +73,25 @@ def _deny(reason_code: PdpReasonCode, detail: str) -> PdpDecisionResult:
         decision="DENY",
         reason_code=reason_code,
         detail=detail,
-        decided_at=datetime.now(timezone.utc),
+        decided_at=datetime.now(UTC),
     )
 
 
-def _matches_abac_scope(policy: RolePolicy, caller: CallerIdentity, resource: ResourceContext) -> bool:
+def _matches_abac_scope(
+    policy: RolePolicy,
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    action: str = "",
+) -> bool:
     if resource.company_id != caller.company_id:
         return False
+
+    if (
+        (action.endswith(".self") or action == "self.update")
+        and caller.employee_id is not None
+        and resource.owner_employee_id == caller.employee_id
+    ):
+        return True
 
     scope = policy.scope
     if scope == "COMPANY":
@@ -157,7 +169,7 @@ def evaluate_policy(
             return _deny("MISSING_PERMISSION", f"No assigned role grants permission '{action}'.")
 
         # Step 4: ABAC scope attributes match
-        in_scope = [p for p in permitting if _matches_abac_scope(p, caller, resource)]
+        in_scope = [p for p in permitting if _matches_abac_scope(p, caller, resource, action)]
         if not in_scope:
             return _deny("OUT_OF_SCOPE", f"Resource is outside caller ABAC scope for '{action}'.")
 
@@ -186,7 +198,7 @@ def evaluate_policy(
             decision="ALLOW",
             reason_code="ALLOWED",
             detail="Authorised by RBAC + ABAC policy.",
-            decided_at=datetime.now(timezone.utc),
+            decided_at=datetime.now(UTC),
             matched_roles=tuple(p.role_code for p in class_allowed),
         )
     except Exception:
@@ -227,7 +239,7 @@ async def record_policy_decision(
     if (
         result.decision == "ALLOW"
         and channel != "TEST"
-        and resource.sensitivity_class.startswith("RESTRICTED_")
+        and (resource.sensitivity_class.startswith("RESTRICTED_") or action == "hr.statutory.unmask")
         and resource.owner_employee_id is not None
         and resource.resource_id is not None
     ):

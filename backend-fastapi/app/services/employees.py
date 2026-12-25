@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -367,7 +366,7 @@ async def unmask_statutory_id(
         emp=emp,
         assignment=assignment,
         action="hr.statutory.unmask",
-        sensitivity_class="RESTRICTED_PAYROLL",
+        sensitivity_class="CONFIDENTIAL",
         resource_type="STATUTORY_ID",
         resource_id=row.statutory_id_row,
         purpose=purpose,

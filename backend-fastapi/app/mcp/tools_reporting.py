@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
 from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
@@ -14,7 +14,7 @@ from app.schemas.reporting import ExecutiveSummaryRequest, MetricCode, Reporting
 from app.services import reporting as reporting_service
 
 
-def register_reporting_mcp_tools(mcp: FastMCP) -> None:
+def register_reporting_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-gated HR reporting MCP tools enforcing group_size >= 5."""
 
     @mcp.tool()

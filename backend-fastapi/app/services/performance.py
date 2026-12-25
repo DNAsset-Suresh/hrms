@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -82,15 +82,18 @@ async def create_kpi(
     session: AsyncSession, caller: CallerIdentity, payload: KpiCreate
 ) -> HrKpis:
     """Publish a KPI definition within COO company scope or Dept Head subtree scope."""
-    if "COO" not in caller.roles and "DEPARTMENT_HEAD" in caller.roles:
-        if (
+    if (
+        "COO" not in caller.roles
+        and "DEPARTMENT_HEAD" in caller.roles
+        and (
             payload.owner_department_id is None
             or payload.owner_department_id not in caller.department_subtree_ids
-        ):
-            raise ForbiddenError(
-                "Department Head can only create KPIs for owned department subtrees.",
-                code="OUT_OF_SCOPE",
-            )
+        )
+    ):
+        raise ForbiddenError(
+            "Department Head can only create KPIs for owned department subtrees.",
+            code="OUT_OF_SCOPE",
+        )
 
     kpi = HrKpis(
         company_id=caller.company_id,
@@ -219,7 +222,7 @@ async def acknowledge_sop(
     ack = HrSopAcknowledgements(
         sop_publication_id=sop_publication_id,
         employee_id=caller.employee_id,
-        acknowledged_at=datetime.now(timezone.utc),
+        acknowledged_at=datetime.now(UTC),
     )
     session.add(ack)
     await session.commit()

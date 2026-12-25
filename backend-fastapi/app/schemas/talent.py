@@ -32,7 +32,7 @@ class RequisitionCreate(BaseModel):
     hiring_manager_employee_id: UUID
 
     @model_validator(mode="after")
-    def check_position_or_designation(self) -> "RequisitionCreate":
+    def check_position_or_designation(self) -> RequisitionCreate:
         if self.position_id is None and self.proposed_designation_id is None:
             raise ValueError("Specify either position_id or proposed_designation_id.")
         return self
@@ -58,7 +58,7 @@ class ApprovalDecideRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=1000)
 
     @model_validator(mode="after")
-    def require_reason_on_reject(self) -> "ApprovalDecideRequest":
+    def require_reason_on_reject(self) -> ApprovalDecideRequest:
         if self.decision == "REJECTED" and not (self.reason and self.reason.strip()):
             raise ValueError("reason is required when rejecting an approval step.")
         return self
@@ -236,7 +236,7 @@ class ProbationDecisionRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
     @model_validator(mode="after")
-    def validate_extension_date(self) -> "ProbationDecisionRequest":
+    def validate_extension_date(self) -> ProbationDecisionRequest:
         if self.action == "PROBATION_EXTENSION" and self.new_probation_end_date is None:
             raise ValueError("new_probation_end_date is required for PROBATION_EXTENSION.")
         return self

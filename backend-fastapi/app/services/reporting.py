@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -12,13 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ForbiddenError
-from app.models.h1_org import HrPositions
-from app.models.h11_reporting import HrExportJobs, HrReportingProjection
+from app.models.h1_org import HrBranches, HrPositions
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h4_lifecycle import HrSeparations
 from app.models.h5_attendance import HrAttendanceExceptions
 from app.models.h6_leave import HrLeaveRequests
 from app.models.h7_payroll import HrPayrollPeriods, HrPayrollResults, HrPayrollRuns
+from app.models.h11_reporting import HrExportJobs, HrReportingProjection
 from app.models.outbox import HrInboxEvent
 from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
 from app.schemas.reporting import (
@@ -53,9 +53,11 @@ def filter_and_suppress_projections(
     suppressed_count = 0
 
     for row in rows:
-        if restrict_to_branches:
-            if row.branch_id is None or row.branch_id not in assigned_branch_ids:
-                continue
+        if (
+            restrict_to_branches
+            and (row.branch_id is None or row.branch_id not in assigned_branch_ids)
+        ):
+            continue
 
         if consolidated and row.group_size < MIN_CONSOLIDATED_GROUP_SIZE:
             suppressed_count += 1
@@ -211,7 +213,7 @@ async def create_export_job(
                 code="RESTRICTED_CLASS",
             )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     job = HrExportJobs(
         requested_by_user_id=caller.user_id,
         report_code=payload.report_code,
@@ -252,7 +254,7 @@ async def refresh_reporting_projections(
 ) -> ProjectionRefreshOut:
     """Materialise company & branch reporting slices across H1-H9 into hr_reporting_projection."""
     period_date = payload.as_of_date or payload.to_date
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     headcount_rows = (
         await session.execute(
@@ -302,9 +304,9 @@ async def refresh_reporting_projections(
     exception_count = (
         await session.execute(
             select(func.count(HrAttendanceExceptions.exception_id))
-            .join(HrEmployees, HrEmployees.employee_id == HrAttendanceExceptions.employee_id)
+            .join(HrBranches, HrBranches.branch_id == HrAttendanceExceptions.branch_id)
             .where(
-                HrEmployees.company_id == caller.company_id,
+                HrBranches.company_id == caller.company_id,
                 HrAttendanceExceptions.review_status == "OPEN",
             )
         )
@@ -442,7 +444,7 @@ async def expire_stale_export_jobs(
     session: AsyncSession, *, as_of: datetime | None = None
 ) -> int:
     """Transition expired export jobs to EXPIRED status per HR-FR-052 retention policy."""
-    now = as_of or datetime.now(timezone.utc)
+    now = as_of or datetime.now(UTC)
     stale_jobs = (
         await session.execute(
             select(HrExportJobs).where(
