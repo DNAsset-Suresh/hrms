@@ -6,6 +6,7 @@ import json
 from datetime import date
 from uuid import UUID
 
+from cryptography.exceptions import InvalidTag
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +23,7 @@ from app.schemas.employees import (
     ChangeRequestDecide,
     SelfContactCreate,
     SelfContactOut,
+    validate_joining_age,
 )
 from app.services.employee.directory import load_employee_and_primary_assignment
 
@@ -99,7 +101,7 @@ async def submit_change_request(
     return req
 
 
-# @nist si-10 "Validate decrypted JSON and date fields before updating employee master"
+# @nist si-10 "Validate decrypted JSON, name non-emptiness, and legal DOB before updating master"
 def _apply_approved_change_request(
     emp: HrEmployees, change_type: str, proposed_encrypted: bytes
 ) -> None:
@@ -108,15 +110,28 @@ def _apply_approved_change_request(
         if not isinstance(proposed, dict):
             raise TypeError("Change request payload must be a JSON object.")
         if change_type == "NAME":
-            if "first_name" in proposed:
-                emp.first_name = str(proposed["first_name"])[:100]
-            if "last_name" in proposed:
-                emp.last_name = str(proposed["last_name"])[:100]
-        elif change_type == "DOB" and "date_of_birth" in proposed:
-            parsed_dob = date.fromisoformat(str(proposed["date_of_birth"]))
+            _apply_name_change(emp, proposed)
+        elif change_type == "DOB":
+            parsed_dob = date.fromisoformat(str(proposed.get("date_of_birth", "")))
+            validate_joining_age(parsed_dob, emp.joining_date)
             emp.date_of_birth_encrypted = encrypt_field(parsed_dob.isoformat())
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+    except (InvalidTag, json.JSONDecodeError, TypeError, ValueError) as exc:
         raise ValidationAppError("Stored change request payload is malformed.") from exc
+
+
+def _apply_name_change(emp: HrEmployees, proposed: dict[str, object]) -> None:
+    has_first = "first_name" in proposed
+    has_last = "last_name" in proposed
+    if not has_first and not has_last:
+        raise ValueError("NAME change request must include first_name or last_name.")
+    if has_first:
+        first = str(proposed["first_name"]).strip()[:100]
+        if not first:
+            raise ValueError("first_name cannot be blank.")
+        emp.first_name = first
+    if has_last:
+        last = str(proposed["last_name"]).strip()[:100]
+        emp.last_name = last or None
 
 
 # @nist ac-6 "Enforce strict segregation of duties on self-service change request decisions"

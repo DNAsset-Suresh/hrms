@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from cryptography.exceptions import InvalidTag
+from fastapi import status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.crypto import decrypt_field, encrypt_field, mask_identifier, sha256_hash
-from app.core.errors import ConflictError, NotFoundError, ValidationAppError
+from app.core.errors import AppError, ConflictError, NotFoundError, ValidationAppError
 from app.models.h2_employees import (
     HrEmployeeBankAccounts,
     HrEmployeeDocuments,
@@ -19,6 +21,7 @@ from app.schemas.employees import (
     STATUTORY_PATTERNS,
     BankAccountCreate,
     EmployeeDocumentCreate,
+    StatutoryIdType,
     StatutoryIdUnmaskedOut,
     StatutoryIdUpsert,
 )
@@ -101,10 +104,11 @@ async def list_masked_statutory_ids(
     caller: CallerIdentity,
     employee_id: UUID,
     *,
+    id_type: StatutoryIdType | None = None,
     limit: int = 50,
     offset: int = 0,
 ) -> list[HrEmployeeStatutoryIds]:
-    """List masked statutory IDs for a company-scoped employee with bounded pagination."""
+    """List masked statutory IDs for a company-scoped employee with optional type filter."""
     emp, assignment = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id
     )
@@ -118,17 +122,28 @@ async def list_masked_statutory_ids(
         sensitivity_class="CONFIDENTIAL",
         resource_type="STATUTORY_ID_MASKED",
     )
-    rows = (
-        await session.execute(
-            select(HrEmployeeStatutoryIds)
-            .where(HrEmployeeStatutoryIds.employee_id == employee_id)
-            .order_by(HrEmployeeStatutoryIds.id_type.asc())
-            .limit(limit)
-            .offset(offset)
-        )
-    ).scalars().all()
+    stmt = (
+        select(HrEmployeeStatutoryIds)
+        .where(HrEmployeeStatutoryIds.employee_id == employee_id)
+        .order_by(HrEmployeeStatutoryIds.id_type.asc())
+    )
+    if id_type is not None:
+        stmt = stmt.where(HrEmployeeStatutoryIds.id_type == id_type)
+    rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
     await session.commit()
     return list(rows)
+
+
+# @nist si-11 "Prevent raw cryptographic failure details from leaking to API callers"
+def _decrypt_statutory_value(encrypted_blob: bytes) -> str:
+    try:
+        return decrypt_field(encrypted_blob)
+    except (InvalidTag, ValueError) as exc:
+        raise AppError(
+            "Stored statutory identifier could not be decrypted.",
+            code="DECRYPTION_FAILED",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        ) from exc
 
 
 # @nist ac-6 "Require MFA + explicit purpose audit to unmask statutory ID"
@@ -170,7 +185,7 @@ async def unmask_statutory_id(
         resource_id=row.statutory_id_row,
         purpose=purpose,
     )
-    plaintext = decrypt_field(row.value_encrypted)
+    plaintext = _decrypt_statutory_value(row.value_encrypted)
     await session.commit()
     return StatutoryIdUnmaskedOut(
         statutory_id_row=row.statutory_id_row,

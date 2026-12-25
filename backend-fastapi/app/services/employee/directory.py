@@ -11,10 +11,12 @@ from app.core.auth import CallerIdentity
 from app.core.crypto import encrypt_field
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
 from app.db.session import apply_rls_context
+from app.models.h1_org import HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.pdp.catalogue import SensitivityClass
 from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
 from app.schemas.employees import AssignmentCreate, EmployeeCreate, EmployeeOut
+from app.services.organisation.entities import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
 
@@ -171,6 +173,22 @@ def _build_employee_model(
     )
 
 
+async def _assert_assignment_refs_in_company(
+    session: AsyncSession, company_id: UUID, branch_id: UUID, designation_id: UUID
+) -> None:
+    await load_branch_in_company(session, branch_id, company_id)
+    designation = (
+        await session.execute(
+            select(HrDesignations.designation_id).where(
+                HrDesignations.designation_id == designation_id,
+                HrDesignations.company_id == company_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if designation is None:
+        raise NotFoundError("Designation")
+
+
 # @nist sc-13 "Encrypt date of birth at rest before persistence"
 async def create_employee(
     session: AsyncSession, caller: CallerIdentity, payload: EmployeeCreate
@@ -180,6 +198,9 @@ async def create_employee(
         raise ForbiddenError("Cannot create an employee in another company.")
 
     normalized_emp_no = payload.employee_number.strip().upper()
+    await _assert_assignment_refs_in_company(
+        session, payload.company_id, payload.branch_id, payload.designation_id
+    )
     await _assert_unique_employee_identity(session, payload, normalized_emp_no)
     emp = _build_employee_model(caller, payload, normalized_emp_no)
     session.add(emp)
@@ -243,6 +264,9 @@ async def create_assignment(
     """Add an effective-dated assignment, locking and closing prior primary when replaced."""
     emp, current_primary = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id, for_update=True
+    )
+    await _assert_assignment_refs_in_company(
+        session, caller.company_id, payload.branch_id, payload.designation_id
     )
     if payload.is_primary and current_primary is not None:
         if payload.valid_from < current_primary.valid_from:

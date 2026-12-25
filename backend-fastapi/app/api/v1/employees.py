@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Path, Query, status
+from fastapi import APIRouter, Depends, Header, Path, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -23,6 +23,7 @@ from app.schemas.employees import (
     EmployeeDocumentOut,
     EmployeeOut,
     StatutoryIdMaskedOut,
+    StatutoryIdType,
     StatutoryIdUnmaskedOut,
     StatutoryIdUnmaskRequest,
     StatutoryIdUpsert,
@@ -35,13 +36,16 @@ router = APIRouter(prefix="/employees", tags=["employees"])
 @router.post("", response_model=EmployeeOut, status_code=status.HTTP_201_CREATED)
 async def create_employee_route(
     payload: EmployeeCreate,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_pdp("employee.lifecycle.manage", resource_type="EMPLOYEE", sensitivity_class="CONFIDENTIAL")
     ),
 ) -> EmployeeOut:
-    return await emp_service.create_employee(session, caller, payload)
+    created = await emp_service.create_employee(session, caller, payload)
+    response.headers["Location"] = f"/api/v1/employees/{created.employee_id}"
+    return created
 
 
 @router.get("/{employee_id}", response_model=EmployeeOut)
@@ -82,13 +86,14 @@ async def upsert_statutory_id_route(
 @router.get("/{employee_id}/statutory-ids", response_model=list[StatutoryIdMaskedOut])
 async def list_statutory_ids_route(
     employee_id: UUID,
+    id_type: StatutoryIdType | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
 ) -> list[StatutoryIdMaskedOut]:
     return await emp_service.list_masked_statutory_ids(
-        session, caller, employee_id, limit=limit, offset=offset
+        session, caller, employee_id, id_type=id_type, limit=limit, offset=offset
     )  # type: ignore[return-value]
 
 
@@ -135,7 +140,7 @@ async def read_employee_document_route(
     employee_document_id: UUID,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
-    x_access_purpose: str | None = Header(default=None, alias="X-Access-Purpose"),
+    x_access_purpose: str | None = Header(default=None, alias="X-Access-Purpose", max_length=500),
 ) -> EmployeeDocumentOut:
     return await emp_service.read_employee_document(  # type: ignore[return-value]
         session, caller, employee_id, employee_document_id, x_access_purpose

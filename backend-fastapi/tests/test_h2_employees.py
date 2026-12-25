@@ -14,18 +14,27 @@ from pydantic import ValidationError as PydanticValidationError
 from app.api.v1.employees import router as employees_router
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.core.crypto import encrypt_field
-from app.core.errors import ForbiddenError, NotFoundError, ValidationAppError, register_exception_handlers
+from app.core.errors import (
+    AppError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationAppError,
+    register_exception_handlers,
+)
 from app.db.session import get_db
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.employees import (
+    AssignmentCreate,
     BankAccountCreate,
     ChangeRequestDecide,
     EmployeeCreate,
     EmployeeDocumentCreate,
+    EmployeeOut,
     StatutoryIdUpsert,
 )
 from app.services.employee import (
     add_bank_account,
+    create_assignment,
     create_employee,
     decide_change_request,
     enforce_emergency_contact_limit,
@@ -196,6 +205,7 @@ def test_decide_change_request_enforces_sod_and_rejects_corrupt_dob_payload() ->
     emp_obj = MagicMock()
     emp_obj.employee_id = emp_id
     emp_obj.user_id = requester_user_id
+    emp_obj.joining_date = date(2027, 1, 1)
 
     def _mock_session() -> MagicMock:
         session = MagicMock()
@@ -205,7 +215,7 @@ def test_decide_change_request_enforces_sod_and_rejects_corrupt_dob_payload() ->
         r2.scalar_one_or_none.return_value = emp_obj
         r3 = MagicMock()
         r3.scalar_one_or_none.return_value = None
-        session.execute = AsyncMock(side_effect=[r1, r2, r3])
+        session.execute = AsyncMock(side_effect=[r1, r2, r3, MagicMock(), MagicMock()])
         return session
 
     same_user = CallerIdentity(user_id=requester_user_id, company_id=COMPANY_ID, roles=("HR_ADMIN",))
@@ -248,5 +258,125 @@ def test_statutory_list_route_rejects_excessive_pagination_limit() -> None:
 
     bad_limit = client.get(f"/api/v1/employees/{uuid4()}/statutory-ids?limit=201")
     bad_offset = client.get(f"/api/v1/employees/{uuid4()}/statutory-ids?offset=-1")
+    bad_type = client.get(f"/api/v1/employees/{uuid4()}/statutory-ids?id_type=UNKNOWN")
     assert bad_limit.status_code == 422
     assert bad_offset.status_code == 422
+    assert bad_type.status_code == 422
+
+
+def test_unmask_corrupt_ciphertext_and_invalid_change_requests_return_app_errors() -> None:
+    hr_mfa = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",), mfa_verified=True)
+    emp_id = uuid4()
+    stat_row = MagicMock()
+    stat_row.statutory_id_row = uuid4()
+    stat_row.value_encrypted = b"short"
+    emp_obj = MagicMock()
+    emp_obj.employee_id = emp_id
+    emp_obj.company_id = COMPANY_ID
+    emp_obj.joining_date = date(2027, 1, 1)
+
+    session = MagicMock()
+    r1, r2, r3 = MagicMock(), MagicMock(), MagicMock()
+    r1.scalar_one_or_none.return_value = emp_obj
+    r2.scalar_one_or_none.return_value = None
+    r3.scalar_one_or_none.return_value = stat_row
+    session.execute = AsyncMock(side_effect=[r1, r2, r3, MagicMock(), MagicMock()])
+    session.add = MagicMock()
+    session.commit = AsyncMock()
+
+    with pytest.raises(AppError) as exc_info:
+        asyncio.run(unmask_statutory_id(session, hr_mfa, emp_id, "PAN", "Tax filing"))
+    assert exc_info.value.code == "DECRYPTION_FAILED"
+    assert exc_info.value.status_code == 500
+
+    blank_req = MagicMock()
+    blank_req.employee_id = emp_id
+    blank_req.change_type = "NAME"
+    blank_req.request_status = "PENDING"
+    blank_req.created_by_user_id = uuid4()
+    blank_req.proposed_values_encrypted = encrypt_field(json.dumps({"first_name": "   "}))
+    emp_obj.user_id = uuid4()
+
+    req_session = MagicMock()
+    rr1, rr2, rr3 = MagicMock(), MagicMock(), MagicMock()
+    rr1.scalar_one_or_none.return_value = blank_req
+    rr2.scalar_one_or_none.return_value = emp_obj
+    rr3.scalar_one_or_none.return_value = None
+    req_session.execute = AsyncMock(side_effect=[rr1, rr2, rr3])
+    with pytest.raises(ValidationAppError, match="malformed"):
+        asyncio.run(decide_change_request(req_session, hr_mfa, uuid4(), ChangeRequestDecide(decision="APPROVED")))
+
+
+def test_create_assignment_rejects_cross_company_branch_and_create_sets_location(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",), mfa_verified=True)
+    emp_obj = MagicMock()
+    emp_obj.employee_id = uuid4()
+    session = MagicMock()
+    r1, r2, r3 = MagicMock(), MagicMock(), MagicMock()
+    r1.scalar_one_or_none.return_value = emp_obj
+    r2.scalar_one_or_none.return_value = None
+    r3.scalar_one_or_none.return_value = None
+    session.execute = AsyncMock(side_effect=[r1, r2, r3, MagicMock(), MagicMock()])
+
+    with pytest.raises(NotFoundError, match="Branch"):
+        asyncio.run(
+            create_assignment(
+                session,
+                caller,
+                emp_obj.employee_id,
+                AssignmentCreate(branch_id=BRANCH_B, designation_id=uuid4(), valid_from=date(2027, 2, 1)),
+            )
+        )
+
+    created_id = uuid4()
+
+    async def _fake_create(*_args: object, **_kwargs: object) -> EmployeeOut:
+        return EmployeeOut(
+            employee_id=created_id,
+            company_id=COMPANY_ID,
+            employee_number="BTP-E-010",
+            user_id=None,
+            first_name="Asha",
+            last_name="R",
+            preferred_name=None,
+            gender=None,
+            work_email=None,
+            employment_type="PERMANENT",
+            joining_date=date(2027, 2, 1),
+            probation_end_date=None,
+            confirmation_date=None,
+            employee_status="ACTIVE",
+            separation_date=None,
+            sensitivity_class="CONFIDENTIAL",
+            branch_id=BRANCH_A,
+        )
+
+    monkeypatch.setattr("app.api.v1.employees.emp_service.create_employee", _fake_create)
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(employees_router, prefix="/api/v1")
+    fake_session = MagicMock()
+    fake_session.execute = AsyncMock()
+    fake_session.add = MagicMock()
+    fake_session.commit = AsyncMock()
+
+    async def _override_db():
+        yield fake_session
+
+    app.dependency_overrides[get_caller_identity] = lambda: caller
+    app.dependency_overrides[get_db] = _override_db
+    resp = TestClient(app).post(
+        "/api/v1/employees",
+        json={
+            "company_id": str(COMPANY_ID),
+            "employee_number": "BTP-E-010",
+            "first_name": "Asha",
+            "joining_date": "2027-02-01",
+            "branch_id": str(BRANCH_A),
+            "designation_id": str(uuid4()),
+        },
+    )
+    assert resp.status_code == 201
+    assert resp.headers["Location"] == f"/api/v1/employees/{created_id}"
