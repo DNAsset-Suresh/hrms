@@ -1,5 +1,6 @@
 """Tests for Module H11 (Reporting Projections, group_size >= 5 Suppression & Exports)."""
 
+import asyncio
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -15,8 +16,12 @@ from app.api.v1.reports import router as reports_router
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.core.errors import ForbiddenError, register_exception_handlers
 from app.db.session import get_db
-from app.schemas.reporting import ExportJobCreate, ReportingQueryRequest
-from app.services.reporting import assert_metric_allowed, filter_and_suppress_projections
+from app.schemas.reporting import ExportJobCreate, ProjectionRefreshRequest, ReportingQueryRequest
+from app.services.reporting import (
+    assert_metric_allowed,
+    filter_and_suppress_projections,
+    refresh_reporting_projections,
+)
 
 COMPANY_ID = uuid4()
 BRANCH_A = uuid4()
@@ -172,3 +177,51 @@ def test_reports_exports_route_enforces_pagination_and_sets_location(
     )
     assert created.status_code == 201
     assert created.headers["Location"] == f"/api/v1/reports/exports/{job_id}"
+
+
+def test_refresh_reporting_projections_is_idempotent_and_filters_company_expenses() -> None:
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    other_company = uuid4()
+
+    branch_res = MagicMock()
+    branch_res.all.return_value = [(BRANCH_A, 10)]
+    count_res = MagicMock()
+    count_res.scalar_one.return_value = 2
+    dec_res = MagicMock()
+    dec_res.scalar_one.return_value = Decimal("100.00")
+    inbox_res = MagicMock()
+    inbox_scalars = MagicMock()
+    inbox_scalars.all.return_value = [
+        SimpleNamespace(payload={"company_id": str(COMPANY_ID), "approved_amount": "250.00"}),
+        SimpleNamespace(payload={"company_id": str(other_company), "approved_amount": "9999.00"}),
+    ]
+    inbox_res.scalars.return_value = inbox_scalars
+
+    session = MagicMock()
+    session.execute = AsyncMock(
+        side_effect=[
+            branch_res,
+            count_res,
+            count_res,
+            count_res,
+            count_res,
+            dec_res,
+            dec_res,
+            inbox_res,
+            MagicMock(),
+        ]
+    )
+    session.add = MagicMock()
+    session.commit = AsyncMock()
+
+    out = asyncio.run(
+        refresh_reporting_projections(
+            session,
+            caller,
+            ProjectionRefreshRequest(from_date=date(2027, 1, 1), to_date=date(2027, 1, 31)),
+        )
+    )
+    assert out.rows_written == 8
+    added_rows = [call.args[0] for call in session.add.call_args_list]
+    expense_row = next(r for r in added_rows if r.metric_code == "EXPENSE_TOTAL")
+    assert expense_row.metric_value == Decimal("250.00")

@@ -24,6 +24,12 @@ class KpiCreate(BaseModel):
     valid_from: date
     valid_until: date | None = None
 
+    @model_validator(mode="after")
+    def _validate_dates(self) -> KpiCreate:
+        if self.valid_until is not None and self.valid_until < self.valid_from:
+            raise ValueError("valid_until cannot precede valid_from.")
+        return self
+
 
 class KpiOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)

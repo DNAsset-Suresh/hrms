@@ -1,6 +1,7 @@
 """Tests for Module H9 — KPIs, SOP Publications, 100%-Weight Goals & Dual-Reporting Reviews."""
 
 import asyncio
+from datetime import date
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -8,19 +9,35 @@ from uuid import uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError as PydanticValidationError
 
 from app.api.v1.governance import router as governance_router
 from app.api.v1.performance import router as performance_router
 from app.core.auth import CallerIdentity, get_caller_identity
-from app.core.errors import ConflictError, ForbiddenError, ValidationAppError, register_exception_handlers
+from app.core.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationAppError,
+    register_exception_handlers,
+)
 from app.db.session import get_db
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.governance import RecertificationDecisionRequest
-from app.schemas.performance import GoalItemInput, ReviewCycleInitRequest, ReviewSubmitRequest
+from app.schemas.performance import (
+    GoalItemInput,
+    KpiCreate,
+    ReviewCycleInitRequest,
+    ReviewSubmitRequest,
+    SopAudience,
+    SopPublicationCreate,
+)
 from app.services.governance import decide_recertification
 from app.services.performance import (
+    acknowledge_sop,
     build_review_participants,
     initiate_review_cycle,
+    publish_sop,
     submit_review,
     validate_goal_weights,
 )
@@ -182,3 +199,40 @@ def test_performance_list_routes_enforce_pagination_bounds() -> None:
     assert client.get("/api/v1/performance/sops/pending?offset=-1").status_code == 422
     assert client.get("/api/v1/performance/reviews?limit=0").status_code == 422
     assert client.get("/api/v1/governance/roles").status_code == 200
+
+
+def test_kpi_recert_and_sop_company_and_validation_guards() -> None:
+    with pytest.raises(PydanticValidationError, match="valid_until"):
+        KpiCreate(
+            kpi_code="SLA",
+            kpi_name="SLA Adherence",
+            unit="PERCENT",
+            target_value=Decimal("95.0000"),
+            valid_from=date(2027, 6, 1),
+            valid_until=date(2027, 1, 1),
+        )
+
+    with pytest.raises(PydanticValidationError, match="revoking access"):
+        RecertificationDecisionRequest(decision="REVOKE", reason="  ")
+
+    coo = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("COO",))
+    no_emp_res = MagicMock()
+    no_emp_res.scalar_one_or_none.return_value = None
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=no_emp_res)
+
+    with pytest.raises(NotFoundError, match="Branch"):
+        asyncio.run(
+            publish_sop(
+                session,
+                coo,
+                SopPublicationCreate(
+                    document_id=uuid4(),
+                    title="Safety SOP",
+                    audience=SopAudience(branch_ids=[uuid4()]),
+                ),
+            )
+        )
+
+    with pytest.raises(ForbiddenError, match="Employee profile required"):
+        asyncio.run(acknowledge_sop(session, coo, uuid4()))

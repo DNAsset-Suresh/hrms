@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.pdp.catalogue import SensitivityClass
 from app.pdp.engine import PdpChannel, PdpReasonCode, PdpVerdict
@@ -75,6 +75,12 @@ class RecertificationDecisionRequest(BaseModel):
 
     decision: Literal["KEEP", "REVOKE"]
     reason: str | None = Field(default=None, min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def require_reason_on_revoke(self) -> RecertificationDecisionRequest:
+        if self.decision == "REVOKE" and not (self.reason and self.reason.strip()):
+            raise ValueError("reason is required when revoking access.")
+        return self
 
 
 class RecertificationDecisionResponse(BaseModel):

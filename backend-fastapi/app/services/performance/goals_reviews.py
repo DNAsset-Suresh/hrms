@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
@@ -247,25 +247,26 @@ async def list_visible_reviews(
     if review_cycle_code is not None:
         stmt = stmt.where(HrReviews.review_cycle_code == review_cycle_code.upper())
 
-    all_rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
-    if "HR_ADMIN" in caller.roles:
-        return list(all_rows)
-
-    visible = [
-        r
-        for r in all_rows
-        if caller.employee_id is not None
-        and (
-            r.reviewer_employee_id == caller.employee_id
-            or (
-                r.employee_id == caller.employee_id
-                and (r.reviewer_type == "SELF" or r.review_status == "SHARED")
+    if "HR_ADMIN" not in caller.roles:
+        if caller.employee_id is None:
+            if employee_id is not None:
+                raise ForbiddenError(
+                    "Review content is visible only to the employee, assigned reviewers, and HR.",
+                    code="OUT_OF_SCOPE",
+                )
+            return []
+        stmt = stmt.where(
+            or_(
+                HrReviews.reviewer_employee_id == caller.employee_id,
+                (HrReviews.employee_id == caller.employee_id)
+                & or_(HrReviews.reviewer_type == "SELF", HrReviews.review_status == "SHARED"),
             )
         )
-    ]
-    if employee_id is not None and caller.employee_id != employee_id and not visible:
+
+    rows = list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
+    if employee_id is not None and "HR_ADMIN" not in caller.roles and caller.employee_id != employee_id and not rows:
         raise ForbiddenError(
             "Review content is visible only to the employee, assigned reviewers, and HR.",
             code="OUT_OF_SCOPE",
         )
-    return visible
+    return rows

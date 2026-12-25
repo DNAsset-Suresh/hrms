@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
@@ -136,12 +136,18 @@ async def _collect_leave_payroll_expenses(
         await session.execute(select(HrInboxEvent).where(HrInboxEvent.event_type == "ExpenseApproved"))
     ).scalars().all()
     expense_total = Decimal("0.00")
+    matched_expenses = 0
     for row in inbox_expenses:
+        payload = row.payload or {}
+        evt_company = payload.get("company_id")
+        if evt_company is not None and str(evt_company) != str(company_id):
+            continue
+        matched_expenses += 1
         try:
-            expense_total += Decimal(str((row.payload or {}).get("approved_amount", "0.00")))
+            expense_total += Decimal(str(payload.get("approved_amount", "0.00")))
         except (InvalidOperation, TypeError, ValueError):
             continue
-    return leave_days, payroll_cost, expense_total, len(inbox_expenses)
+    return leave_days, payroll_cost, expense_total, matched_expenses
 
 
 def _build_projection_rows(
@@ -201,6 +207,12 @@ async def refresh_reporting_projections(
         "EXPENSE_TOTAL": (max(exp_rows, total_hc), expense_total),
     }
     rows_to_add = _build_projection_rows(caller.company_id, period_date, now, headcount_rows, summary_values)
+    await session.execute(
+        delete(HrReportingProjection).where(
+            HrReportingProjection.company_id == caller.company_id,
+            HrReportingProjection.period_date == period_date,
+        )
+    )
     for row in rows_to_add:
         session.add(row)
     await session.commit()

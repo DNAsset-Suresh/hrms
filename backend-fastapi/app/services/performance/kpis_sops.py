@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
-from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from app.models.h1_org import HrDepartments
 from app.models.h9_performance import (
     HrKpiResults,
@@ -128,17 +128,41 @@ async def record_kpi_result(
     return result
 
 
+async def _validate_sop_audience(
+    session: AsyncSession, caller: CallerIdentity, payload: SopPublicationCreate
+) -> None:
+    dept_ids = payload.audience.department_ids
+    if "COO" not in caller.roles and "DEPARTMENT_HEAD" in caller.roles and (
+        not dept_ids or not set(dept_ids).issubset(set(caller.department_subtree_ids))
+    ):
+        raise ForbiddenError(
+            "Department Head can only publish SOPs to own department subtree.",
+            code="OUT_OF_SCOPE",
+        )
+    for branch_id in payload.audience.branch_ids:
+        await load_branch_in_company(session, branch_id, caller.company_id)
+    if dept_ids:
+        found = set(
+            (
+                await session.execute(
+                    select(HrDepartments.department_id).where(
+                        HrDepartments.department_id.in_(dept_ids),
+                        HrDepartments.company_id == caller.company_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if len(found) != len(set(dept_ids)):
+            raise NotFoundError("Department")
+
+
 async def publish_sop(
     session: AsyncSession, caller: CallerIdentity, payload: SopPublicationCreate
 ) -> HrSopPublications:
     """Publish an SOP to scoped branches/departments/designations (HR-FR-037)."""
-    if "COO" not in caller.roles and "DEPARTMENT_HEAD" in caller.roles:
-        dept_ids = payload.audience.department_ids
-        if not dept_ids or not set(dept_ids).issubset(set(caller.department_subtree_ids)):
-            raise ForbiddenError(
-                "Department Head can only publish SOPs to own department subtree.",
-                code="OUT_OF_SCOPE",
-            )
+    await _validate_sop_audience(session, caller, payload)
 
     sop = HrSopPublications(
         document_id=payload.document_id,
@@ -170,7 +194,7 @@ async def acknowledge_sop(
 ) -> HrSopAcknowledgements:
     """Record unique employee acknowledgement for an SOP publication."""
     if caller.employee_id is None:
-        raise ValidationAppError("Caller is not linked to an employee record.")
+        raise ForbiddenError("Employee profile required to acknowledge SOPs.")
 
     sop = (
         await session.execute(

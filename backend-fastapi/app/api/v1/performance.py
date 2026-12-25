@@ -71,6 +71,7 @@ async def list_kpis_route(
 @router.post("/kpi-results", response_model=KpiResultOut, status_code=status.HTTP_201_CREATED)
 async def record_kpi_result_route(
     payload: KpiResultCreate,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
@@ -82,7 +83,9 @@ async def record_kpi_result_route(
         )
     ),
 ) -> KpiResultOut:
-    return await perf_service.record_kpi_result(session, caller, payload)  # type: ignore[return-value]
+    created = await perf_service.record_kpi_result(session, caller, payload)
+    response.headers["Location"] = f"/api/v1/performance/kpi-results/{created.kpi_result_id}"
+    return created  # type: ignore[return-value]
 
 
 @router.post("/sops", response_model=SopPublicationOut, status_code=status.HTTP_201_CREATED)

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ForbiddenError
+from app.db.session import apply_rls_context
 from app.models.h11_reporting import HrReportingProjection
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.reporting import (
@@ -143,6 +144,11 @@ async def query_workforce_metrics(
     """Query metric slices in caller's company with branch scoping and small-cell suppression."""
     assert_metric_allowed(caller, payload.metric_code)
     assert_dimensions_permitted_for_caller(caller, list(payload.dimensions))
+    await apply_rls_context(
+        session,
+        company_id=caller.company_id,
+        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
+    )
 
     stmt = (
         select(HrReportingProjection)
@@ -181,6 +187,11 @@ async def get_executive_summary(
     session: AsyncSession, caller: CallerIdentity, payload: ExecutiveSummaryRequest
 ) -> ExecutiveSummaryResponse:
     """Return Fabric/Power-BI-ready executive rollups with role filtering and group_size >= 5."""
+    await apply_rls_context(
+        session,
+        company_id=caller.company_id,
+        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
+    )
     stmt = select(HrReportingProjection).where(
         HrReportingProjection.company_id == caller.company_id,
         HrReportingProjection.period_date >= payload.from_date,
