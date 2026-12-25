@@ -1,4 +1,4 @@
-"""Submodule 3.3: Onboarding Checklists, Evidence Gate, Joiner Activation & Probation."""
+"""Submodule B6.1c — Onboarding checklists, evidence gate, joiner activation & probation (Module H3)."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from app.schemas.talent import (
     ProbationAlertOut,
     ProbationDecisionRequest,
 )
+from app.services.employee.directory import load_employee_and_primary_assignment
 from app.services.outbox import enqueue_outbox_event
 
 
@@ -42,9 +43,7 @@ def assert_checklist_evidence_satisfied(
         raise ValidationAppError("Checklist item requires evidence_document_id before marking DONE.")
 
 
-def classify_probation_reminder_window(
-    probation_end_date: date, *, today: date
-) -> str | None:
+def classify_probation_reminder_window(probation_end_date: date, *, today: date) -> str | None:
     """Classify T-30d, T-7d, or overdue escalation windows for probation tracking (HR-FR-017)."""
     delta_days = (probation_end_date - today).days
     if delta_days < 0:
@@ -59,6 +58,7 @@ def classify_probation_reminder_window(
 async def create_checklist_template(
     session: AsyncSession, caller: CallerIdentity, payload: ChecklistTemplateCreate
 ) -> HrChecklistTemplates:
+    """Create an onboarding or offboarding checklist template."""
     template = HrChecklistTemplates(
         checklist_type=payload.checklist_type,
         designation_id=payload.designation_id,
@@ -83,9 +83,7 @@ async def instantiate_checklist_from_template(
     """Instantiate an ONBOARDING or OFFBOARDING checklist from matching active template."""
     template = (
         await session.execute(
-            select(HrChecklistTemplates)
-            .where(HrChecklistTemplates.checklist_type == checklist_type)
-            .limit(1)
+            select(HrChecklistTemplates).where(HrChecklistTemplates.checklist_type == checklist_type).limit(1)
         )
     ).scalar_one_or_none()
     if template is None:
@@ -116,6 +114,37 @@ async def instantiate_checklist_from_template(
     return checklist.checklist_id
 
 
+def _build_prejoining_employee(
+    caller: CallerIdentity,
+    offer: HrOffers,
+    candidate: HrCandidates,
+    employee_number: str,
+    user_id: UUID | None,
+    employment_type: str,
+    probation_months: int,
+) -> HrEmployees:
+    parts = candidate.full_name.strip().split(" ", 1)
+    probation_end = (
+        offer.proposed_joining_date + timedelta(days=probation_months * 30)
+        if probation_months > 0
+        else None
+    )
+    return HrEmployees(
+        company_id=caller.company_id,
+        employee_number=employee_number.strip().upper(),
+        user_id=user_id,
+        first_name=parts[0],
+        last_name=parts[1] if len(parts) > 1 else None,
+        work_email=candidate.email,
+        employment_type=employment_type,
+        joining_date=offer.proposed_joining_date,
+        probation_end_date=probation_end,
+        employee_status="PRE_JOINING",
+        sensitivity_class="CONFIDENTIAL",
+        created_by_user_id=caller.user_id,
+    )
+
+
 async def create_prejoining_from_offer(
     session: AsyncSession,
     *,
@@ -129,28 +158,8 @@ async def create_prejoining_from_offer(
     probation_months: int,
 ) -> tuple[UUID, UUID | None]:
     """Create PRE_JOINING employee, initial assignment, and onboarding checklist on ACCEPTED offer."""
-    parts = candidate.full_name.strip().split(" ", 1)
-    first_name = parts[0]
-    last_name = parts[1] if len(parts) > 1 else None
-    probation_end = (
-        offer.proposed_joining_date + timedelta(days=probation_months * 30)
-        if probation_months > 0
-        else None
-    )
-
-    emp = HrEmployees(
-        company_id=caller.company_id,
-        employee_number=employee_number.upper(),
-        user_id=user_id,
-        first_name=first_name,
-        last_name=last_name,
-        work_email=candidate.email,
-        employment_type=employment_type,
-        joining_date=offer.proposed_joining_date,
-        probation_end_date=probation_end,
-        employee_status="PRE_JOINING",
-        sensitivity_class="CONFIDENTIAL",
-        created_by_user_id=caller.user_id,
+    emp = _build_prejoining_employee(
+        caller, offer, candidate, employee_number, user_id, employment_type, probation_months
     )
     session.add(emp)
     await session.flush()
@@ -168,7 +177,6 @@ async def create_prejoining_from_offer(
             created_by_user_id=caller.user_id,
         )
     )
-
     checklist_id = await instantiate_checklist_from_template(
         session,
         employee_id=emp.employee_id,
@@ -179,20 +187,38 @@ async def create_prejoining_from_offer(
     return emp.employee_id, checklist_id
 
 
+async def _load_checklist_item_in_company(
+    session: AsyncSession, caller: CallerIdentity, item_id: UUID
+) -> tuple[HrChecklistItems, HrChecklists]:
+    row = (
+        await session.execute(
+            select(HrChecklistItems, HrChecklists)
+            .join(HrChecklists, HrChecklists.checklist_id == HrChecklistItems.checklist_id)
+            .join(HrEmployees, HrEmployees.employee_id == HrChecklists.employee_id)
+            .where(
+                HrChecklistItems.item_id == item_id,
+                HrEmployees.company_id == caller.company_id,
+            )
+            .with_for_update()
+        )
+    ).one_or_none()
+    if row is None:
+        raise NotFoundError("Checklist item")
+    item, checklist = row[0], row[1]
+    is_admin = bool({"HR_ADMIN", "COO"} & set(caller.roles))
+    if not is_admin and checklist.employee_id != caller.employee_id:
+        raise ForbiddenError("You can only complete items on your own onboarding checklist.")
+    return item, checklist
+
+
 async def complete_checklist_item(
     session: AsyncSession,
+    caller: CallerIdentity,
     item_id: UUID,
     payload: ChecklistItemCompleteRequest,
 ) -> HrChecklistItems:
-    item = (
-        await session.execute(select(HrChecklistItems).where(HrChecklistItems.item_id == item_id))
-    ).scalar_one_or_none()
-    if item is None:
-        raise NotFoundError("Checklist item")
-
-    checklist = (
-        await session.execute(select(HrChecklists).where(HrChecklists.checklist_id == item.checklist_id))
-    ).scalar_one()
+    """Complete a company-scoped checklist item after verifying evidence rules."""
+    item, checklist = await _load_checklist_item_in_company(session, caller, item_id)
     template = (
         await session.execute(
             select(HrChecklistTemplates).where(HrChecklistTemplates.template_id == checklist.template_id)
@@ -201,10 +227,8 @@ async def complete_checklist_item(
 
     items_list: list[dict[str, Any]] = template.items_json if isinstance(template.items_json, list) else []
     item_def: dict[str, Any] = next((d for d in items_list if d.get("item_code") == item.item_code), {})
-    requires_evidence = bool(item_def.get("requires_evidence", False))
-
     assert_checklist_evidence_satisfied(
-        requires_evidence=requires_evidence,
+        requires_evidence=bool(item_def.get("requires_evidence", False)),
         target_status=payload.item_status,
         evidence_document_id=payload.evidence_document_id,
     )
@@ -230,24 +254,9 @@ async def complete_checklist_item(
     return item
 
 
-async def activate_joiner(
-    session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: JoinerActivateRequest
+async def _create_joiner_events(
+    session: AsyncSession, caller: CallerIdentity, emp: HrEmployees, payload: JoinerActivateRequest, now: datetime
 ) -> HrAccessProvisioningRequests:
-    """Activate PRE_JOINING employee and emit JOINER AccessProvisioningRequested (Flow #24)."""
-    emp = (
-        await session.execute(select(HrEmployees).where(HrEmployees.employee_id == employee_id))
-    ).scalar_one_or_none()
-    if emp is None:
-        raise NotFoundError("Employee")
-    if emp.employee_status != "PRE_JOINING":
-        raise ConflictError("Only PRE_JOINING employees can be activated via joiner workflow.")
-    if payload.user_id == caller.user_id and payload.privileged_role_requested:
-        raise ForbiddenError("Segregation of duties: self-approval of privileged joiner access is prohibited.", code="SOD_VIOLATION")
-
-    now = datetime.now(UTC)
-    emp.user_id = payload.user_id
-    emp.employee_status = "ACTIVE"
-
     lifecycle_event = HrLifecycleEvents(
         employee_id=emp.employee_id,
         event_type="JOIN",
@@ -262,21 +271,18 @@ async def activate_joiner(
     session.add(lifecycle_event)
     await session.flush()
 
+    required_approvers = 2 if payload.privileged_role_requested else 1
     prov = HrAccessProvisioningRequests(
         employee_id=emp.employee_id,
         lifecycle_event_id=lifecycle_event.lifecycle_event_id,
         request_type="JOINER",
-        roles_to_add={
-            "roles": payload.shared_roles_to_request,
-            "required_approvers": 2 if payload.privileged_role_requested else 1,
-        },
+        roles_to_add={"roles": payload.shared_roles_to_request, "required_approvers": required_approvers},
         request_status="QUEUED",
         requested_at=now,
         created_by_user_id=caller.user_id,
     )
     session.add(prov)
     await session.flush()
-
     enqueue_outbox_event(
         session,
         aggregate_type="ACCESS_PROVISIONING",
@@ -286,7 +292,7 @@ async def activate_joiner(
             "provisioning_request_id": prov.provisioning_request_id,
             "employee_id": emp.employee_id,
             "request_type": "JOINER",
-            "required_approvers": 2 if payload.privileged_role_requested else 1,
+            "required_approvers": required_approvers,
         },
     )
     enqueue_outbox_event(
@@ -296,23 +302,56 @@ async def activate_joiner(
         event_type="EmployeeJoined",
         payload={"employee_id": emp.employee_id, "employee_status": emp.employee_status},
     )
+    return prov
+
+
+# @nist ac-6 "Enforce SoD on privileged joiner access activation"
+async def activate_joiner(
+    session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: JoinerActivateRequest
+) -> HrAccessProvisioningRequests:
+    """Activate PRE_JOINING employee in caller's company and emit JOINER provisioning request."""
+    emp, _ = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id, for_update=True
+    )
+    if emp.employee_status != "PRE_JOINING":
+        raise ConflictError("Only PRE_JOINING employees can be activated via joiner workflow.")
+    if payload.user_id == caller.user_id and payload.privileged_role_requested:
+        raise ForbiddenError(
+            "Segregation of duties: self-approval of privileged joiner access is prohibited.",
+            code="SOD_VIOLATION",
+        )
+
+    now = datetime.now(UTC)
+    emp.user_id = payload.user_id
+    emp.employee_status = "ACTIVE"
+    prov = await _create_joiner_events(session, caller, emp, payload, now)
     await session.commit()
     await session.refresh(prov)
     return prov
 
 
 async def list_probation_alerts(
-    session: AsyncSession, company_id: UUID, *, today: date | None = None
+    session: AsyncSession,
+    company_id: UUID,
+    *,
+    today: date | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[ProbationAlertOut]:
+    """List T-30d/T-7d/overdue probation alerts within company scope."""
     ref_date = today or date.today()
     emps = (
         await session.execute(
-            select(HrEmployees).where(
+            select(HrEmployees)
+            .where(
                 HrEmployees.company_id == company_id,
                 HrEmployees.employee_status == "ACTIVE",
                 HrEmployees.confirmation_date.is_(None),
                 HrEmployees.probation_end_date.is_not(None),
             )
+            .order_by(HrEmployees.probation_end_date.asc())
+            .limit(limit)
+            .offset(offset)
         )
     ).scalars().all()
 
@@ -334,17 +373,12 @@ async def list_probation_alerts(
 
 
 async def decide_probation(
-    session: AsyncSession,
-    caller: CallerIdentity,
-    employee_id: UUID,
-    payload: ProbationDecisionRequest,
+    session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: ProbationDecisionRequest
 ) -> HrLifecycleEvents:
-    emp = (
-        await session.execute(select(HrEmployees).where(HrEmployees.employee_id == employee_id))
-    ).scalar_one_or_none()
-    if emp is None:
-        raise NotFoundError("Employee")
-
+    """Confirm, extend, or initiate separation for a probationary employee in caller's company."""
+    emp, _ = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id, for_update=True
+    )
     from_vals = {
         "confirmation_date": emp.confirmation_date.isoformat() if emp.confirmation_date else None,
         "probation_end_date": emp.probation_end_date.isoformat() if emp.probation_end_date else None,

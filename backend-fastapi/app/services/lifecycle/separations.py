@@ -26,8 +26,8 @@ from app.schemas.lifecycle import (
     SeparationOut,
 )
 from app.services.lifecycle.events import compute_leaver_sla_status, load_employee_in_company
-from app.services.onboarding import instantiate_checklist_from_template
 from app.services.outbox import enqueue_outbox_event
+from app.services.talent import instantiate_checklist_from_template
 
 
 def _to_separation_out(

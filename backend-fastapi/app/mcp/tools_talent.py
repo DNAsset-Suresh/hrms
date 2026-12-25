@@ -12,7 +12,6 @@ from app.core.auth import CallerIdentity
 from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
 from app.models.h3_talent import HrChecklistItems, HrChecklists
 from app.pdp.engine import ResourceContext
-from app.services import onboarding as onboarding_service
 from app.services import talent as talent_service
 
 
@@ -103,7 +102,7 @@ def register_talent_mcp_tools(mcp: MCPServer) -> None:
         )
 
         async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
-            alerts = await onboarding_service.list_probation_alerts(db, active_caller.company_id)
+            alerts = await talent_service.list_probation_alerts(db, active_caller.company_id)
             return {"alerts": [a.model_dump(mode="json") for a in alerts]}
 
         return await execute_pdp_guarded_tool(
