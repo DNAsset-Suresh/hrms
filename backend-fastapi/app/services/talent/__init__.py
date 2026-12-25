@@ -11,12 +11,14 @@ from app.services.talent.offers import (
 from app.services.talent.onboarding import (
     activate_joiner,
     assert_checklist_evidence_satisfied,
-    classify_probation_reminder_window,
     complete_checklist_item,
     create_checklist_template,
     create_prejoining_from_offer,
-    decide_probation,
     instantiate_checklist_from_template,
+)
+from app.services.talent.probation import (
+    classify_probation_reminder_window,
+    decide_probation,
     list_probation_alerts,
 )
 from app.services.talent.requisitions import (

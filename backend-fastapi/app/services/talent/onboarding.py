@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.models.h1_org import HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h3_talent import (
     HrCandidates,
@@ -25,10 +26,9 @@ from app.schemas.talent import (
     ChecklistItemCompleteRequest,
     ChecklistTemplateCreate,
     JoinerActivateRequest,
-    ProbationAlertOut,
-    ProbationDecisionRequest,
 )
 from app.services.employee.directory import load_employee_and_primary_assignment
+from app.services.organisation import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
 
@@ -43,22 +43,24 @@ def assert_checklist_evidence_satisfied(
         raise ValidationAppError("Checklist item requires evidence_document_id before marking DONE.")
 
 
-def classify_probation_reminder_window(probation_end_date: date, *, today: date) -> str | None:
-    """Classify T-30d, T-7d, or overdue escalation windows for probation tracking (HR-FR-017)."""
-    delta_days = (probation_end_date - today).days
-    if delta_days < 0:
-        return "OVERDUE_ESCALATE"
-    if delta_days <= 7:
-        return "T_7"
-    if delta_days <= 30:
-        return "T_30"
-    return None
-
-
 async def create_checklist_template(
     session: AsyncSession, caller: CallerIdentity, payload: ChecklistTemplateCreate
 ) -> HrChecklistTemplates:
-    """Create an onboarding or offboarding checklist template."""
+    """Create a company-verified onboarding or offboarding checklist template."""
+    if payload.branch_id is not None:
+        await load_branch_in_company(session, payload.branch_id, caller.company_id)
+    if payload.designation_id is not None:
+        desig = (
+            await session.execute(
+                select(HrDesignations.designation_id).where(
+                    HrDesignations.designation_id == payload.designation_id,
+                    HrDesignations.company_id == caller.company_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if desig is None:
+            raise NotFoundError("Designation")
+
     template = HrChecklistTemplates(
         checklist_type=payload.checklist_type,
         designation_id=payload.designation_id,
@@ -145,6 +147,21 @@ def _build_prejoining_employee(
     )
 
 
+async def _assert_unique_employee_number(
+    session: AsyncSession, company_id: UUID, normalized_emp_no: str
+) -> None:
+    dup_emp = (
+        await session.execute(
+            select(HrEmployees.employee_id).where(
+                HrEmployees.company_id == company_id,
+                HrEmployees.employee_number == normalized_emp_no,
+            )
+        )
+    ).scalar_one_or_none()
+    if dup_emp is not None:
+        raise ConflictError("Employee number already exists in this company.")
+
+
 async def create_prejoining_from_offer(
     session: AsyncSession,
     *,
@@ -158,8 +175,10 @@ async def create_prejoining_from_offer(
     probation_months: int,
 ) -> tuple[UUID, UUID | None]:
     """Create PRE_JOINING employee, initial assignment, and onboarding checklist on ACCEPTED offer."""
+    normalized_emp_no = employee_number.strip().upper()
+    await _assert_unique_employee_number(session, caller.company_id, normalized_emp_no)
     emp = _build_prejoining_employee(
-        caller, offer, candidate, employee_number, user_id, employment_type, probation_months
+        caller, offer, candidate, normalized_emp_no, user_id, employment_type, probation_months
     )
     session.add(emp)
     await session.flush()
@@ -219,6 +238,8 @@ async def complete_checklist_item(
 ) -> HrChecklistItems:
     """Complete a company-scoped checklist item after verifying evidence rules."""
     item, checklist = await _load_checklist_item_in_company(session, caller, item_id)
+    if item.item_status != "OPEN":
+        raise ConflictError("Checklist item has already been finalised.")
     template = (
         await session.execute(
             select(HrChecklistTemplates).where(HrChecklistTemplates.template_id == checklist.template_id)
@@ -328,85 +349,3 @@ async def activate_joiner(
     await session.commit()
     await session.refresh(prov)
     return prov
-
-
-async def list_probation_alerts(
-    session: AsyncSession,
-    company_id: UUID,
-    *,
-    today: date | None = None,
-    limit: int = 100,
-    offset: int = 0,
-) -> list[ProbationAlertOut]:
-    """List T-30d/T-7d/overdue probation alerts within company scope."""
-    ref_date = today or date.today()
-    emps = (
-        await session.execute(
-            select(HrEmployees)
-            .where(
-                HrEmployees.company_id == company_id,
-                HrEmployees.employee_status == "ACTIVE",
-                HrEmployees.confirmation_date.is_(None),
-                HrEmployees.probation_end_date.is_not(None),
-            )
-            .order_by(HrEmployees.probation_end_date.asc())
-            .limit(limit)
-            .offset(offset)
-        )
-    ).scalars().all()
-
-    alerts: list[ProbationAlertOut] = []
-    for emp in emps:
-        if emp.probation_end_date is None:
-            continue
-        stage = classify_probation_reminder_window(emp.probation_end_date, today=ref_date)
-        if stage is not None:
-            alerts.append(
-                ProbationAlertOut(
-                    employee_id=emp.employee_id,
-                    employee_number=emp.employee_number,
-                    probation_end_date=emp.probation_end_date,
-                    window_stage=stage,  # type: ignore[arg-type]
-                )
-            )
-    return alerts
-
-
-async def decide_probation(
-    session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: ProbationDecisionRequest
-) -> HrLifecycleEvents:
-    """Confirm, extend, or initiate separation for a probationary employee in caller's company."""
-    emp, _ = await load_employee_and_primary_assignment(
-        session, employee_id, company_id=caller.company_id, for_update=True
-    )
-    from_vals = {
-        "confirmation_date": emp.confirmation_date.isoformat() if emp.confirmation_date else None,
-        "probation_end_date": emp.probation_end_date.isoformat() if emp.probation_end_date else None,
-        "employee_status": emp.employee_status,
-    }
-    if payload.action == "CONFIRMATION":
-        emp.confirmation_date = payload.effective_date
-    elif payload.action == "PROBATION_EXTENSION":
-        emp.probation_end_date = payload.new_probation_end_date
-    elif payload.action == "SEPARATION":
-        emp.employee_status = "ON_NOTICE"
-
-    event = HrLifecycleEvents(
-        employee_id=emp.employee_id,
-        event_type=payload.action,
-        effective_date=payload.effective_date,
-        from_values=from_vals,
-        to_values={
-            "confirmation_date": emp.confirmation_date.isoformat() if emp.confirmation_date else None,
-            "probation_end_date": emp.probation_end_date.isoformat() if emp.probation_end_date else None,
-            "employee_status": emp.employee_status,
-        },
-        reason=payload.reason,
-        event_status="APPLIED",
-        applied_at=datetime.now(UTC),
-        created_by_user_id=caller.user_id,
-    )
-    session.add(event)
-    await session.commit()
-    await session.refresh(event)
-    return event

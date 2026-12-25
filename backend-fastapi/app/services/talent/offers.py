@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, NotFoundError
-from app.models.h1_org import HrBranches
+from app.models.h1_org import HrBranches, HrDesignations
 from app.models.h3_talent import (
     HrApplications,
     HrCandidates,
@@ -58,6 +58,14 @@ async def create_application(
     )
     if req.requisition_status != "OPEN":
         raise ConflictError("Applications can only be submitted to OPEN requisitions.")
+
+    cand = (
+        await session.execute(
+            select(HrCandidates.candidate_id).where(HrCandidates.candidate_id == payload.candidate_id)
+        )
+    ).scalar_one_or_none()
+    if cand is None:
+        raise NotFoundError("Candidate")
 
     dup = (
         await session.execute(
@@ -164,16 +172,42 @@ def serialize_offer_for_caller(offer: HrOffers, caller: CallerIdentity) -> Offer
     )
 
 
-async def create_offer(
+async def _validate_offer_creation(
     session: AsyncSession, caller: CallerIdentity, payload: OfferCreate
-) -> OfferOut:
-    """Issue a SENT offer on an active company application and mask CTC per caller PDP."""
+) -> HrApplications:
     app_row = await _load_application_in_company(
         session, payload.application_id, caller.company_id, for_update=True
     )
     if app_row.application_stage in {"HIRED", "REJECTED"}:
         raise ConflictError(f"Cannot issue offer for {app_row.application_stage} application.")
+    desig = (
+        await session.execute(
+            select(HrDesignations.designation_id).where(
+                HrDesignations.designation_id == payload.designation_id,
+                HrDesignations.company_id == caller.company_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if desig is None:
+        raise NotFoundError("Designation")
+    existing_open = (
+        await session.execute(
+            select(HrOffers.offer_id).where(
+                HrOffers.application_id == payload.application_id,
+                HrOffers.offer_status.in_(["SENT", "ACCEPTED"]),
+            )
+        )
+    ).scalar_one_or_none()
+    if existing_open is not None:
+        raise ConflictError("Application already has an active or accepted offer.")
+    return app_row
 
+
+async def create_offer(
+    session: AsyncSession, caller: CallerIdentity, payload: OfferCreate
+) -> OfferOut:
+    """Issue a SENT offer on an active company application and mask CTC per caller PDP."""
+    app_row = await _validate_offer_creation(session, caller, payload)
     app_row.application_stage = "OFFER"
     offer = HrOffers(
         application_id=payload.application_id,

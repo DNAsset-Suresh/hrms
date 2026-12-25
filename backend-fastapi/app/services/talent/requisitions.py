@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError
-from app.models.h1_org import HrBranches, HrPositions
+from app.models.h1_org import HrBranches, HrDesignations, HrPositions
 from app.models.h2_employees import HrEmployees
 from app.models.h3_talent import HrApprovals, HrRequisitions
 from app.schemas.talent import ApprovalDecideRequest, RequisitionCreate
@@ -56,6 +56,27 @@ async def _validate_requisition_inputs(
     session: AsyncSession, caller: CallerIdentity, payload: RequisitionCreate, ref_code: str
 ) -> None:
     await load_branch_in_company(session, payload.branch_id, caller.company_id)
+    hiring_mgr = (
+        await session.execute(
+            select(HrEmployees.employee_id).where(
+                HrEmployees.employee_id == payload.hiring_manager_employee_id,
+                HrEmployees.company_id == caller.company_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if hiring_mgr is None:
+        raise NotFoundError("Hiring manager")
+    if payload.proposed_designation_id is not None:
+        desig = (
+            await session.execute(
+                select(HrDesignations.designation_id).where(
+                    HrDesignations.designation_id == payload.proposed_designation_id,
+                    HrDesignations.company_id == caller.company_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if desig is None:
+            raise NotFoundError("Designation")
     dup = (
         await session.execute(
             select(HrRequisitions.requisition_id).where(HrRequisitions.requisition_reference == ref_code)

@@ -29,6 +29,7 @@ from app.schemas.talent import (
     InterviewCreate,
     JoinerActivateRequest,
     OfferAcceptRequest,
+    OfferCreate,
     ProbationDecisionRequest,
     RequisitionCreate,
 )
@@ -39,7 +40,9 @@ from app.services.talent import (
     build_requisition_approval_steps,
     classify_probation_reminder_window,
     complete_checklist_item,
+    create_offer,
     create_requisition,
+    decide_probation,
     decide_requisition_step,
     serialize_offer_for_caller,
 )
@@ -287,3 +290,80 @@ def test_talent_and_onboarding_routes_reject_invalid_pagination_and_step_no() ->
     assert bad_req_limit.status_code == 422
     assert bad_alert_offset.status_code == 422
     assert bad_step_no.status_code == 422
+
+
+def test_offer_designation_fk_and_probation_state_validation() -> None:
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    app_obj = MagicMock(application_id=uuid4(), application_stage="INTERVIEW")
+    r_app, r_desig = MagicMock(), MagicMock()
+    r_app.scalar_one_or_none.return_value = app_obj
+    r_desig.scalar_one_or_none.return_value = None
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=[r_app, r_desig])
+
+    with pytest.raises(NotFoundError, match="Designation"):
+        asyncio.run(
+            create_offer(
+                session,
+                caller,
+                OfferCreate(
+                    application_id=app_obj.application_id,
+                    designation_id=uuid4(),
+                    annual_ctc=Decimal(900000),
+                    proposed_joining_date=date(2027, 3, 1),
+                ),
+            )
+        )
+
+    confirmed_emp = MagicMock(
+        employee_id=uuid4(),
+        employee_status="ACTIVE",
+        confirmation_date=date(2027, 1, 1),
+        probation_end_date=date(2027, 6, 1),
+    )
+    e1, e2 = MagicMock(), MagicMock()
+    e1.scalar_one_or_none.return_value = confirmed_emp
+    e2.scalar_one_or_none.return_value = None
+    p_session = MagicMock()
+    p_session.execute = AsyncMock(side_effect=[e1, e2])
+
+    with pytest.raises(ConflictError, match="already confirmed"):
+        asyncio.run(
+            decide_probation(
+                p_session,
+                caller,
+                confirmed_emp.employee_id,
+                ProbationDecisionRequest(
+                    action="CONFIRMATION",
+                    effective_date=date(2027, 2, 1),
+                    reason="Already done",
+                ),
+            )
+        )
+
+    active_emp = MagicMock(
+        employee_id=uuid4(),
+        employee_status="ACTIVE",
+        confirmation_date=None,
+        probation_end_date=date(2027, 3, 1),
+    )
+    e3, e4 = MagicMock(), MagicMock()
+    e3.scalar_one_or_none.return_value = active_emp
+    e4.scalar_one_or_none.return_value = None
+    ext_session = MagicMock()
+    ext_session.execute = AsyncMock(side_effect=[e3, e4])
+
+    with pytest.raises(ValidationAppError, match="effective_date"):
+        asyncio.run(
+            decide_probation(
+                ext_session,
+                caller,
+                active_emp.employee_id,
+                ProbationDecisionRequest(
+                    action="PROBATION_EXTENSION",
+                    effective_date=date(2027, 4, 1),
+                    new_probation_end_date=date(2027, 3, 15),
+                    reason="Invalid backdated extension",
+                ),
+            )
+        )
