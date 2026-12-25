@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -26,7 +26,7 @@ from app.schemas.time import (
     LeaveTypeCreate,
     LeaveTypeOut,
 )
-from app.services import leave as leave_service
+from app.services import time as leave_service
 
 router = APIRouter(prefix="/leave", tags=["leave"])
 
@@ -86,13 +86,16 @@ async def get_my_leave_balance_route(
 @router.post("/requests", response_model=LeaveRequestOut, status_code=status.HTTP_201_CREATED)
 async def apply_leave_route(
     payload: LeaveApplyRequest,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_pdp("leave.self", resource_type="LEAVE_REQUEST", self_scoped=True)
     ),
 ) -> LeaveRequestOut:
-    return await leave_service.apply_leave(session, caller, payload)  # type: ignore[return-value]
+    created = await leave_service.apply_leave(session, caller, payload)
+    response.headers["Location"] = f"/api/v1/leave/requests/{created.leave_request_id}"
+    return created  # type: ignore[return-value]
 
 
 @router.post("/requests/{leave_request_id}/recommend", response_model=LeaveRequestOut)
@@ -151,7 +154,7 @@ async def read_leave_document_route(
     leave_document_id: UUID,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
-    x_access_purpose: str | None = Header(default=None, alias="X-Access-Purpose"),
+    x_access_purpose: str | None = Header(default=None, alias="X-Access-Purpose", max_length=500),
 ) -> LeaveDocumentOut:
     return await leave_service.read_leave_document(  # type: ignore[return-value]
         session, caller, leave_document_id, x_access_purpose

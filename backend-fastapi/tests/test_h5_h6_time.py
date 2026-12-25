@@ -1,23 +1,48 @@
 """Unit and PDP tests for Modules H5 (Attendance) and H6 (Leave & RESTRICTED_MEDICAL)."""
 
+import asyncio
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError as PydanticValidationError
 
-from app.core.auth import CallerIdentity
+from app.api.v1.attendance import router as attendance_router
+from app.api.v1.leave import router as leave_router
+from app.core.auth import CallerIdentity, get_caller_identity
+from app.core.errors import ForbiddenError, NotFoundError, register_exception_handlers
+from app.db.session import get_db
 from app.pdp.engine import ResourceContext, evaluate_policy
-from app.schemas.time import DevicePunchRow, LeaveApplyRequest, LeaveDecideRequest
-from app.services.attendance import (
+from app.schemas.time import (
+    AttendancePeriodCreate,
+    DevicePunchRow,
+    LeaveApplyRequest,
+    LeaveDecideRequest,
+    LeaveRecommendRequest,
+    LeaveTypeCreate,
+    RegularisationDecide,
+    ShiftCreate,
+)
+from app.services.time import (
+    compute_working_days,
+    create_attendance_period,
+    create_leave_type,
+    create_shift,
+    decide_leave,
+    decide_regularisation,
     haversine_distance_meters,
+    lock_attendance_period,
     merge_duplicate_punches,
+    read_leave_document,
+    recommend_leave,
     resolve_effective_shift,
     strip_unconsented_geotag,
 )
-from app.services.leave import compute_working_days
 
 COMPANY_ID = uuid4()
 BRANCH_A = uuid4()
@@ -107,3 +132,184 @@ def test_restricted_medical_leave_doc_pdp_matrix() -> None:
     assert evaluate_policy(cfo, med_res, "medical_records.view", purpose="Audit").decision == "DENY"
     assert evaluate_policy(hr, med_res, "medical_records.view", purpose="Verify medical leave").decision == "ALLOW"
     assert evaluate_policy(emp_self, med_res, "self.view").decision == "ALLOW"
+
+
+def test_time_company_isolation_rejects_cross_company_mutations() -> None:
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    other_company = uuid4()
+    session = MagicMock()
+    empty_res = MagicMock()
+    empty_res.scalar_one_or_none.return_value = None
+    session.execute = AsyncMock(return_value=empty_res)
+
+    with pytest.raises(ForbiddenError, match="another company"):
+        asyncio.run(
+            create_shift(
+                session,
+                caller,
+                ShiftCreate(
+                    company_id=other_company,
+                    shift_code="GEN",
+                    start_time=datetime(2027, 1, 1, 9, 0).time(),
+                    end_time=datetime(2027, 1, 1, 18, 0).time(),
+                ),
+            )
+        )
+
+    with pytest.raises(ForbiddenError, match="another company"):
+        asyncio.run(
+            create_attendance_period(
+                session,
+                caller,
+                AttendancePeriodCreate(
+                    company_id=other_company,
+                    period_start=date(2027, 1, 1),
+                    period_end=date(2027, 1, 31),
+                ),
+            )
+        )
+
+    with pytest.raises(ForbiddenError, match="another company"):
+        asyncio.run(
+            create_leave_type(
+                session,
+                caller,
+                LeaveTypeCreate(company_id=other_company, leave_code="CL", leave_name="Casual"),
+            )
+        )
+
+    with pytest.raises(NotFoundError):
+        asyncio.run(lock_attendance_period(session, caller, uuid4()))
+
+    with pytest.raises(NotFoundError):
+        asyncio.run(read_leave_document(session, caller, uuid4(), "Audit"))
+
+
+def test_leave_sod_and_locked_period_regularisation_guards() -> None:
+    self_caller = CallerIdentity(
+        user_id=uuid4(),
+        company_id=COMPANY_ID,
+        employee_id=EMP_ID,
+        roles=("DEPARTMENT_HEAD",),
+    )
+    own_req = MagicMock()
+    own_req.employee_id = EMP_ID
+    own_req.request_status = "PENDING"
+    req_res = MagicMock()
+    req_res.scalar_one_or_none.return_value = own_req
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=req_res)
+
+    with pytest.raises(ForbiddenError, match="Segregation of duties"):
+        asyncio.run(
+            recommend_leave(
+                session,
+                self_caller,
+                uuid4(),
+                LeaveRecommendRequest(decision="RECOMMENDED"),
+            )
+        )
+
+    with pytest.raises(ForbiddenError, match="Segregation of duties"):
+        asyncio.run(
+            decide_leave(
+                session,
+                self_caller,
+                uuid4(),
+                LeaveDecideRequest(decision="APPROVED"),
+            )
+        )
+
+    reg_obj = MagicMock(request_status="PENDING", attendance_record_id=uuid4())
+    rec_obj = MagicMock(attendance_period_id=uuid4())
+    locked_period = MagicMock(locked_at=datetime.now(UTC))
+    r1, r2, r3 = MagicMock(), MagicMock(), MagicMock()
+    r1.scalar_one_or_none.return_value = reg_obj
+    r2.scalar_one_or_none.return_value = rec_obj
+    r3.scalar_one.return_value = locked_period
+    reg_session = MagicMock()
+    reg_session.execute = AsyncMock(side_effect=[r1, r2, r3])
+
+    with pytest.raises(ForbiddenError, match="HR Admin"):
+        asyncio.run(
+            decide_regularisation(
+                reg_session,
+                self_caller,
+                uuid4(),
+                RegularisationDecide(decision="APPROVED"),
+            )
+        )
+
+
+def test_time_create_routes_set_location_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(attendance_router, prefix="/api/v1")
+    app.include_router(leave_router, prefix="/api/v1")
+
+    caller = CallerIdentity(
+        user_id=uuid4(),
+        company_id=COMPANY_ID,
+        employee_id=EMP_ID,
+        roles=("HR_ADMIN", "EMPLOYEE"),
+        mfa_verified=True,
+    )
+    fake_session = MagicMock()
+    fake_session.execute = AsyncMock()
+    fake_session.add = MagicMock()
+    fake_session.commit = AsyncMock()
+
+    async def _override_db():
+        yield fake_session
+
+    app.dependency_overrides[get_caller_identity] = lambda: caller
+    app.dependency_overrides[get_db] = _override_db
+
+    period_id = uuid4()
+    req_id = uuid4()
+
+    async def _fake_period(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            attendance_period_id=period_id,
+            company_id=COMPANY_ID,
+            period_start=date(2027, 2, 1),
+            period_end=date(2027, 2, 28),
+            locked_at=None,
+            locked_by_user_id=None,
+        )
+
+    async def _fake_leave(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            leave_request_id=req_id,
+            employee_id=EMP_ID,
+            leave_type_id=uuid4(),
+            from_date=date(2027, 2, 10),
+            to_date=date(2027, 2, 11),
+            half_day_session=None,
+            days_requested=Decimal("2.00"),
+            reason="Family",
+            is_loss_of_pay=False,
+            request_status="PENDING",
+        )
+
+    monkeypatch.setattr("app.api.v1.attendance.att_service.create_attendance_period", _fake_period)
+    monkeypatch.setattr("app.api.v1.leave.leave_service.apply_leave", _fake_leave)
+
+    client = TestClient(app)
+    p_resp = client.post(
+        "/api/v1/attendance/periods",
+        json={"company_id": str(COMPANY_ID), "period_start": "2027-02-01", "period_end": "2027-02-28"},
+    )
+    l_resp = client.post(
+        "/api/v1/leave/requests",
+        json={
+            "leave_type_id": str(uuid4()),
+            "from_date": "2027-02-10",
+            "to_date": "2027-02-11",
+            "reason": "Family event",
+        },
+    )
+    assert p_resp.status_code == 201
+    assert p_resp.headers["Location"] == f"/api/v1/attendance/periods/{period_id}"
+    assert l_resp.status_code == 201
+    assert l_resp.headers["Location"] == f"/api/v1/leave/requests/{req_id}"

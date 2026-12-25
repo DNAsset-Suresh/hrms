@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -31,7 +31,7 @@ from app.schemas.time import (
     ShiftCreate,
     ShiftOut,
 )
-from app.services import attendance as att_service
+from app.services import time as att_service
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
 
@@ -77,25 +77,29 @@ async def create_holiday_calendar_route(
 async def add_holiday_route(
     holiday_calendar_id: UUID,
     payload: HolidayCreate,
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("attendance.manage", "org.configure"), resource_type="HOLIDAY", domain="config")
     ),
 ) -> dict[str, str]:
-    h = await att_service.add_holiday(session, holiday_calendar_id, payload)
+    h = await att_service.add_holiday(session, holiday_calendar_id, payload, company_id=caller.company_id)
     return {"holiday_id": str(h.holiday_id), "holiday_date": h.holiday_date.isoformat()}
 
 
 @router.post("/periods", response_model=AttendancePeriodOut, status_code=status.HTTP_201_CREATED)
 async def create_attendance_period_route(
     payload: AttendancePeriodCreate,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_pdp("attendance.manage", resource_type="ATTENDANCE_PERIOD")
     ),
 ) -> AttendancePeriodOut:
-    return await att_service.create_attendance_period(session, caller, payload)  # type: ignore[return-value]
+    created = await att_service.create_attendance_period(session, caller, payload)
+    response.headers["Location"] = f"/api/v1/attendance/periods/{created.attendance_period_id}"
+    return created  # type: ignore[return-value]
 
 
 @router.post("/periods/{attendance_period_id}/lock", response_model=AttendancePeriodOut)

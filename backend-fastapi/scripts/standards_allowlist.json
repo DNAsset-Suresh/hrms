@@ -4,7 +4,6 @@
   "max_frontend_file_lines": 400,
   "legacy_python_files": {
     "app/mcp/tools.py": 492,
-    "app/services/attendance.py": 529,
     "app/services/reporting.py": 460
   },
   "legacy_python_functions": {
@@ -21,11 +20,6 @@
     "app/pdp/engine.py:evaluate_policy": 82,
     "app/services/ai_assistant.py:resolve_ai_intent": 152,
     "app/services/ai_assistant.py:handle_ai_chat": 65,
-    "app/services/attendance.py:record_punch": 56,
-    "app/services/attendance.py:import_device_punches": 56,
-    "app/services/leave.py:apply_leave": 70,
-    "app/services/leave.py:decide_leave": 63,
-    "app/services/leave.py:read_leave_document": 57,
     "app/services/onboarding.py:create_prejoining_from_offer": 61,
     "app/services/onboarding.py:activate_joiner": 69,
     "app/services/reporting.py:create_export_job": 68,

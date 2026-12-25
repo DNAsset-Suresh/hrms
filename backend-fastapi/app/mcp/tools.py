@@ -23,11 +23,10 @@ from app.pdp.catalogue import SENSITIVITY_CLASSES
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.employees import SelfContactCreate
 from app.schemas.time import AttendancePunchRequest, ExceptionReviewRequest, LeaveApplyRequest
-from app.services import attendance as att_service
 from app.services import employee as emp_service
-from app.services import leave as leave_service
 from app.services import organisation as org_service
 from app.services import payroll as payroll_service
+from app.services import time as time_service
 
 
 def register_hrms_mcp_tools(mcp: MCPServer) -> None:
@@ -206,7 +205,7 @@ def register_hrms_mcp_tools(mcp: MCPServer) -> None:
         )
 
         async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
-            rec = await att_service.record_punch(
+            rec = await time_service.record_punch(
                 db,
                 active_caller,
                 AttendancePunchRequest(
@@ -289,7 +288,7 @@ def register_hrms_mcp_tools(mcp: MCPServer) -> None:
         )
 
         async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
-            exc = await att_service.review_attendance_exception(
+            exc = await time_service.review_attendance_exception(
                 db,
                 active_caller,
                 target_id,
@@ -318,7 +317,7 @@ def register_hrms_mcp_tools(mcp: MCPServer) -> None:
 
         async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
             assert active_caller.employee_id is not None
-            bal = await leave_service.compute_ledger_balance(db, active_caller.employee_id, lt_id)
+            bal = await time_service.compute_ledger_balance(db, active_caller.employee_id, lt_id)
             return {"leave_type_id": leave_type_id, "balance_days": str(bal)}
 
         return await execute_pdp_guarded_tool(
@@ -347,7 +346,7 @@ def register_hrms_mcp_tools(mcp: MCPServer) -> None:
         )
 
         async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
-            req = await leave_service.apply_leave(
+            req = await time_service.apply_leave(
                 db,
                 active_caller,
                 LeaveApplyRequest(
@@ -387,7 +386,7 @@ def register_hrms_mcp_tools(mcp: MCPServer) -> None:
         )
 
         async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
-            doc = await leave_service.read_leave_document(db, active_caller, doc_id, purpose)
+            doc = await time_service.read_leave_document(db, active_caller, doc_id, purpose)
             return {
                 "leave_document_id": str(doc.leave_document_id),
                 "document_id": str(doc.document_id),
