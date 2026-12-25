@@ -100,6 +100,35 @@ def calculate_professional_tax(
     }
 
 
+_DEFAULT_TDS_SLABS: tuple[dict[str, str | None], ...] = (
+    {"upto": "400000.00", "rate": "0.00"},
+    {"upto": "800000.00", "rate": "0.05"},
+    {"upto": "1200000.00", "rate": "0.10"},
+    {"upto": "1600000.00", "rate": "0.15"},
+    {"upto": "2000000.00", "rate": "0.20"},
+    {"upto": "2400000.00", "rate": "0.25"},
+    {"upto": None, "rate": "0.30"},
+)
+
+
+def _compute_progressive_slab_tax(
+    taxable_income: Decimal, slabs: list[dict[str, Any]]
+) -> Decimal:
+    annual_tax = ZERO
+    prev_limit = ZERO
+    for slab in slabs:
+        upper_raw = slab.get("upto")
+        rate = _d(slab.get("rate", "0"))
+        if upper_raw is None:
+            annual_tax += max(taxable_income - prev_limit, ZERO) * rate
+            break
+        upper = _d(upper_raw)
+        if taxable_income > prev_limit:
+            annual_tax += max(min(taxable_income, upper) - prev_limit, ZERO) * rate
+        prev_limit = upper
+    return annual_tax
+
+
 def calculate_monthly_tds(
     projected_annual_gross: Decimal,
     rule_json: dict[str, Any] | None,
@@ -112,18 +141,7 @@ def calculate_monthly_tds(
     std_deduction = _d(cfg.get("standard_deduction", "75000.00"))
     rebate_limit = _d(cfg.get("rebate_limit", "1200000.00"))
     cess_rate = _d(cfg.get("cess_rate", str(DEFAULT_HEALTH_EDUCATION_CESS)))
-    slabs: list[dict[str, Any]] = list(
-        cfg.get("slabs")
-        or [
-            {"upto": "400000.00", "rate": "0.00"},
-            {"upto": "800000.00", "rate": "0.05"},
-            {"upto": "1200000.00", "rate": "0.10"},
-            {"upto": "1600000.00", "rate": "0.15"},
-            {"upto": "2000000.00", "rate": "0.20"},
-            {"upto": "2400000.00", "rate": "0.25"},
-            {"upto": None, "rate": "0.30"},
-        ]
-    )
+    slabs = list(cfg.get("slabs") or _DEFAULT_TDS_SLABS)
 
     taxable_income = max(projected_annual_gross - std_deduction, ZERO)
     if taxable_income <= rebate_limit:
@@ -134,21 +152,7 @@ def calculate_monthly_tds(
             "deduction": "0.00",
         }
 
-    annual_tax = ZERO
-    prev_limit = ZERO
-    for slab in slabs:
-        upper_raw = slab.get("upto")
-        rate = _d(slab.get("rate", "0"))
-        if upper_raw is None:
-            slab_amount = max(taxable_income - prev_limit, ZERO)
-            annual_tax += slab_amount * rate
-            break
-        upper = _d(upper_raw)
-        if taxable_income > prev_limit:
-            slab_amount = min(taxable_income, upper) - prev_limit
-            annual_tax += max(slab_amount, ZERO) * rate
-        prev_limit = upper
-
+    annual_tax = _compute_progressive_slab_tax(taxable_income, slabs)
     total_annual_tax = annual_tax * (Decimal("1.00") + cess_rate)
     monthly_tds = _round_money(total_annual_tax / Decimal(MONTHS_IN_YEAR))
     return monthly_tds, {

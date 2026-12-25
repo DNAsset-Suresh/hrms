@@ -1,6 +1,7 @@
 """Tests for Module H7 — Payroll, Statutory Calculators, SoD Finalisation & FMS Boundary."""
 
 from decimal import Decimal
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -9,11 +10,12 @@ from pydantic import ValidationError as PydanticValidationError
 from app.core.auth import CallerIdentity
 from app.core.errors import ForbiddenError
 from app.pdp.engine import ResourceContext, evaluate_policy
-from app.schemas.payroll import EmployeeSalaryAssignRequest
+from app.schemas.payroll import EmployeeSalaryAssignRequest, FmsEventIngestRequest
 from app.services.payroll import (
     assert_finaliser_allowed,
     compute_prorated_gross,
     compute_variance_pct,
+    ingest_fms_event,
 )
 from app.services.statutory import (
     calculate_esi,
@@ -134,3 +136,19 @@ def test_payroll_finalise_enforces_sod_roles_and_mfa() -> None:
         assert verdict.decision == "DENY"
         with pytest.raises(ForbiddenError):
             assert_finaliser_allowed(caller=caller, prepared_by_user_id=preparer_id)
+
+
+@pytest.mark.asyncio
+async def test_ingest_fms_event_deduplicates_duplicate_message_ids() -> None:
+    session = AsyncMock()
+    session.execute = AsyncMock(
+        return_value=type("R", (), {"scalar_one_or_none": lambda self: "msg-dup-1"})()
+    )
+    payload = FmsEventIngestRequest(
+        message_id="msg-dup-1",
+        event_type="SalaryPaymentCompleted",
+        correlation_id="corr-dup-1",
+        payload={"payroll_run_id": str(uuid4())},
+    )
+    res = await ingest_fms_event(session, payload)
+    assert res == {"status": "DUPLICATE_IGNORED", "message_id": "msg-dup-1"}

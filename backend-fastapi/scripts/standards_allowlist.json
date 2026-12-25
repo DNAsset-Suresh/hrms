@@ -9,7 +9,6 @@
     "app/services/employees.py": 576,
     "app/services/lifecycle.py": 1033,
     "app/services/org.py": 658,
-    "app/services/payroll.py": 1030,
     "app/services/reporting.py": 460
   },
   "legacy_python_functions": {
@@ -49,16 +48,8 @@
     "app/services/org.py:create_branch": 55,
     "app/services/org.py:create_reporting_line": 56,
     "app/services/org.py:get_org_chart": 59,
-    "app/services/payroll.py:assign_employee_salary": 62,
-    "app/services/payroll.py:execute_payroll_run": 213,
-    "app/services/payroll.py:submit_payroll_run": 78,
-    "app/services/payroll.py:finalise_payroll_run": 98,
-    "app/services/payroll.py:get_run_results_for_fms": 51,
-    "app/services/payroll.py:ingest_fms_event": 54,
-    "app/services/payroll.py:get_fms_boundary_projections": 65,
     "app/services/reporting.py:create_export_job": 68,
     "app/services/reporting.py:refresh_reporting_projections": 144,
-    "app/services/statutory.py:calculate_monthly_tds": 57,
     "app/services/talent.py:create_requisition": 53,
     "app/services/talent.py:decide_requisition_step": 80
   },
