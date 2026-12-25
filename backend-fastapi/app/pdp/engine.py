@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+# @nist ac-3 "Centralized RBAC + ABAC access enforcement (default deny)"
+# @nist ac-6 "Least privilege sensitivity class & self/branch scope checks"
+# @nist au-2 "Immutable policy decision and restricted access audit logging"
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal

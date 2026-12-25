@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+# @nist ia-2 "Workforce user authentication via Microsoft Entra ID"
+# @nist ia-5 "Cryptographic JWT/JWKS token validation"
 import json
 from dataclasses import dataclass
 from functools import lru_cache

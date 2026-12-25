@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+# @nist ac-3 "Caller-identity MCP tool access enforcement (channel='AI')"
+# @nist si-10 "Prompt & response PII/salary redaction before audit logging"
+# @nist au-2 "Audited AI tool invocations linked to hr_policy_decisions"
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
