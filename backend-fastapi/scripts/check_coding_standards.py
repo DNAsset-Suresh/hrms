@@ -28,15 +28,18 @@ class StandardsConfig:
 
 
 def load_allowlist(path: Path) -> StandardsConfig:
-    """Load baseline allowlist configuration from JSON."""
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return StandardsConfig(
-        max_file_lines=int(raw["max_python_file_lines"]),
-        max_function_lines=int(raw["max_python_function_lines"]),
-        legacy_files={k: int(v) for k, v in raw["legacy_python_files"].items()},
-        legacy_functions={k: int(v) for k, v in raw["legacy_python_functions"].items()},
-        legacy_router_db_imports=frozenset(raw["legacy_router_db_imports"]),
-    )
+    """Load baseline allowlist configuration from JSON with explicit contextual errors."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return StandardsConfig(
+            max_file_lines=int(raw["max_python_file_lines"]),
+            max_function_lines=int(raw["max_python_function_lines"]),
+            legacy_files={k: int(v) for k, v in raw["legacy_python_files"].items()},
+            legacy_functions={k: int(v) for k, v in raw["legacy_python_functions"].items()},
+            legacy_router_db_imports=frozenset(raw["legacy_router_db_imports"]),
+        )
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid standards allowlist at {path}: {exc}") from exc
 
 
 def _imported_modules(tree: ast.AST) -> list[str]:
@@ -127,10 +130,14 @@ def run_all_checks(backend_root: Path, allowlist_path: Path) -> list[str]:
 
 
 def main() -> int:
-    """CLI entrypoint returning 0 on pass or 1 when violations exist."""
+    """CLI entrypoint returning 0 on pass or 1 when violations/config errors occur."""
     backend_root = Path(__file__).resolve().parent.parent
     allowlist_path = Path(__file__).resolve().parent / "standards_allowlist.json"
-    violations = run_all_checks(backend_root, allowlist_path)
+    try:
+        violations = run_all_checks(backend_root, allowlist_path)
+    except (RuntimeError, SyntaxError, OSError) as exc:
+        print(f"FAIL: {exc}")
+        return 1
     if violations:
         for item in violations:
             print(f"FAIL: {item}")

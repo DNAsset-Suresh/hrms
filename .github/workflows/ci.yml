@@ -110,6 +110,12 @@ jobs:
             -e PORT=8001 -e SERVICE_NAME=ai_assistant -e INTEGRATION_MODE=mock \
             -e DATABASE_URL="" -e DATABASE_SYNC_URL="" \
             btp-hrms:${{ github.sha }}
-          sleep 3
-          curl -fsS http://127.0.0.1:8001/api/v1/health | grep '"database":"disabled-db-less"'
-          docker rm -f hrms-ai-smoke
+          trap 'docker rm -f hrms-ai-smoke' EXIT
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8001/api/v1/health | grep -q '"database":"disabled-db-less"'; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "DB-less ai_assistant health check failed"
+          exit 1

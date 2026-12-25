@@ -5,10 +5,26 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from uuid import UUID
 
+from fastapi import status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import get_settings
+from app.core.errors import AppError
+
+# @nist si-11 "Fail closed with typed 503 AppError when direct DB access is disabled"
+
+
+class DatabaseDisabledError(AppError):
+    """Raised when direct DB access is attempted in a DB-less service profile."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Direct database access is disabled for this service profile.",
+            code="DB_DISABLED",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
 
 settings = get_settings()
 _db_enabled = bool(settings.database_url.strip()) and settings.service_name != "ai_assistant"
@@ -37,9 +53,9 @@ AsyncSessionLocal: async_sessionmaker[AsyncSession] | None = (
 
 
 def get_session_maker() -> async_sessionmaker[AsyncSession]:
-    """Return active async session factory or fail closed when running DB-less."""
+    """Return active async session factory or fail closed with typed 503 AppError."""
     if AsyncSessionLocal is None:
-        raise RuntimeError("Direct PostgreSQL session is disabled (DB-less ai_assistant or empty DATABASE_URL).")
+        raise DatabaseDisabledError()
     return AsyncSessionLocal
 
 

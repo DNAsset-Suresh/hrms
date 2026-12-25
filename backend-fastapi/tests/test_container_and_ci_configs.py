@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import yaml
 from fastapi.testclient import TestClient
@@ -73,6 +75,18 @@ def test_db_less_session_guard_allows_ai_assistant_boot_without_database_url(
         resp = client.get("/api/v1/health")
         assert resp.status_code == 200
         assert resp.json()["database"] == "disabled-db-less"
+
+        # Verify calling an authenticated DB-backed route in DB-less mode returns typed 503 AppError
+        dev_identity = json.dumps({"user_id": str(uuid4()), "roles": ["EMPLOYEE"]})
+        db_resp = client.post(
+            "/api/v1/ai/chat",
+            json={"prompt": "list my branches"},
+            headers={"X-Dev-Identity": dev_identity},
+        )
+        assert db_resp.status_code == 503
+        err_body = db_resp.json()["error"]
+        assert err_body["code"] == "DB_DISABLED"
+        assert "correlation_id" in err_body
     finally:
         monkeypatch.delenv("SERVICE_NAME", raising=False)
         monkeypatch.delenv("DATABASE_URL", raising=False)

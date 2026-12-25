@@ -170,3 +170,34 @@ async def test_outbox_worker_relays_pending_events_and_sanitizes_payload() -> No
     assert row.publish_status == "PUBLISHED"
     assert state.published_events[0]["topic"] == "hrms.payrollrun"
     assert "net_pay" not in state.published_events[0]["payload"]
+
+
+@pytest.mark.asyncio
+async def test_outbox_worker_redacts_error_and_marks_failed_after_max_retries() -> None:
+    failing_bus = AsyncMock()
+    failing_bus.publish_event = AsyncMock(
+        side_effect=UpstreamUnavailableError("service_bus", "timeout with PAN ABCDE1234F")
+    )
+    row = HrOutboxEvent(
+        aggregate_type="PayrollRun",
+        aggregate_id=uuid4(),
+        event_type="PayrollFinalised",
+        event_version=1,
+        correlation_id="corr-worker-fail",
+        payload={"payroll_run_id": str(uuid4())},
+        publish_status="PENDING",
+        retry_count=4,
+    )
+    fake_scalars = SimpleNamespace(all=lambda: [row])
+    fake_result = SimpleNamespace(scalars=lambda: fake_scalars)
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=fake_result)
+
+    summary = await relay_pending_outbox_events(session, failing_bus)
+    assert summary.processed == 1
+    assert summary.published == 0
+    assert summary.failed == 1
+    assert row.retry_count == 5
+    assert row.publish_status == "FAILED"
+    assert row.last_error is not None
+    assert "ABCDE1234F" not in row.last_error
