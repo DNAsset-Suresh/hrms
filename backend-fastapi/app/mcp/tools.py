@@ -26,7 +26,7 @@ from app.schemas.time import AttendancePunchRequest, ExceptionReviewRequest, Lea
 from app.services import attendance as att_service
 from app.services import employees as emp_service
 from app.services import leave as leave_service
-from app.services import org as org_service
+from app.services import organisation as org_service
 from app.services import payroll as payroll_service
 
 

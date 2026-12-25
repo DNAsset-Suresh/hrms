@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -17,7 +17,7 @@ from app.schemas.org import (
     BoardMemberCreate,
     BoardMemberOut,
 )
-from app.services import org as org_service
+from app.services import organisation as org_service
 
 router = APIRouter(prefix="/board", tags=["board"])
 
@@ -60,6 +60,9 @@ async def publish_board_document_route(
 
 @router.get("/documents", response_model=list[BoardDocumentOut])
 async def list_board_documents_route(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_pdp(
@@ -70,4 +73,6 @@ async def list_board_documents_route(
         )
     ),
 ) -> list[BoardDocumentOut]:
-    return await org_service.list_board_documents(session)  # type: ignore[return-value]
+    return await org_service.list_board_documents(
+        session, company_id=caller.company_id, limit=limit, offset=offset
+    )  # type: ignore[return-value]

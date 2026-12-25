@@ -16,7 +16,7 @@ from app.models.h10_governance import HrAiInteractions
 from app.pdp.engine import ResourceContext
 from app.schemas.ai_assistant import AiChatRequest, AiChatResponse
 from app.services import employees as emp_service
-from app.services import org as org_service
+from app.services import organisation as org_service
 from app.services import payroll as payroll_service
 from app.services import performance as perf_service
 from app.services.outbox import enqueue_outbox_event

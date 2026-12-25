@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -33,7 +33,7 @@ from app.schemas.districts import (
     WorkerLocationOut,
     WorkerLocationUpsert,
 )
-from app.services import districts as dist_service
+from app.services import organisation as dist_service
 
 router = APIRouter(tags=["districts-and-crms"])
 
@@ -54,12 +54,15 @@ async def map_branch_district_route(
 async def assign_district_manager_route(
     branch_id: UUID,
     payload: DistrictManagerAssignRequest,
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="BRANCH", domain="config")
     ),
 ) -> dict[str, str]:
-    branch = await dist_service.assign_district_manager(session, branch_id, payload.branch_manager_position_id)
+    branch = await dist_service.assign_district_manager(
+        session, branch_id, payload.branch_manager_position_id, company_id=caller.company_id
+    )
     return {
         "branch_id": str(branch.branch_id),
         "branch_manager_position_id": str(branch.branch_manager_position_id),
@@ -86,6 +89,9 @@ async def upsert_worker_location_route(
 
 @router.get("/districts/offices", response_model=list[CrmsDistrictOfficeOut])
 async def list_crms_district_offices_route(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -96,11 +102,16 @@ async def list_crms_district_offices_route(
         )
     ),
 ) -> list[CrmsDistrictOfficeOut]:
-    return await dist_service.list_crms_district_offices(session)
+    return await dist_service.list_crms_district_offices(
+        session, company_id=caller.company_id, limit=limit, offset=offset
+    )
 
 
 @router.get("/districts/field-officers", response_model=list[CrmsFieldOfficerOut])
 async def list_available_field_officers_route(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -110,11 +121,15 @@ async def list_available_field_officers_route(
         )
     ),
 ) -> list[CrmsFieldOfficerOut]:
-    return await dist_service.list_available_field_officers(session)
+    return await dist_service.list_available_field_officers(
+        session, company_id=caller.company_id, limit=limit, offset=offset
+    )
 
 
 @router.get("/franchises", response_model=list[FranchiseDetailOut])
 async def list_franchises_route(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -125,7 +140,7 @@ async def list_franchises_route(
         )
     ),
 ) -> list[FranchiseDetailOut]:
-    return await dist_service.list_franchises(session)
+    return await dist_service.list_franchises(session, limit=limit, offset=offset)
 
 
 @router.post("/franchises", response_model=FranchiseOut, status_code=status.HTTP_201_CREATED)
@@ -163,6 +178,9 @@ async def update_franchise_status_route(
 @router.get("/franchises/{franchise_id}/staff", response_model=list[CrmsFieldOfficerOut])
 async def list_franchise_staff_route(
     franchise_id: UUID,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -172,7 +190,9 @@ async def list_franchise_staff_route(
         )
     ),
 ) -> list[CrmsFieldOfficerOut]:
-    return await dist_service.list_franchise_staff(session, franchise_id)
+    return await dist_service.list_franchise_staff(
+        session, franchise_id, company_id=caller.company_id, limit=limit, offset=offset
+    )
 
 
 @router.post("/franchises/agreements", response_model=FranchiseAgreementOut, status_code=status.HTTP_201_CREATED)
@@ -242,12 +262,14 @@ async def add_franchise_territory_route(
 
 @router.get("/crms-access/personas", response_model=list[PersonaCatalogueOut])
 async def list_crms_personas_route(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("user.administer", "role.mapping.manage", "employee.view"), resource_type="PERSONA_CATALOGUE", domain="governance")
     ),
 ) -> list[PersonaCatalogueOut]:
-    return await dist_service.list_personas(session)  # type: ignore[return-value]
+    return await dist_service.list_personas(session, limit=limit, offset=offset)  # type: ignore[return-value]
 
 
 @router.post("/crms-access/grants", response_model=AccessGrantOut, status_code=status.HTTP_201_CREATED)

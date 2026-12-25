@@ -8,7 +8,7 @@ from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ValidationAppError
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.districts import FranchiseStatusUpdateRequest
-from app.services.districts import assert_agreement_activatable, check_exclusive_territory_conflict
+from app.services.organisation import assert_agreement_activatable, check_exclusive_territory_conflict
 
 COMPANY_ID = uuid4()
 

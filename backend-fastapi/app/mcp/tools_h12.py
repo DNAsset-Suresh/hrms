@@ -9,7 +9,7 @@ from mcp.server.mcpserver import MCPServer
 from app.core.auth import CallerIdentity
 from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
 from app.pdp.engine import ResourceContext
-from app.services import districts as dist_service
+from app.services import organisation as dist_service
 
 
 def register_h12_mcp_tools(mcp: MCPServer) -> None:

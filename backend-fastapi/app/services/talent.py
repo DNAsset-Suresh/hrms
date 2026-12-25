@@ -32,7 +32,7 @@ from app.schemas.talent import (
     RequisitionCreate,
 )
 from app.services.onboarding import create_prejoining_from_offer
-from app.services.org import assert_position_open_for_requisition
+from app.services.organisation import assert_position_open_for_requisition
 
 
 def build_requisition_approval_steps(reason: str) -> list[tuple[int, str]]:

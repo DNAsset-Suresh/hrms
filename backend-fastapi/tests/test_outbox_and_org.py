@@ -1,22 +1,30 @@
 """Unit and validation tests for Feature 3A (Outbox) and Feature 3B (H1 Organisation)."""
 
+import asyncio
 from datetime import date
 from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError as PydanticValidationError
 
-from app.core.auth import CallerIdentity
-from app.core.errors import ConflictError, ValidationAppError
+from app.api.v1.board import router as board_router
+from app.api.v1.org import router as org_router
+from app.core.auth import CallerIdentity, get_caller_identity
+from app.core.errors import ConflictError, NotFoundError, ValidationAppError, register_exception_handlers
+from app.db.session import get_db
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.org import (
     BoardMemberCreate,
     GradeCreate,
     ReportingLineCreate,
 )
-from app.services.org import (
+from app.services.organisation import (
     assert_position_open_for_requisition,
+    close_branch,
     validate_department_tree_link,
     validate_solid_reporting_cycle,
 )
@@ -167,3 +175,48 @@ def test_org_chart_pdp_allows_branch_manager_and_board_member() -> None:
     )
     assert evaluate_policy(bm, chart_res, "employee.view").decision == "ALLOW"
     assert evaluate_policy(board, chart_res, "org.performance.view").decision == "ALLOW"
+
+
+def test_close_branch_rejects_cross_company_branch_with_404() -> None:
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    session = MagicMock()
+    execute_result = MagicMock()
+    execute_result.scalar_one_or_none.return_value = None
+    session.execute = AsyncMock(return_value=execute_result)
+
+    with pytest.raises(NotFoundError):
+        asyncio.run(close_branch(session, caller, BRANCH_A, date(2027, 2, 1)))
+
+
+def test_org_and_board_list_routes_reject_out_of_bounds_pagination() -> None:
+    app = FastAPI()
+    register_exception_handlers(app)
+    app.include_router(org_router, prefix="/api/v1")
+    app.include_router(board_router, prefix="/api/v1")
+
+    caller = CallerIdentity(
+        user_id=uuid4(),
+        company_id=COMPANY_ID,
+        employee_id=uuid4(),
+        roles=("HR_ADMIN", "BOARD_MEMBER"),
+        mfa_verified=True,
+    )
+    fake_session = MagicMock()
+    fake_session.execute = AsyncMock()
+    fake_session.add = MagicMock()
+    fake_session.commit = AsyncMock()
+
+    async def _override_db():
+        yield fake_session
+
+    app.dependency_overrides[get_caller_identity] = lambda: caller
+    app.dependency_overrides[get_db] = _override_db
+
+    client = TestClient(app)
+    bad_branch_limit = client.get("/api/v1/org/branches?limit=201")
+    bad_dept_offset = client.get("/api/v1/org/departments?offset=-1")
+    bad_board_limit = client.get("/api/v1/board/documents?limit=201")
+
+    assert bad_branch_limit.status_code == 422
+    assert bad_dept_offset.status_code == 422
+    assert bad_board_limit.status_code == 422

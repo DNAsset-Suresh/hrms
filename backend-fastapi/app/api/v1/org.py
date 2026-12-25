@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -32,7 +32,7 @@ from app.schemas.org import (
     TeamCreate,
     TeamOut,
 )
-from app.services import org as org_service
+from app.services import organisation as org_service
 
 router = APIRouter(prefix="/org", tags=["organisation"])
 
@@ -51,6 +51,8 @@ async def create_company_route(
 
 @router.get("/companies", response_model=list[CompanyOut])
 async def list_companies_route(
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -61,7 +63,7 @@ async def list_companies_route(
         )
     ),
 ) -> list[CompanyOut]:
-    return await org_service.list_companies(session)  # type: ignore[return-value]
+    return await org_service.list_companies(session, limit=limit, offset=offset)  # type: ignore[return-value]
 
 
 @router.post("/branches", response_model=BranchOut, status_code=status.HTTP_201_CREATED)
@@ -92,6 +94,8 @@ async def close_branch_route(
 @router.get("/branches", response_model=list[BranchOut])
 async def list_branches_route(
     company_id: UUID | None = None,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
@@ -103,7 +107,9 @@ async def list_branches_route(
         )
     ),
 ) -> list[BranchOut]:
-    return await org_service.list_branches(session, company_id or caller.company_id)  # type: ignore[return-value]
+    return await org_service.list_branches(
+        session, company_id or caller.company_id, limit=limit, offset=offset
+    )  # type: ignore[return-value]
 
 
 @router.post("/departments", response_model=DepartmentOut, status_code=status.HTTP_201_CREATED)
@@ -121,6 +127,9 @@ async def create_department_route(
 @router.get("/departments", response_model=list[DepartmentOut])
 async def list_departments_route(
     branch_id: UUID | None = None,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -131,7 +140,9 @@ async def list_departments_route(
         )
     ),
 ) -> list[DepartmentOut]:
-    return await org_service.list_departments(session, branch_id)  # type: ignore[return-value]
+    return await org_service.list_departments(
+        session, branch_id, company_id=caller.company_id, limit=limit, offset=offset
+    )  # type: ignore[return-value]
 
 
 @router.post("/teams", response_model=TeamOut, status_code=status.HTTP_201_CREATED)
@@ -161,6 +172,8 @@ async def create_designation_route(
 @router.get("/designations", response_model=list[DesignationOut])
 async def list_designations_route(
     company_id: UUID | None = None,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
@@ -172,7 +185,9 @@ async def list_designations_route(
         )
     ),
 ) -> list[DesignationOut]:
-    return await org_service.list_designations(session, company_id or caller.company_id)  # type: ignore[return-value]
+    return await org_service.list_designations(
+        session, company_id or caller.company_id, limit=limit, offset=offset
+    )  # type: ignore[return-value]
 
 
 @router.post("/grades", response_model=GradeOut, status_code=status.HTTP_201_CREATED)
@@ -198,6 +213,8 @@ async def create_grade_route(
 @router.get("/grades", response_model=list[GradeOut])
 async def list_grades_route(
     company_id: UUID | None = None,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
@@ -209,7 +226,9 @@ async def list_grades_route(
         )
     ),
 ) -> list[GradeOut]:
-    return await org_service.list_grades(session, caller, company_id or caller.company_id)
+    return await org_service.list_grades(
+        session, caller, company_id or caller.company_id, limit=limit, offset=offset
+    )
 
 
 @router.post("/positions", response_model=PositionOut, status_code=status.HTTP_201_CREATED)
