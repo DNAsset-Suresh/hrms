@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.models.h2_employees import HrEmployees
 from app.models.h5_attendance import (
     HrAttendancePeriods,
     HrHolidayCalendars,
@@ -27,6 +28,7 @@ from app.schemas.time import (
     ShiftAssignmentCreate,
     ShiftCreate,
 )
+from app.services.organisation.entities import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
 EARTH_RADIUS_METERS = 6371000
@@ -151,7 +153,7 @@ async def create_shift(session: AsyncSession, caller: CallerIdentity, payload: S
 async def create_shift_assignment(
     session: AsyncSession, caller: CallerIdentity, payload: ShiftAssignmentCreate
 ) -> HrShiftAssignments:
-    """Assign a company-owned shift to a branch, team, or employee."""
+    """Assign a company-owned shift to a company branch, team, or employee."""
     shift = (
         await session.execute(
             select(HrShifts.shift_id).where(
@@ -162,6 +164,20 @@ async def create_shift_assignment(
     ).scalar_one_or_none()
     if shift is None:
         raise NotFoundError("Shift")
+    if payload.branch_id is not None:
+        await load_branch_in_company(session, payload.branch_id, caller.company_id)
+    if payload.employee_id is not None:
+        emp = (
+            await session.execute(
+                select(HrEmployees.employee_id).where(
+                    HrEmployees.employee_id == payload.employee_id,
+                    HrEmployees.company_id == caller.company_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if emp is None:
+            raise NotFoundError("Employee")
+
     assignment = HrShiftAssignments(
         shift_id=payload.shift_id,
         branch_id=payload.branch_id,
@@ -226,9 +242,21 @@ async def add_holiday(
 async def create_attendance_period(
     session: AsyncSession, caller: CallerIdentity, payload: AttendancePeriodCreate
 ) -> HrAttendancePeriods:
-    """Create an attendance tracking period in caller's company."""
+    """Create a non-overlapping attendance tracking period in caller's company."""
     if payload.company_id != caller.company_id:
         raise ForbiddenError("Cannot create attendance periods in another company.")
+    overlap = (
+        await session.execute(
+            select(HrAttendancePeriods.attendance_period_id).where(
+                HrAttendancePeriods.company_id == payload.company_id,
+                HrAttendancePeriods.period_start <= payload.period_end,
+                HrAttendancePeriods.period_end >= payload.period_start,
+            )
+        )
+    ).scalar_one_or_none()
+    if overlap is not None:
+        raise ConflictError("Attendance period overlaps an existing period in this company.")
+
     period = HrAttendancePeriods(
         company_id=payload.company_id,
         period_start=payload.period_start,

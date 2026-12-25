@@ -39,13 +39,16 @@ router = APIRouter(prefix="/attendance", tags=["attendance"])
 @router.post("/shifts", response_model=ShiftOut, status_code=status.HTTP_201_CREATED)
 async def create_shift_route(
     payload: ShiftCreate,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("attendance.manage", "org.configure"), resource_type="SHIFT", domain="config")
     ),
 ) -> ShiftOut:
-    return await att_service.create_shift(session, caller, payload)  # type: ignore[return-value]
+    created = await att_service.create_shift(session, caller, payload)
+    response.headers["Location"] = f"/api/v1/attendance/shifts/{created.shift_id}"
+    return created  # type: ignore[return-value]
 
 
 @router.post("/shift-assignments", response_model=ShiftAssignmentOut, status_code=status.HTTP_201_CREATED)
@@ -163,13 +166,16 @@ async def review_exception_route(
 @router.post("/regularisations", response_model=RegularisationOut, status_code=status.HTTP_201_CREATED)
 async def submit_regularisation_route(
     payload: RegularisationCreate,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_pdp("attendance.self", resource_type="ATTENDANCE_REGULARISATION", self_scoped=True)
     ),
 ) -> RegularisationOut:
-    return await att_service.submit_regularisation(session, caller, payload)  # type: ignore[return-value]
+    created = await att_service.submit_regularisation(session, caller, payload)
+    response.headers["Location"] = f"/api/v1/attendance/regularisations/{created.regularisation_id}"
+    return created  # type: ignore[return-value]
 
 
 @router.post("/regularisations/{regularisation_id}/decide", response_model=RegularisationOut)

@@ -15,16 +15,25 @@ from pydantic import ValidationError as PydanticValidationError
 from app.api.v1.attendance import router as attendance_router
 from app.api.v1.leave import router as leave_router
 from app.core.auth import CallerIdentity, get_caller_identity
-from app.core.errors import ForbiddenError, NotFoundError, register_exception_handlers
+from app.core.errors import (
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationAppError,
+    register_exception_handlers,
+)
 from app.db.session import get_db
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.time import (
     AttendancePeriodCreate,
     DevicePunchRow,
+    ExceptionReviewRequest,
     LeaveApplyRequest,
     LeaveDecideRequest,
+    LeavePolicyCreate,
     LeaveRecommendRequest,
     LeaveTypeCreate,
+    RegularisationCreate,
     RegularisationDecide,
     ShiftCreate,
 )
@@ -41,6 +50,7 @@ from app.services.time import (
     read_leave_document,
     recommend_leave,
     resolve_effective_shift,
+    review_attendance_exception,
     strip_unconsented_geotag,
 )
 
@@ -313,3 +323,65 @@ def test_time_create_routes_set_location_headers(monkeypatch: pytest.MonkeyPatch
     assert p_resp.headers["Location"] == f"/api/v1/attendance/periods/{period_id}"
     assert l_resp.status_code == 201
     assert l_resp.headers["Location"] == f"/api/v1/leave/requests/{req_id}"
+
+
+def test_regularisation_and_leave_policy_validation_and_exception_conflict() -> None:
+    with pytest.raises(PydanticValidationError, match="requested_in_at"):
+        RegularisationCreate(attendance_record_id=uuid4(), reason="Missing both timestamps")
+
+    with pytest.raises(PydanticValidationError, match="valid_until"):
+        LeavePolicyCreate(
+            leave_type_id=uuid4(),
+            annual_entitlement=Decimal(12),
+            valid_from=date(2027, 6, 1),
+            valid_until=date(2027, 1, 1),
+        )
+
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    already_reviewed = MagicMock(review_status="ACCEPTED")
+    res_exc = MagicMock()
+    res_exc.scalar_one_or_none.return_value = already_reviewed
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=res_exc)
+
+    with pytest.raises(ConflictError, match="already been reviewed"):
+        asyncio.run(
+            review_attendance_exception(
+                session,
+                caller,
+                uuid4(),
+                ExceptionReviewRequest(review_status="REJECTED"),
+            )
+        )
+
+
+def test_decide_regularisation_blocks_inverted_resulting_punches_with_422() -> None:
+    caller = CallerIdentity(user_id=uuid4(), company_id=COMPANY_ID, roles=("HR_ADMIN",))
+    reg_obj = MagicMock(
+        request_status="PENDING",
+        attendance_record_id=uuid4(),
+        requested_in_at=datetime(2027, 2, 10, 19, 0, tzinfo=UTC),
+        requested_out_at=None,
+    )
+    rec_obj = MagicMock(
+        attendance_period_id=uuid4(),
+        check_in_at=datetime(2027, 2, 10, 9, 0, tzinfo=UTC),
+        check_out_at=datetime(2027, 2, 10, 18, 0, tzinfo=UTC),
+    )
+    period_obj = MagicMock(locked_at=None)
+    r1, r2, r3 = MagicMock(), MagicMock(), MagicMock()
+    r1.scalar_one_or_none.return_value = reg_obj
+    r2.scalar_one_or_none.return_value = rec_obj
+    r3.scalar_one.return_value = period_obj
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=[r1, r2, r3])
+
+    with pytest.raises(ValidationAppError, match="after check_in_at"):
+        asyncio.run(
+            decide_regularisation(
+                session,
+                caller,
+                uuid4(),
+                RegularisationDecide(decision="APPROVED"),
+            )
+        )

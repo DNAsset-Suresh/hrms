@@ -180,6 +180,8 @@ class RegularisationCreate(BaseModel):
 
     @model_validator(mode="after")
     def check_times(self) -> RegularisationCreate:
+        if self.requested_in_at is None and self.requested_out_at is None:
+            raise ValueError("Provide at least one of requested_in_at or requested_out_at.")
         if self.requested_in_at and self.requested_out_at and self.requested_out_at <= self.requested_in_at:
             raise ValueError("requested_out_at must be after requested_in_at.")
         return self
@@ -235,6 +237,12 @@ class LeavePolicyCreate(BaseModel):
     approval_chain_json: dict[str, Any] = Field(default_factory=lambda: {"recommend": True, "hr_over_days": 3})
     valid_from: date
     valid_until: date | None = None
+
+    @model_validator(mode="after")
+    def check_dates(self) -> LeavePolicyCreate:
+        if self.valid_until is not None and self.valid_until < self.valid_from:
+            raise ValueError("valid_until must be on or after valid_from.")
+        return self
 
 
 class LeavePolicyOut(BaseModel):

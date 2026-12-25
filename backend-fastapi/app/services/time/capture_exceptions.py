@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
@@ -180,43 +180,53 @@ async def _upsert_device_record(
         existing.check_out_at = out_at
 
 
+async def _resolve_period_cached(
+    session: AsyncSession,
+    cache: dict[date, HrAttendancePeriods],
+    company_id: UUID,
+    work_date: date,
+) -> HrAttendancePeriods:
+    if work_date not in cache:
+        cache[work_date] = await find_open_period(session, company_id, work_date)
+    return cache[work_date]
+
+
 async def import_device_punches(
     session: AsyncSession, caller: CallerIdentity, payload: DevicePunchImportRequest
 ) -> HrAttendanceImports:
     """Import deduplicated biometric punch batches for a branch in caller's company."""
     await load_branch_in_company(session, payload.branch_id, caller.company_id)
     merged = merge_duplicate_punches(payload.rows)
-    employees = (
-        await session.execute(select(HrEmployees).where(HrEmployees.company_id == caller.company_id))
-    ).scalars().all()
-    emp_by_code = {e.employee_number.upper(): e for e in employees}
+    codes = list({emp_code for emp_code, _ in merged})
+    emp_rows = (
+        await session.execute(
+            select(HrEmployees.employee_id, HrEmployees.employee_number).where(
+                HrEmployees.company_id == caller.company_id,
+                func.upper(HrEmployees.employee_number).in_(codes),
+            )
+        )
+    ).all()
+    emp_id_by_code = {str(r.employee_number).upper(): r.employee_id for r in emp_rows}
 
     matched_count = 0
+    period_cache: dict[date, HrAttendancePeriods] = {}
     for (emp_code, work_date), (in_at, out_at) in merged.items():
-        emp = emp_by_code.get(emp_code)
-        if emp is None:
+        emp_id = emp_id_by_code.get(emp_code)
+        if emp_id is None:
             continue
-        period = await find_open_period(session, caller.company_id, work_date)
+        period = await _resolve_period_cached(session, period_cache, caller.company_id, work_date)
         if period.locked_at is not None:
             continue
         matched_count += 1
         await _upsert_device_record(
-            session,
-            caller,
-            employee_id=emp.employee_id,
-            work_date=work_date,
-            period_id=period.attendance_period_id,
-            in_at=in_at,
-            out_at=out_at,
+            session, caller, employee_id=emp_id, work_date=work_date,
+            period_id=period.attendance_period_id, in_at=in_at, out_at=out_at,
         )
 
     imp = HrAttendanceImports(
-        branch_id=payload.branch_id,
-        document_id=payload.document_id,
-        row_count=len(payload.rows),
-        matched_count=matched_count,
-        import_status="PROCESSED",
-        created_by_user_id=caller.user_id,
+        branch_id=payload.branch_id, document_id=payload.document_id,
+        row_count=len(payload.rows), matched_count=matched_count,
+        import_status="PROCESSED", created_by_user_id=caller.user_id,
     )
     session.add(imp)
     await session.commit()
@@ -309,6 +319,8 @@ async def review_attendance_exception(
     ).scalar_one_or_none()
     if exc is None:
         raise NotFoundError("Attendance exception")
+    if exc.review_status != "OPEN":
+        raise ConflictError("Attendance exception has already been reviewed.")
 
     await _authorize_exception_review(session, caller, exc)
     exc.review_status = payload.review_status
@@ -368,6 +380,22 @@ async def _load_pending_regularisation_in_company(
     return reg
 
 
+def _apply_approved_regularisation(
+    rec: HrAttendanceRecords, reg: HrAttendanceRegularisations
+) -> None:
+    eff_in = reg.requested_in_at if reg.requested_in_at is not None else rec.check_in_at
+    eff_out = reg.requested_out_at if reg.requested_out_at is not None else rec.check_out_at
+    if eff_in is not None and eff_out is not None:
+        if eff_out <= eff_in:
+            raise ValidationAppError("check_out_at must be after check_in_at.")
+        if (eff_out - eff_in) > MAX_PUNCH_DURATION:
+            raise ValidationAppError("Attendance punch duration cannot exceed 24 hours.")
+    rec.check_in_at = eff_in
+    rec.check_out_at = eff_out
+    rec.source = "REGULARISED"
+    rec.day_status = "PRESENT"
+
+
 # @nist ac-6 "Require HR_ADMIN approval to modify attendance in a locked period"
 async def decide_regularisation(
     session: AsyncSession,
@@ -395,12 +423,7 @@ async def decide_regularisation(
     reg.request_status = payload.decision
     reg.decided_by_user_id = caller.user_id
     if payload.decision == "APPROVED":
-        if reg.requested_in_at is not None:
-            rec.check_in_at = reg.requested_in_at
-        if reg.requested_out_at is not None:
-            rec.check_out_at = reg.requested_out_at
-        rec.source = "REGULARISED"
-        rec.day_status = "PRESENT"
+        _apply_approved_regularisation(rec, reg)
 
     await session.commit()
     await session.refresh(reg)

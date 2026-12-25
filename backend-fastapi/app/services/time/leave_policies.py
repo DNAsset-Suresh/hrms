@@ -20,6 +20,7 @@ from app.models.h6_leave import (
 )
 from app.schemas.time import LeaveAccrualRequest, LeavePolicyCreate, LeaveTypeCreate
 from app.services.employee.directory import load_employee_and_primary_assignment
+from app.services.organisation.entities import load_branch_in_company
 
 DEFAULT_WEEKEND_WEEKDAYS = frozenset({5, 6})
 
@@ -118,6 +119,8 @@ async def create_leave_policy(
     ).scalar_one_or_none()
     if lt is None:
         raise NotFoundError("Leave type")
+    if payload.branch_id is not None:
+        await load_branch_in_company(session, payload.branch_id, caller.company_id)
     policy = HrLeavePolicies(
         leave_type_id=payload.leave_type_id,
         branch_id=payload.branch_id,
