@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
+from app.core.errors import ValidationAppError
 from app.models.h1_org import HrReportingLines
 from app.models.h2_employees import (
     HrEmployeeAssignments,
@@ -189,6 +190,13 @@ async def _apply_salary_payment_completed(session: AsyncSession, run_uuid: UUID)
     )
 
 
+def _parse_event_uuid(raw: Any, *, field: str) -> UUID:
+    try:
+        return UUID(str(raw))
+    except (TypeError, ValueError) as exc:
+        raise ValidationAppError(f"Invalid UUID for '{field}' in FMS event payload.") from exc
+
+
 async def ingest_fms_event(session: AsyncSession, payload: FmsEventIngestRequest) -> dict[str, Any]:
     """Idempotently consume SalaryPaymentCompleted & ExpenseApproved from BTP FMS (Flow #20)."""
     dup = (
@@ -199,6 +207,12 @@ async def ingest_fms_event(session: AsyncSession, payload: FmsEventIngestRequest
     if dup is not None:
         return {"status": "DUPLICATE_IGNORED", "message_id": payload.message_id}
 
+    run_uuid = (
+        _parse_event_uuid(payload.payload["payroll_run_id"], field="payroll_run_id")
+        if payload.event_type == "SalaryPaymentCompleted" and payload.payload.get("payroll_run_id")
+        else None
+    )
+
     session.add(
         HrInboxEvent(
             message_id=payload.message_id,
@@ -208,8 +222,8 @@ async def ingest_fms_event(session: AsyncSession, payload: FmsEventIngestRequest
             payload=payload.payload,
         )
     )
-    if payload.event_type == "SalaryPaymentCompleted" and payload.payload.get("payroll_run_id"):
-        await _apply_salary_payment_completed(session, UUID(str(payload.payload["payroll_run_id"])))
+    if run_uuid is not None:
+        await _apply_salary_payment_completed(session, run_uuid)
 
     await session.commit()
     return {"status": "PROCESSED", "message_id": payload.message_id, "event_type": payload.event_type}

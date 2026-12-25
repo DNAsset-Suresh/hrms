@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError as PydanticValidationError
 
 from app.core.auth import CallerIdentity
-from app.core.errors import ForbiddenError
+from app.core.errors import ForbiddenError, ValidationAppError
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.payroll import EmployeeSalaryAssignRequest, FmsEventIngestRequest
 from app.services.payroll import (
@@ -17,6 +17,7 @@ from app.services.payroll import (
     compute_variance_pct,
     ingest_fms_event,
 )
+from app.services.payroll.calculator import _sum_pending_fms_reimbursements
 from app.services.statutory import (
     calculate_esi,
     calculate_lwf,
@@ -152,3 +153,35 @@ async def test_ingest_fms_event_deduplicates_duplicate_message_ids() -> None:
     )
     res = await ingest_fms_event(session, payload)
     assert res == {"status": "DUPLICATE_IGNORED", "message_id": "msg-dup-1"}
+
+
+@pytest.mark.asyncio
+async def test_ingest_fms_event_rejects_malformed_run_uuid_with_422_app_error() -> None:
+    session = AsyncMock()
+    session.execute = AsyncMock(
+        return_value=type("R", (), {"scalar_one_or_none": lambda self: None})()
+    )
+    payload = FmsEventIngestRequest(
+        message_id="msg-bad-uuid-1",
+        event_type="SalaryPaymentCompleted",
+        correlation_id="corr-bad-uuid",
+        payload={"payroll_run_id": "not-a-valid-uuid"},
+    )
+    with pytest.raises(ValidationAppError, match="payroll_run_id"):
+        await ingest_fms_event(session, payload)
+
+
+@pytest.mark.asyncio
+async def test_fms_reimbursement_rejects_malformed_decimal_amount_with_422_app_error() -> None:
+    emp_id = uuid4()
+    bad_event = type(
+        "E",
+        (),
+        {"payload": {"employee_id": str(emp_id), "reimbursement_route": "PAYROLL", "approved_amount": "NaN-bad"}},
+    )()
+    fake_scalars = type("S", (), {"all": lambda self: [bad_event]})()
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=type("R", (), {"scalars": lambda self: fake_scalars})())
+
+    with pytest.raises(ValidationAppError, match="approved_amount"):
+        await _sum_pending_fms_reimbursements(session, emp_id)

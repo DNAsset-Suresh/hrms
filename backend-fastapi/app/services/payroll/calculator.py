@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -159,8 +159,12 @@ async def _sum_pending_fms_reimbursements(session: AsyncSession, employee_id: UU
     target_emp = str(employee_id)
     for row in inbox_rows:
         data = row.payload or {}
-        if data.get("employee_id") == target_emp and data.get("reimbursement_route") == "PAYROLL":
+        if data.get("employee_id") != target_emp or data.get("reimbursement_route") != "PAYROLL":
+            continue
+        try:
             total += Decimal(str(data.get("approved_amount", "0.00")))
+        except InvalidOperation as exc:
+            raise ValidationAppError("Malformed approved_amount in FMS reimbursement event.") from exc
     return total.quantize(TWO_DP, rounding=ROUND_HALF_UP)
 
 

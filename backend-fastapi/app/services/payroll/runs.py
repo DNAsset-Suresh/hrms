@@ -22,7 +22,6 @@ from app.models.h7_payroll import (
     HrPayrollRuns,
     HrPayslips,
 )
-from app.models.outbox import HrInboxEvent
 from app.schemas.payroll import PayrollRunExecuteRequest, PayrollRunOut, PayrollSubmitRequest
 from app.services.outbox import enqueue_outbox_event
 from app.services.payroll.calculator import (
@@ -338,8 +337,3 @@ async def finalise_payroll_run(
     await session.commit()
     await session.refresh(run)
     return _to_run_out(run)
-
-
-async def _unused_inbox_placeholder_check() -> type[HrInboxEvent]:
-    """Retain explicit reference for inbox table readiness checks."""
-    return HrInboxEvent
