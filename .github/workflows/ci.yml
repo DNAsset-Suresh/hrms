@@ -1,0 +1,115 @@
+name: BTP HRMS CI
+
+on:
+  push:
+    branches: [main, feat/fastapi-postgres-mcp]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  backend-quality-and-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4-alpine
+        env:
+          POSTGRES_USER: hrms_app
+          POSTGRES_PASSWORD: hrms_ci_password
+          POSTGRES_DB: hrms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U hrms_app -d hrms"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      APP_ENV: test
+      DATABASE_URL: postgresql+asyncpg://hrms_app:hrms_ci_password@127.0.0.1:5432/hrms
+      DATABASE_SYNC_URL: postgresql+psycopg://hrms_app:hrms_ci_password@127.0.0.1:5432/hrms
+      INTEGRATION_MODE: mock
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python dependencies
+        working-directory: backend-fastapi
+        run: uv sync --frozen --extra dev
+
+      - name: Initialize PostGIS schema & reference seeds
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client
+          PGPASSWORD=hrms_ci_password psql -h 127.0.0.1 -U hrms_app -d hrms -v ON_ERROR_STOP=1 -f backend-fastapi/sql/001_hrms_schema.sql
+          PGPASSWORD=hrms_ci_password psql -h 127.0.0.1 -U hrms_app -d hrms -v ON_ERROR_STOP=1 -f backend-fastapi/sql/002_seed_reference_data.sql
+
+      - name: Run Coding Standards, Ruff, Mypy, Pytest & Worker smoke
+        working-directory: backend-fastapi
+        run: |
+          uv run python scripts/check_coding_standards.py
+          uv run ruff check .
+          uv run mypy app scripts
+          uv run pytest -v
+          uv run python -m app.worker.runner --once
+
+  frontend-quality-and-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install, Lint, Typecheck & Build Frontend
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+          npm run build
+
+  container-build-and-scan:
+    runs-on: ubuntu-latest
+    needs: [backend-quality-and-tests, frontend-quality-and-build]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build HRMS container image
+        run: docker build -t btp-hrms:${{ github.sha }} ./backend-fastapi
+
+      - name: Trivy vulnerability scan (CRITICAL/HIGH gate)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: btp-hrms:${{ github.sha }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Smoke test DB-less ai_assistant container profile
+        run: |
+          docker run -d --name hrms-ai-smoke -p 8001:8001 \
+            -e PORT=8001 -e SERVICE_NAME=ai_assistant -e INTEGRATION_MODE=mock \
+            -e DATABASE_URL="" -e DATABASE_SYNC_URL="" \
+            btp-hrms:${{ github.sha }}
+          sleep 3
+          curl -fsS http://127.0.0.1:8001/api/v1/health | grep '"database":"disabled-db-less"'
+          docker rm -f hrms-ai-smoke

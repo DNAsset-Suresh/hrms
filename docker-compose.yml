@@ -1,0 +1,82 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4-alpine
+    environment:
+      POSTGRES_USER: hrms_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-hrms_local_dev_password}
+      POSTGRES_DB: hrms
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_hrms_data:/var/lib/postgresql/data
+      - ./backend-fastapi/sql/001_hrms_schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./backend-fastapi/sql/002_seed_reference_data.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hrms_app -d hrms"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  hrms-api:
+    build:
+      context: ./backend-fastapi
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      SERVICE_NAME: api
+      INTEGRATION_MODE: ${INTEGRATION_MODE:-mock}
+      PORT: "8000"
+      DATABASE_URL: postgresql+asyncpg://hrms_app:${POSTGRES_PASSWORD:-hrms_local_dev_password}@postgres:5432/hrms
+      DATABASE_SYNC_URL: postgresql+psycopg://hrms_app:${POSTGRES_PASSWORD:-hrms_local_dev_password}@postgres:5432/hrms
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  hrms-ai:
+    build:
+      context: ./backend-fastapi
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      SERVICE_NAME: ai_assistant
+      INTEGRATION_MODE: ${INTEGRATION_MODE:-mock}
+      PORT: "8001"
+      DATABASE_URL: ""
+      DATABASE_SYNC_URL: ""
+      HRMS_API_BASE_URL: http://hrms-api:8000
+    ports:
+      - "8001:8001"
+    depends_on:
+      - hrms-api
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  hrms-worker:
+    build:
+      context: ./backend-fastapi
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      SERVICE_NAME: worker
+      INTEGRATION_MODE: ${INTEGRATION_MODE:-mock}
+      WORKER_INTERVAL_SECONDS: "15"
+      DATABASE_URL: postgresql+asyncpg://hrms_app:${POSTGRES_PASSWORD:-hrms_local_dev_password}@postgres:5432/hrms
+      DATABASE_SYNC_URL: postgresql+psycopg://hrms_app:${POSTGRES_PASSWORD:-hrms_local_dev_password}@postgres:5432/hrms
+    depends_on:
+      postgres:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  pg_hrms_data:

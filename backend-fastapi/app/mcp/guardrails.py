@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import CallerIdentity
 from app.core.errors import AppError, ForbiddenError, UnauthorizedError
 from app.core.logging import get_correlation_id, redact_text
-from app.db.session import AsyncSessionLocal, apply_rls_context
+from app.db.session import apply_rls_context, get_session_maker
 from app.models.h10_governance import HrAiInteractions
 from app.pdp.catalogue import HIGH_IMPACT_ACTIONS
 from app.pdp.engine import PdpDecisionResult, ResourceContext, evaluate_policy, record_policy_decision
@@ -214,5 +214,5 @@ async def execute_pdp_guarded_tool(
     if session is not None:
         return await _run_in_session(session)
 
-    async with AsyncSessionLocal() as new_session:
+    async with get_session_maker()() as new_session:
         return await _run_in_session(new_session)

@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.connectors.protocols import EventBusPort
 from app.connectors.registry import get_connectors
 from app.core.errors import AppError
-from app.db.session import AsyncSessionLocal
+from app.db.session import get_session_maker
 from app.models.outbox import HrOutboxEvent
 from app.services.outbox import sanitize_event_payload
 
@@ -77,7 +77,8 @@ async def relay_pending_outbox_events(
 async def run_worker_once() -> OutboxRelaySummary:
     """Execute one outbox relay pass against PostgreSQL using configured mock/live EventBus."""
     bundle = get_connectors()
-    async with AsyncSessionLocal() as session:
+    session_maker = get_session_maker()
+    async with session_maker() as session:
         return await relay_pending_outbox_events(session, bundle.event_bus)
 
 
