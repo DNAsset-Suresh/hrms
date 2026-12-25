@@ -11,7 +11,8 @@ credentials*.json
 *.pdf
 *.doc
 *.docx
-docs/
+docs/*
+!docs/adr/
 GPS_ATTENDANCE_SETUP.md
 RECRUITMENT_IMPLEMENTATION.md
 *.md
@@ -20,6 +21,7 @@ RECRUITMENT_IMPLEMENTATION.md
 !.agents/**/*.md
 !backend-fastapi/docs/
 !backend-fastapi/docs/**/*.md
+!docs/adr/*.md
 DNAsset-HRMS-Workflow.html
 
 # Reference specification artifacts (local only)
