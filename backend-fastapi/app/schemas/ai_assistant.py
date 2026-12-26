@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MIN_AI_PROMPT_CHARS = 1
 MAX_AI_PROMPT_CHARS = 2000
@@ -20,6 +20,13 @@ class AiChatRequest(BaseModel):
     branch_id: UUID | None = None
     employee_id: UUID | None = None
     purpose: str | None = Field(default=None, max_length=500)
+
+    @field_validator("prompt")
+    @classmethod
+    def _reject_blank_prompt(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Prompt must contain non-whitespace characters.")
+        return value
 
 
 class AiChatResponse(BaseModel):

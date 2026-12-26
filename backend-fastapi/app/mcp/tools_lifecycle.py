@@ -7,7 +7,12 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
-from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller, parse_mcp_uuid
+from app.mcp.guardrails import (
+    execute_pdp_guarded_tool,
+    get_mcp_caller,
+    parse_mcp_uuid,
+    register_domain_mcp_tools,
+)
 from app.pdp.engine import ResourceContext
 from app.services import lifecycle as lifecycle_service
 
@@ -60,5 +65,4 @@ async def lifecycle_terminate_employee(employee_id: str, reason: str) -> dict[st
 
 def register_lifecycle_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H4 lifecycle tools on the FastMCP server."""
-    for tool_fn in (lifecycle_list_events, lifecycle_terminate_employee):
-        mcp.add_tool(tool_fn)
+    register_domain_mcp_tools(mcp, (lifecycle_list_events, lifecycle_terminate_employee))

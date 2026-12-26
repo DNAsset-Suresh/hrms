@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -21,6 +22,7 @@ from app.mcp.guardrails import (
 )
 from app.mcp.server import mcp
 from app.pdp.engine import ResourceContext
+from app.schemas.reporting import ReportingQueryRequest
 
 COMPANY_ID = uuid4()
 BRANCH_A = uuid4()
@@ -252,3 +254,53 @@ async def test_mcp_parsers_and_app_error_redacted_audit_logging() -> None:
     assert "95,000" not in out["message"]
     assert len(added) == 2
     assert session.commit.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_call_tool_returns_structured_validation_and_internal_errors() -> None:
+    hr = _caller("HR_ADMIN", branch_ids=(BRANCH_A,), mfa=True)
+    with bind_mcp_caller(hr):
+        call_res = await mcp.call_tool("employee_get_profile", {"employee_id": "not-a-uuid"})
+    payload = call_res.structured_content
+    assert payload is not None
+    assert payload["allowed"] is False
+    assert payload["decision"] == "DENY"
+    assert payload["reason_code"] == "VALIDATION_ERROR"
+    assert "employee_id" in payload["message"]
+
+    session = AsyncMock()
+    session.add = lambda *_args, **_kwargs: None
+    res = ResourceContext(resource_type="REPORTING_PROJECTION", company_id=COMPANY_ID)
+
+    async def _pydantic_bad(_db, _caller):
+        return ReportingQueryRequest(
+            metric_code="HEADCOUNT",
+            from_date=date(2026, 5, 10),
+            to_date=date(2026, 5, 1),
+        )  # type: ignore[return-value]
+
+    async def _unexpected_boom(_db, _caller):
+        raise RuntimeError("secret postgres dsn leaked")
+
+    with bind_mcp_caller(hr):
+        pyd_out = await execute_pdp_guarded_tool(
+            actions=("hr.dashboard.view",),
+            resource=res,
+            prompt_summary="Invalid reporting window",
+            handler=_pydantic_bad,
+            session=session,
+        )
+        err_out = await execute_pdp_guarded_tool(
+            actions=("hr.dashboard.view",),
+            resource=res,
+            prompt_summary="Trigger unexpected crash",
+            handler=_unexpected_boom,
+            session=session,
+        )
+
+    assert pyd_out["allowed"] is False
+    assert pyd_out["reason_code"] == "VALIDATION_ERROR"
+    assert err_out["allowed"] is False
+    assert err_out["reason_code"] == "INTERNAL_ERROR"
+    assert "postgres" not in err_out["message"]
+    assert session.rollback.await_count == 1

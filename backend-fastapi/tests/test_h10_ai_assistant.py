@@ -25,6 +25,9 @@ def test_ai_prompt_length_bounds() -> None:
         AiChatRequest(prompt="")
 
     with pytest.raises(PydanticValidationError):
+        AiChatRequest(prompt="   \t\n ")
+
+    with pytest.raises(PydanticValidationError):
         AiChatRequest(prompt="x" * 2001)
 
 
@@ -114,6 +117,12 @@ async def test_list_ai_interactions_isolates_auditors_by_company() -> None:
         resolved_resources={"company_id": str(other_company), "resource_type": "ORG_CHART"},
         created_at=datetime.now(UTC),
     )
+    unscoped_row = SimpleNamespace(
+        interaction_id=uuid4(),
+        user_id=uuid4(),
+        resolved_resources={"company_id": None, "resource_type": "ORG_CHART"},
+        created_at=datetime.now(UTC),
+    )
 
     class _FakeScalarResult:
         def __init__(self, items):
@@ -131,7 +140,7 @@ async def test_list_ai_interactions_isolates_auditors_by_company() -> None:
 
     class _FakeSession:
         async def execute(self, _stmt):
-            return _FakeResult([own_row, foreign_row])
+            return _FakeResult([own_row, foreign_row, unscoped_row])
 
     cto = CallerIdentity(
         user_id=uuid4(),

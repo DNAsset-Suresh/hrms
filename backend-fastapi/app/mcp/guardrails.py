@@ -5,6 +5,7 @@ from __future__ import annotations
 # @nist ac-3 "Caller-identity MCP tool access enforcement (channel='AI')"
 # @nist si-10 "Prompt & response PII/salary redaction before audit logging"
 # @nist au-2 "Audited AI tool invocations linked to hr_policy_decisions"
+import functools
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
@@ -13,11 +14,13 @@ from datetime import date
 from typing import Any
 from uuid import UUID
 
+from mcp.server.mcpserver import MCPServer
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import AppError, ForbiddenError, UnauthorizedError, ValidationAppError
-from app.core.logging import get_correlation_id, redact_text
+from app.core.logging import get_correlation_id, get_logger, redact_text
 from app.db.session import apply_rls_context, get_session_maker
 from app.models.h10_governance import HrAiInteractions
 from app.pdp.catalogue import HIGH_IMPACT_ACTIONS
@@ -25,6 +28,7 @@ from app.pdp.engine import PdpDecisionResult, ResourceContext, evaluate_policy, 
 
 _mcp_caller_var: ContextVar[CallerIdentity | None] = ContextVar("mcp_caller", default=None)
 _mcp_session_ref_var: ContextVar[str] = ContextVar("mcp_session_ref", default="mcp-stateless")
+logger = get_logger(__name__)
 
 _CURRENCY_PATTERN = re.compile(r"(?:₹|INR\s?)\s?[\d,]+(?:\.\d{1,2})?", re.IGNORECASE)
 _BANK_ACCOUNT_PATTERN = re.compile(r"\b\d{9,18}\b")
@@ -79,6 +83,49 @@ def parse_mcp_date(raw: str, field: str) -> date:
         return date.fromisoformat(raw)
     except (TypeError, ValueError) as exc:
         raise ValidationAppError(f"Invalid ISO date for '{field}'.") from exc
+
+
+def _format_pydantic_error(exc: PydanticValidationError) -> str:
+    errors = exc.errors()
+    if not errors:
+        return "Request validation failed."
+    first = errors[0]
+    loc = ".".join(str(part) for part in first.get("loc", ()) if part)
+    msg = str(first.get("msg", "Invalid input."))
+    return f"{loc}: {msg}" if loc else msg
+
+
+def mcp_safe_tool(fn: Callable[..., Awaitable[dict[str, Any]]]) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Convert pre-execution MCP ValidationAppError/Pydantic errors into structured denials."""
+
+    @functools.wraps(fn)
+    async def _wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return await fn(*args, **kwargs)
+        except ValidationAppError as exc:
+            return {
+                "allowed": False,
+                "decision": "DENY",
+                "reason_code": exc.code,
+                "message": redact_ai_text(exc.message),
+            }
+        except PydanticValidationError as exc:
+            return {
+                "allowed": False,
+                "decision": "DENY",
+                "reason_code": "VALIDATION_ERROR",
+                "message": redact_ai_text(_format_pydantic_error(exc)),
+            }
+
+    return _wrapper
+
+
+def register_domain_mcp_tools(
+    mcp: MCPServer, tools: tuple[Callable[..., Awaitable[dict[str, Any]]], ...]
+) -> None:
+    """Wrap domain MCP tools with structured validation error handling and register them."""
+    for tool_fn in tools:
+        mcp.add_tool(mcp_safe_tool(tool_fn))
 
 
 def build_denial_response(action: str, result: PdpDecisionResult) -> dict[str, Any]:
@@ -193,6 +240,46 @@ async def _audit_and_build_denial(
     return denial
 
 
+async def _handle_tool_exception(
+    db: AsyncSession,
+    exc: Exception,
+    *,
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    effective_action: str,
+    prompt_summary: str,
+    result: PdpDecisionResult,
+    commit: bool,
+) -> dict[str, Any]:
+    if isinstance(exc, AppError):
+        msg = f"Denied ({exc.code}): {exc.message}" if isinstance(exc, ForbiddenError) else exc.message
+        code = exc.code
+    elif isinstance(exc, PydanticValidationError):
+        msg = _format_pydantic_error(exc)
+        code = "VALIDATION_ERROR"
+    else:
+        await db.rollback()
+        logger.exception("Unhandled error executing MCP tool action=%s", effective_action)
+        return {
+            "allowed": False,
+            "decision": "DENY",
+            "reason_code": "INTERNAL_ERROR",
+            "decision_id": str(result.decision_id),
+            "message": "An internal error occurred.",
+        }
+    return await _audit_and_build_denial(
+        db,
+        caller=caller,
+        prompt_summary=prompt_summary,
+        effective_action=effective_action,
+        resource=resource,
+        result=result,
+        reason_code=code,
+        message=msg,
+        commit=commit,
+    )
+
+
 async def _execute_permitted_handler(
     db: AsyncSession,
     *,
@@ -211,17 +298,17 @@ async def _execute_permitted_handler(
     )
     try:
         data = await handler(db, caller)
-    except AppError as exc:
-        msg = f"Denied ({exc.code}): {exc.message}" if isinstance(exc, ForbiddenError) else exc.message
-        return await _audit_and_build_denial(
+    except Exception as exc:
+        if isinstance(exc, UnauthorizedError):
+            raise
+        return await _handle_tool_exception(
             db,
+            exc,
             caller=caller,
-            prompt_summary=prompt_summary,
-            effective_action=effective_action,
             resource=resource,
+            effective_action=effective_action,
+            prompt_summary=prompt_summary,
             result=result,
-            reason_code=exc.code,
-            message=msg,
             commit=commit,
         )
 

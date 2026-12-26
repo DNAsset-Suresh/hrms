@@ -7,7 +7,12 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
-from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller, parse_mcp_uuid
+from app.mcp.guardrails import (
+    execute_pdp_guarded_tool,
+    get_mcp_caller,
+    parse_mcp_uuid,
+    register_domain_mcp_tools,
+)
 from app.pdp.engine import ResourceContext
 from app.services import payroll as payroll_service
 
@@ -129,10 +134,12 @@ async def payroll_finalize_run(payroll_run_id: str, purpose: str | None = None) 
 
 def register_payroll_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H7 payroll tools on the FastMCP server."""
-    for tool_fn in (
-        payroll_get_my_payslips,
-        payroll_get_run_summary,
-        payroll_list_branch_salaries,
-        payroll_finalize_run,
-    ):
-        mcp.add_tool(tool_fn)
+    register_domain_mcp_tools(
+        mcp,
+        (
+            payroll_get_my_payslips,
+            payroll_get_run_summary,
+            payroll_list_branch_salaries,
+            payroll_finalize_run,
+        ),
+    )

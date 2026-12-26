@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 
-from app.mcp.guardrails import get_mcp_caller
+from app.mcp.guardrails import get_mcp_caller, register_domain_mcp_tools
 from app.mcp.tools_h12 import register_h12_mcp_tools
 from app.mcp.tools_lifecycle import register_lifecycle_mcp_tools
 from app.mcp.tools_org_emp import register_org_emp_mcp_tools
@@ -72,5 +72,5 @@ def register_hrms_mcp_tools(mcp: MCPServer) -> None:
         register_h12_mcp_tools,
     ):
         registrar(mcp)
-    mcp.add_tool(governance_explain_policy)
+    register_domain_mcp_tools(mcp, (governance_explain_policy,))
     mcp.resource("hrms://policies/sensitivity-classes")(resource_sensitivity_classes)

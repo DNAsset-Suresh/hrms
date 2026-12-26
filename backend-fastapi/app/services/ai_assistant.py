@@ -312,21 +312,28 @@ async def handle_ai_chat(
 
 
 async def list_ai_interactions(
-    session: AsyncSession, caller: CallerIdentity, *, limit: int = 50
+    session: AsyncSession, caller: CallerIdentity, *, limit: int = 50, offset: int = 0
 ) -> list[HrAiInteractions]:
-    """List redacted AI interaction logs scoped to caller or company security auditor."""
-    stmt = select(HrAiInteractions).order_by(HrAiInteractions.created_at.desc())
+    """List redacted AI interaction logs strictly scoped to caller or caller's company auditor."""
+    bounded_limit = min(max(limit, 1), 100)
+    bounded_offset = max(offset, 0)
+    stmt = select(HrAiInteractions).order_by(
+        HrAiInteractions.created_at.desc(), HrAiInteractions.interaction_id.desc()
+    )
     is_auditor = "CTO" in caller.roles or "OVERALL_ADMIN" in caller.roles
     if not is_auditor:
-        stmt = stmt.where(HrAiInteractions.user_id == caller.user_id)
-        return list((await session.execute(stmt.limit(min(limit, 100)))).scalars().all())
+        stmt = stmt.where(HrAiInteractions.user_id == caller.user_id).offset(bounded_offset).limit(bounded_limit)
+        return list((await session.execute(stmt)).scalars().all())
 
-    rows = (await session.execute(stmt.limit(min(limit * 3, 300)))).scalars().all()
     company_str = str(caller.company_id)
-    scoped = [
+    stmt = (
+        stmt.where(HrAiInteractions.resolved_resources["company_id"].as_string() == company_str)
+        .offset(bounded_offset)
+        .limit(bounded_limit)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [
         r
         for r in rows
-        if isinstance(r.resolved_resources, dict)
-        and r.resolved_resources.get("company_id") in (None, company_str)
+        if isinstance(r.resolved_resources, dict) and r.resolved_resources.get("company_id") == company_str
     ]
-    return scoped[: min(limit, 100)]

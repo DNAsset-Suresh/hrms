@@ -7,7 +7,12 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
-from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller, parse_mcp_date
+from app.mcp.guardrails import (
+    execute_pdp_guarded_tool,
+    get_mcp_caller,
+    parse_mcp_date,
+    register_domain_mcp_tools,
+)
 from app.pdp.engine import ResourceContext
 from app.schemas.reporting import ExecutiveSummaryRequest, MetricCode, ReportingQueryRequest
 from app.services import reporting as reporting_service
@@ -81,5 +86,4 @@ async def reporting_get_executive_summary(from_date: str, to_date: str) -> dict[
 
 def register_reporting_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-gated HR reporting MCP tools enforcing group_size >= 5."""
-    for tool_fn in (reporting_get_workforce_metrics, reporting_get_executive_summary):
-        mcp.add_tool(tool_fn)
+    register_domain_mcp_tools(mcp, (reporting_get_workforce_metrics, reporting_get_executive_summary))

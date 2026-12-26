@@ -431,12 +431,18 @@ async def decide_regularisation(
 
 
 async def list_open_attendance_exceptions(
-    session: AsyncSession, company_id: UUID, branch_id: UUID
+    session: AsyncSession, company_id: UUID, branch_id: UUID, *, limit: int = 100
 ) -> list[HrAttendanceExceptions]:
-    """List OPEN attendance exceptions after confirming branch belongs to caller's company."""
+    """List bounded OPEN attendance exceptions in a verified company branch."""
     await load_branch_in_company(session, company_id, branch_id)
-    stmt = select(HrAttendanceExceptions).where(
-        HrAttendanceExceptions.branch_id == branch_id,
-        HrAttendanceExceptions.review_status == "OPEN",
+    capped_limit = min(max(limit, 1), 200)
+    stmt = (
+        select(HrAttendanceExceptions)
+        .where(
+            HrAttendanceExceptions.branch_id == branch_id,
+            HrAttendanceExceptions.review_status == "OPEN",
+        )
+        .order_by(HrAttendanceExceptions.created_at.desc(), HrAttendanceExceptions.exception_id)
+        .limit(capped_limit)
     )
     return list((await session.execute(stmt)).scalars().all())

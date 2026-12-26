@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
-from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
+from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller, register_domain_mcp_tools
 from app.pdp.engine import ResourceContext
 from app.services import organisation as dist_service
 
@@ -112,10 +112,12 @@ async def districts_list_franchises() -> dict[str, Any]:
 
 def register_h12_mcp_tools(mcp: MCPServer) -> None:
     """Register read-only PDP-gated H12 MCP tools."""
-    for tool_fn in (
-        districts_list_offices,
-        districts_list_available_field_officers,
-        crms_list_persona_catalogue,
-        districts_list_franchises,
-    ):
-        mcp.add_tool(tool_fn)
+    register_domain_mcp_tools(
+        mcp,
+        (
+            districts_list_offices,
+            districts_list_available_field_officers,
+            crms_list_persona_catalogue,
+            districts_list_franchises,
+        ),
+    )

@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
-from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller
+from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller, register_domain_mcp_tools
 from app.pdp.engine import ResourceContext
 from app.services import performance as perf_service
 
@@ -87,5 +87,4 @@ async def performance_get_my_reviews(review_cycle_code: str | None = None) -> di
 
 def register_performance_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H9 performance tools on the FastMCP server."""
-    for tool_fn in (performance_list_kpis, performance_get_my_reviews):
-        mcp.add_tool(tool_fn)
+    register_domain_mcp_tools(mcp, (performance_list_kpis, performance_get_my_reviews))

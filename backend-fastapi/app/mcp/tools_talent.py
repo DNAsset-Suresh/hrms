@@ -7,7 +7,12 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
-from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller, parse_mcp_uuid
+from app.mcp.guardrails import (
+    execute_pdp_guarded_tool,
+    get_mcp_caller,
+    parse_mcp_uuid,
+    register_domain_mcp_tools,
+)
 from app.pdp.engine import ResourceContext
 from app.services import talent as talent_service
 
@@ -93,9 +98,11 @@ async def onboarding_list_probation_alerts() -> dict[str, Any]:
 
 def register_talent_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-gated recruitment and onboarding MCP tools."""
-    for tool_fn in (
-        talent_list_requisitions,
-        onboarding_get_checklist_status,
-        onboarding_list_probation_alerts,
-    ):
-        mcp.add_tool(tool_fn)
+    register_domain_mcp_tools(
+        mcp,
+        (
+            talent_list_requisitions,
+            onboarding_get_checklist_status,
+            onboarding_list_probation_alerts,
+        ),
+    )

@@ -7,7 +7,12 @@ from typing import Any, Literal
 from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
-from app.mcp.guardrails import execute_pdp_guarded_tool, get_mcp_caller, parse_mcp_uuid
+from app.mcp.guardrails import (
+    execute_pdp_guarded_tool,
+    get_mcp_caller,
+    parse_mcp_uuid,
+    register_domain_mcp_tools,
+)
 from app.pdp.engine import ResourceContext
 from app.schemas.employees import SelfContactCreate
 from app.services import employee as emp_service
@@ -159,11 +164,13 @@ async def me_add_contact(
 
 def register_org_emp_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H1 & H2 MCP tools."""
-    for tool_fn in (
-        org_list_branches,
-        org_get_chart,
-        employee_get_profile,
-        employee_list_statutory_masked,
-        me_add_contact,
-    ):
-        mcp.add_tool(tool_fn)
+    register_domain_mcp_tools(
+        mcp,
+        (
+            org_list_branches,
+            org_get_chart,
+            employee_get_profile,
+            employee_list_statutory_masked,
+            me_add_contact,
+        ),
+    )

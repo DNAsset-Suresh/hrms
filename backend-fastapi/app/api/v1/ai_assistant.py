@@ -28,6 +28,7 @@ async def ai_chat_route(
 @router.get("/interactions", response_model=list[AiInteractionOut])
 async def list_ai_interactions_route(
     limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
@@ -41,4 +42,6 @@ async def list_ai_interactions_route(
     ),
 ) -> list[AiInteractionOut]:
     """Return redacted AI interaction logs scoped to caller or CTO security audit."""
-    return await ai_service.list_ai_interactions(session, caller, limit=limit)  # type: ignore[return-value]
+    return await ai_service.list_ai_interactions(  # type: ignore[return-value]
+        session, caller, limit=limit, offset=offset
+    )

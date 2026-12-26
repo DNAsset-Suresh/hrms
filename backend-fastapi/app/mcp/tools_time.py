@@ -13,6 +13,7 @@ from app.mcp.guardrails import (
     get_mcp_caller,
     parse_mcp_date,
     parse_mcp_uuid,
+    register_domain_mcp_tools,
 )
 from app.pdp.engine import ResourceContext
 from app.schemas.time import AttendancePunchRequest, ExceptionReviewRequest, LeaveApplyRequest
@@ -231,12 +232,14 @@ async def leave_read_document(leave_document_id: str, purpose: str | None = None
 
 def register_time_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H5 & H6 MCP tools."""
-    for tool_fn in (
-        attendance_punch,
-        attendance_list_exceptions,
-        attendance_review_exception,
-        leave_get_my_balance,
-        leave_apply,
-        leave_read_document,
-    ):
-        mcp.add_tool(tool_fn)
+    register_domain_mcp_tools(
+        mcp,
+        (
+            attendance_punch,
+            attendance_list_exceptions,
+            attendance_review_exception,
+            leave_get_my_balance,
+            leave_apply,
+            leave_read_document,
+        ),
+    )
