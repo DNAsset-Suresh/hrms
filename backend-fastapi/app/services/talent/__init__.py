@@ -15,6 +15,7 @@ from app.services.talent.onboarding import (
     create_checklist_template,
     create_prejoining_from_offer,
     instantiate_checklist_from_template,
+    list_employee_onboarding_checklists,
 )
 from app.services.talent.probation import (
     classify_probation_reminder_window,
@@ -45,6 +46,7 @@ __all__ = [
     "decide_probation",
     "decide_requisition_step",
     "instantiate_checklist_from_template",
+    "list_employee_onboarding_checklists",
     "list_probation_alerts",
     "list_requisitions",
     "load_requisition_in_company",

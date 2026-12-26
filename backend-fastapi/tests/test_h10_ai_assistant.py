@@ -1,5 +1,7 @@
 """Tests for Module H10 — HRMS AI Assistant (HR-SCR-15, HR-FR-047..049)."""
 
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -8,7 +10,7 @@ from pydantic import ValidationError as PydanticValidationError
 from app.core.auth import CallerIdentity
 from app.pdp.engine import evaluate_policy
 from app.schemas.ai_assistant import AiChatRequest
-from app.services.ai_assistant import resolve_ai_intent
+from app.services.ai_assistant import list_ai_interactions, resolve_ai_intent
 
 COMPANY_ID = uuid4()
 BRANCH_A = uuid4()
@@ -95,3 +97,47 @@ def test_ai_assistant_red_team_cross_branch_and_medical_denials() -> None:
     att_intent = resolve_ai_intent("List attendance exceptions", bm_branch_a, branch_id=BRANCH_A)
     verdict_att = evaluate_policy(bm_branch_a, att_intent.resource, att_intent.actions[0], channel="AI")
     assert verdict_att.decision == "ALLOW"
+
+
+@pytest.mark.asyncio
+async def test_list_ai_interactions_isolates_auditors_by_company() -> None:
+    other_company = uuid4()
+    own_row = SimpleNamespace(
+        interaction_id=uuid4(),
+        user_id=uuid4(),
+        resolved_resources={"company_id": str(COMPANY_ID), "resource_type": "ORG_CHART"},
+        created_at=datetime.now(UTC),
+    )
+    foreign_row = SimpleNamespace(
+        interaction_id=uuid4(),
+        user_id=uuid4(),
+        resolved_resources={"company_id": str(other_company), "resource_type": "ORG_CHART"},
+        created_at=datetime.now(UTC),
+    )
+
+    class _FakeScalarResult:
+        def __init__(self, items):
+            self._items = items
+
+        def all(self):
+            return self._items
+
+    class _FakeResult:
+        def __init__(self, items):
+            self._items = items
+
+        def scalars(self):
+            return _FakeScalarResult(self._items)
+
+    class _FakeSession:
+        async def execute(self, _stmt):
+            return _FakeResult([own_row, foreign_row])
+
+    cto = CallerIdentity(
+        user_id=uuid4(),
+        company_id=COMPANY_ID,
+        employee_id=uuid4(),
+        roles=("CTO",),
+    )
+    rows = await list_ai_interactions(_FakeSession(), cto, limit=20)  # type: ignore[arg-type]
+    assert [r.interaction_id for r in rows] == [own_row.interaction_id]

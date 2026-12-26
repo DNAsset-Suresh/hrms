@@ -349,3 +349,36 @@ async def activate_joiner(
     await session.commit()
     await session.refresh(prov)
     return prov
+
+
+async def list_employee_onboarding_checklists(
+    session: AsyncSession, company_id: UUID, employee_id: UUID
+) -> list[dict[str, Any]]:
+    """Return company-scoped onboarding checklists with batch-loaded items (avoids N+1)."""
+    checklists = (
+        await session.execute(
+            select(HrChecklists)
+            .join(HrEmployees, HrEmployees.employee_id == HrChecklists.employee_id)
+            .where(HrChecklists.employee_id == employee_id, HrEmployees.company_id == company_id)
+        )
+    ).scalars().all()
+    if not checklists:
+        return []
+    checklist_ids = [ch.checklist_id for ch in checklists]
+    all_items = (
+        await session.execute(select(HrChecklistItems).where(HrChecklistItems.checklist_id.in_(checklist_ids)))
+    ).scalars().all()
+    items_by_checklist: dict[UUID, list[HrChecklistItems]] = {cid: [] for cid in checklist_ids}
+    for item in all_items:
+        items_by_checklist[item.checklist_id].append(item)
+    return [
+        {
+            "checklist_id": str(ch.checklist_id),
+            "checklist_status": ch.checklist_status,
+            "items": [
+                {"item_code": i.item_code, "item_status": i.item_status}
+                for i in items_by_checklist[ch.checklist_id]
+            ],
+        }
+        for ch in checklists
+    ]

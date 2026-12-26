@@ -126,6 +126,91 @@ def _matches_abac_scope(
     return False
 
 
+def _check_role_sensitivity_deny(
+    active_policies: list[RolePolicy],
+    resource: ResourceContext,
+    action: str,
+) -> PdpDecisionResult | None:
+    if not any(resource.sensitivity_class in p.denied_classes for p in active_policies):
+        return None
+    non_self_policies = [p for p in active_policies if p.scope != "SELF"]
+    self_granting = [p for p in active_policies if p.scope == "SELF" and action in p.permissions]
+    if not self_granting and any(resource.sensitivity_class in p.denied_classes for p in non_self_policies):
+        return _deny(
+            "EXPLICIT_DENY",
+            f"Sensitivity class {resource.sensitivity_class} is explicitly denied for caller role.",
+        )
+    return None
+
+
+def _check_step6_purpose_and_mfa(
+    class_allowed: list[RolePolicy],
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    action: str,
+    purpose: str | None,
+) -> PdpDecisionResult | None:
+    sens_rule = SENSITIVITY_CLASSES[resource.sensitivity_class]
+    needs_purpose = sens_rule.requires_purpose or action in PURPOSE_REQUIRED_ACTIONS
+    needs_mfa = sens_rule.requires_mfa_step_up or action in MFA_REQUIRED_ACTIONS
+    is_self_view_only = all(p.scope == "SELF" for p in class_allowed)
+
+    if needs_purpose and not is_self_view_only and not (purpose and purpose.strip()):
+        return _deny("RESTRICTED_CLASS", "A stated business purpose is required for restricted access.")
+    if needs_mfa and not is_self_view_only and not caller.mfa_verified:
+        return _deny("RESTRICTED_CLASS", "Step-up MFA verification is required for restricted access.")
+    return None
+
+
+def _evaluate_policy_steps(
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    action: str,
+    channel: PdpChannel,
+    purpose: str | None,
+) -> PdpDecisionResult:
+    if not caller.is_active:
+        return _deny("MISSING_PERMISSION", "Account is inactive or separated.")
+    if action in caller.explicit_denies or f"class:{resource.sensitivity_class}" in caller.explicit_denies:
+        return _deny("EXPLICIT_DENY", "Access blocked by explicit user override.")
+
+    active_policies = [ROLE_POLICIES[r] for r in caller.roles if r in ROLE_POLICIES]
+    if role_deny := _check_role_sensitivity_deny(active_policies, resource, action):
+        return role_deny
+    if channel == "AI" and action in HIGH_IMPACT_ACTIONS:
+        return _deny(
+            "HIGH_IMPACT_ACTION",
+            f"Action '{action}' is blocked via AI/MCP; complete it in the authorised HRMS UI.",
+        )
+
+    permitting = [p for p in active_policies if action in p.permissions]
+    if not permitting:
+        return _deny("MISSING_PERMISSION", f"No assigned role grants permission '{action}'.")
+
+    in_scope = [p for p in permitting if _matches_abac_scope(p, caller, resource, action)]
+    if not in_scope:
+        return _deny("OUT_OF_SCOPE", f"Resource is outside caller ABAC scope for '{action}'.")
+
+    class_allowed = [p for p in in_scope if resource.sensitivity_class in p.allowed_classes]
+    if not class_allowed:
+        return _deny(
+            "RESTRICTED_CLASS",
+            f"Role is not permitted to access sensitivity class '{resource.sensitivity_class}'.",
+        )
+
+    if step6_deny := _check_step6_purpose_and_mfa(class_allowed, caller, resource, action, purpose):
+        return step6_deny
+
+    return PdpDecisionResult(
+        decision_id=uuid4(),
+        decision="ALLOW",
+        reason_code="ALLOWED",
+        detail="Authorised by RBAC + ABAC policy.",
+        decided_at=datetime.now(UTC),
+        matched_roles=tuple(p.role_code for p in class_allowed),
+    )
+
+
 def evaluate_policy(
     caller: CallerIdentity,
     resource: ResourceContext,
@@ -136,76 +221,8 @@ def evaluate_policy(
 ) -> PdpDecisionResult:
     """Evaluate the 6-step RBAC + ABAC PDP order; any failure returns DENY."""
     try:
-        # Step 1: Account active
-        if not caller.is_active:
-            return _deny("MISSING_PERMISSION", "Account is inactive or separated.")
-
-        # Step 2: Explicit deny overrides any allow
-        if action in caller.explicit_denies or f"class:{resource.sensitivity_class}" in caller.explicit_denies:
-            return _deny("EXPLICIT_DENY", "Access blocked by explicit user override.")
-
-        active_policies = [ROLE_POLICIES[r] for r in caller.roles if r in ROLE_POLICIES]
-        if any(resource.sensitivity_class in p.denied_classes for p in active_policies):
-            # Self-access roles (EMPLOYEE) still allow own medical/payslip unless explicitly denied.
-            non_self_policies = [p for p in active_policies if p.scope != "SELF"]
-            self_granting = [
-                p for p in active_policies if p.scope == "SELF" and action in p.permissions
-            ]
-            if not self_granting and any(
-                resource.sensitivity_class in p.denied_classes for p in non_self_policies
-            ):
-                return _deny(
-                    "EXPLICIT_DENY",
-                    f"Sensitivity class {resource.sensitivity_class} is explicitly denied for caller role.",
-                )
-
-        # AI / MCP guardrail check for high-impact actions (HR-FR-049)
-        if channel == "AI" and action in HIGH_IMPACT_ACTIONS:
-            return _deny(
-                "HIGH_IMPACT_ACTION",
-                f"Action '{action}' is blocked via AI/MCP; complete it in the authorised HRMS UI.",
-            )
-
-        # Step 3: Role permission present
-        permitting = [p for p in active_policies if action in p.permissions]
-        if not permitting:
-            return _deny("MISSING_PERMISSION", f"No assigned role grants permission '{action}'.")
-
-        # Step 4: ABAC scope attributes match
-        in_scope = [p for p in permitting if _matches_abac_scope(p, caller, resource, action)]
-        if not in_scope:
-            return _deny("OUT_OF_SCOPE", f"Resource is outside caller ABAC scope for '{action}'.")
-
-        # Step 5: Sensitivity class allowed for scope-matched role
-        class_allowed = [p for p in in_scope if resource.sensitivity_class in p.allowed_classes]
-        if not class_allowed:
-            return _deny(
-                "RESTRICTED_CLASS",
-                f"Role is not permitted to access sensitivity class '{resource.sensitivity_class}'.",
-            )
-
-        # Step 6: Purpose & MFA step-up where required
-        sens_rule = SENSITIVITY_CLASSES[resource.sensitivity_class]
-        needs_purpose = sens_rule.requires_purpose or action in PURPOSE_REQUIRED_ACTIONS
-        needs_mfa = sens_rule.requires_mfa_step_up or action in MFA_REQUIRED_ACTIONS
-        is_self_view_only = all(p.scope == "SELF" for p in class_allowed)
-
-        if needs_purpose and not is_self_view_only and not (purpose and purpose.strip()):
-            return _deny("RESTRICTED_CLASS", "A stated business purpose is required for restricted access.")
-
-        if needs_mfa and not is_self_view_only and not caller.mfa_verified:
-            return _deny("RESTRICTED_CLASS", "Step-up MFA verification is required for restricted access.")
-
-        return PdpDecisionResult(
-            decision_id=uuid4(),
-            decision="ALLOW",
-            reason_code="ALLOWED",
-            detail="Authorised by RBAC + ABAC policy.",
-            decided_at=datetime.now(UTC),
-            matched_roles=tuple(p.role_code for p in class_allowed),
-        )
+        return _evaluate_policy_steps(caller, resource, action, channel, purpose)
     except Exception:
-        # Fail closed on any unexpected PDP evaluation failure (HR-FSD-030)
         logger.exception("PDP evaluation error; defaulting to DENY.")
         return _deny("MISSING_PERMISSION", "Policy decision engine unavailable; default deny applied.")
 

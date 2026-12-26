@@ -9,12 +9,14 @@ import re
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import date
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
-from app.core.errors import AppError, ForbiddenError, UnauthorizedError
+from app.core.errors import AppError, ForbiddenError, UnauthorizedError, ValidationAppError
 from app.core.logging import get_correlation_id, redact_text
 from app.db.session import apply_rls_context, get_session_maker
 from app.models.h10_governance import HrAiInteractions
@@ -63,6 +65,22 @@ def redact_ai_text(text: str) -> str:
     return _BANK_ACCOUNT_PATTERN.sub("[REDACTED_NUMBER]", step2)
 
 
+def parse_mcp_uuid(raw: str, field: str) -> UUID:
+    """Parse a UUID string or raise a typed 422 ValidationAppError without leaking traces."""
+    try:
+        return UUID(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValidationAppError(f"Invalid UUID for '{field}'.") from exc
+
+
+def parse_mcp_date(raw: str, field: str) -> date:
+    """Parse an ISO YYYY-MM-DD string or raise a typed 422 ValidationAppError."""
+    try:
+        return date.fromisoformat(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValidationAppError(f"Invalid ISO date for '{field}'.") from exc
+
+
 def build_denial_response(action: str, result: PdpDecisionResult) -> dict[str, Any]:
     """Return structured denial naming only reason class without leaking restricted records."""
     response: dict[str, Any] = {
@@ -97,6 +115,7 @@ async def _log_ai_interaction(
         prompt_redacted=redact_ai_text(prompt_summary),
         resolved_action=resolved_action,
         resolved_resources={
+            "company_id": str(resource.company_id),
             "resource_type": resource.resource_type,
             "resource_id": str(resource.resource_id) if resource.resource_id else None,
             "branch_id": str(resource.branch_id) if resource.branch_id else None,
@@ -110,6 +129,164 @@ async def _log_ai_interaction(
     session.add(interaction)
 
 
+def _evaluate_candidate_actions(
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    actions: tuple[str, ...],
+    *,
+    purpose: str | None,
+    high_impact: bool,
+) -> tuple[str, PdpDecisionResult]:
+    """Evaluate primary action under channel='AI', falling back across aliases until ALLOW."""
+    primary_action = actions[0]
+    if high_impact and primary_action not in HIGH_IMPACT_ACTIONS:
+        return primary_action, evaluate_policy(
+            caller, resource, "payroll.finalize", channel="AI", purpose=purpose
+        )
+
+    result = evaluate_policy(caller, resource, primary_action, channel="AI", purpose=purpose)
+    if result.decision == "ALLOW" or len(actions) <= 1:
+        return primary_action, result
+
+    for candidate in actions[1:]:
+        candidate_res = evaluate_policy(caller, resource, candidate, channel="AI", purpose=purpose)
+        if candidate_res.decision == "ALLOW":
+            return candidate, candidate_res
+    return primary_action, result
+
+
+async def _audit_and_build_denial(
+    db: AsyncSession,
+    *,
+    caller: CallerIdentity,
+    prompt_summary: str,
+    effective_action: str,
+    resource: ResourceContext,
+    result: PdpDecisionResult,
+    reason_code: str,
+    message: str,
+    guidance: str | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Log redacted denial to hr_ai_interactions and return structured non-leaking payload."""
+    safe_message = redact_ai_text(message)
+    denial: dict[str, Any] = {
+        "allowed": False,
+        "decision": "DENY",
+        "reason_code": reason_code,
+        "decision_id": str(result.decision_id),
+        "message": safe_message,
+    }
+    if guidance is not None:
+        denial["guidance"] = guidance
+    await _log_ai_interaction(
+        db,
+        caller=caller,
+        prompt_summary=prompt_summary,
+        resolved_action=effective_action,
+        resource=resource,
+        result=result,
+        response_summary=safe_message,
+    )
+    if commit:
+        await db.commit()
+    return denial
+
+
+async def _execute_permitted_handler(
+    db: AsyncSession,
+    *,
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    effective_action: str,
+    prompt_summary: str,
+    result: PdpDecisionResult,
+    handler: Callable[[AsyncSession, CallerIdentity], Awaitable[dict[str, Any]]],
+    commit: bool,
+) -> dict[str, Any]:
+    await apply_rls_context(
+        db,
+        company_id=caller.company_id,
+        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
+    )
+    try:
+        data = await handler(db, caller)
+    except AppError as exc:
+        msg = f"Denied ({exc.code}): {exc.message}" if isinstance(exc, ForbiddenError) else exc.message
+        return await _audit_and_build_denial(
+            db,
+            caller=caller,
+            prompt_summary=prompt_summary,
+            effective_action=effective_action,
+            resource=resource,
+            result=result,
+            reason_code=exc.code,
+            message=msg,
+            commit=commit,
+        )
+
+    await _log_ai_interaction(
+        db,
+        caller=caller,
+        prompt_summary=prompt_summary,
+        resolved_action=effective_action,
+        resource=resource,
+        result=result,
+        response_summary=f"Returned {resource.resource_type} result.",
+    )
+    if commit:
+        await db.commit()
+    return {"allowed": True, "decision_id": str(result.decision_id), "data": data}
+
+
+async def _run_guarded_in_session(
+    db: AsyncSession,
+    *,
+    caller: CallerIdentity,
+    resource: ResourceContext,
+    effective_action: str,
+    purpose: str | None,
+    prompt_summary: str,
+    result: PdpDecisionResult,
+    handler: Callable[[AsyncSession, CallerIdentity], Awaitable[dict[str, Any]]],
+    commit: bool,
+) -> dict[str, Any]:
+    await record_policy_decision(
+        db,
+        caller=caller,
+        resource=resource,
+        action=effective_action,
+        channel="AI",
+        purpose=purpose,
+        result=result,
+    )
+    if result.decision != "ALLOW":
+        denial = build_denial_response(effective_action, result)
+        return await _audit_and_build_denial(
+            db,
+            caller=caller,
+            prompt_summary=prompt_summary,
+            effective_action=effective_action,
+            resource=resource,
+            result=result,
+            reason_code=denial["reason_code"],
+            message=denial["message"],
+            guidance=denial.get("guidance"),
+            commit=commit,
+        )
+
+    return await _execute_permitted_handler(
+        db,
+        caller=caller,
+        resource=resource,
+        effective_action=effective_action,
+        prompt_summary=prompt_summary,
+        result=result,
+        handler=handler,
+        commit=commit,
+    )
+
+
 async def execute_pdp_guarded_tool(
     *,
     actions: tuple[str, ...],
@@ -120,99 +297,28 @@ async def execute_pdp_guarded_tool(
     session: AsyncSession | None = None,
     caller: CallerIdentity | None = None,
     high_impact: bool = False,
+    commit: bool = True,
 ) -> dict[str, Any]:
     """Enforce caller identity, 6-step PDP (channel='AI'), RLS, and redacted AI audit logging."""
     active_caller = caller or get_mcp_caller()
-    primary_action = actions[0]
-    effective_action = primary_action
-
-    # Evaluate PDP under channel='AI' (automatically blocks HIGH_IMPACT_ACTIONS).
-    if high_impact and primary_action not in HIGH_IMPACT_ACTIONS:
-        result = evaluate_policy(active_caller, resource, "payroll.finalize", channel="AI", purpose=purpose)
-    else:
-        result = evaluate_policy(active_caller, resource, primary_action, channel="AI", purpose=purpose)
-        if result.decision != "ALLOW" and len(actions) > 1:
-            for candidate in actions[1:]:
-                candidate_res = evaluate_policy(active_caller, resource, candidate, channel="AI", purpose=purpose)
-                if candidate_res.decision == "ALLOW":
-                    effective_action = candidate
-                    result = candidate_res
-                    break
-
-    async def _run_in_session(db: AsyncSession) -> dict[str, Any]:
-        await record_policy_decision(
-            db,
-            caller=active_caller,
-            resource=resource,
-            action=effective_action,
-            channel="AI",
-            purpose=purpose,
-            result=result,
-        )
-
-        if result.decision != "ALLOW":
-            denial = build_denial_response(effective_action, result)
-            await _log_ai_interaction(
-                db,
-                caller=active_caller,
-                prompt_summary=prompt_summary,
-                resolved_action=effective_action,
-                resource=resource,
-                result=result,
-                response_summary=denial["message"],
-            )
-            await db.commit()
-            return denial
-
-        await apply_rls_context(
-            db,
-            company_id=active_caller.company_id,
-            branch_ids=list(active_caller.assigned_branch_ids) if active_caller.assigned_branch_ids else None,
-        )
-        try:
-            data = await handler(db, active_caller)
-        except ForbiddenError as exc:
-            denial = {
-                "allowed": False,
-                "decision": "DENY",
-                "reason_code": exc.code,
-                "decision_id": str(result.decision_id),
-                "message": f"Denied ({exc.code}): {exc.message}",
-            }
-            await _log_ai_interaction(
-                db,
-                caller=active_caller,
-                prompt_summary=prompt_summary,
-                resolved_action=effective_action,
-                resource=resource,
-                result=result,
-                response_summary=denial["message"],
-            )
-            await db.commit()
-            return denial
-        except AppError as exc:
-            return {
-                "allowed": False,
-                "decision": "DENY",
-                "reason_code": exc.code,
-                "decision_id": str(result.decision_id),
-                "message": exc.message,
-            }
-
-        await _log_ai_interaction(
-            db,
-            caller=active_caller,
-            prompt_summary=prompt_summary,
-            resolved_action=effective_action,
-            resource=resource,
-            result=result,
-            response_summary=f"Returned {resource.resource_type} result.",
-        )
-        await db.commit()
-        return {"allowed": True, "decision_id": str(result.decision_id), "data": data}
-
+    effective_action, result = _evaluate_candidate_actions(
+        active_caller,
+        resource,
+        actions,
+        purpose=purpose,
+        high_impact=high_impact,
+    )
+    kwargs: dict[str, Any] = {
+        "caller": active_caller,
+        "resource": resource,
+        "effective_action": effective_action,
+        "purpose": purpose,
+        "prompt_summary": prompt_summary,
+        "result": result,
+        "handler": handler,
+        "commit": commit,
+    }
     if session is not None:
-        return await _run_in_session(session)
-
+        return await _run_guarded_in_session(session, **kwargs)
     async with get_session_maker()() as new_session:
-        return await _run_in_session(new_session)
+        return await _run_guarded_in_session(new_session, **kwargs)

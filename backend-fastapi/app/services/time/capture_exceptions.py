@@ -428,3 +428,15 @@ async def decide_regularisation(
     await session.commit()
     await session.refresh(reg)
     return reg
+
+
+async def list_open_attendance_exceptions(
+    session: AsyncSession, company_id: UUID, branch_id: UUID
+) -> list[HrAttendanceExceptions]:
+    """List OPEN attendance exceptions after confirming branch belongs to caller's company."""
+    await load_branch_in_company(session, company_id, branch_id)
+    stmt = select(HrAttendanceExceptions).where(
+        HrAttendanceExceptions.branch_id == branch_id,
+        HrAttendanceExceptions.review_status == "OPEN",
+    )
+    return list((await session.execute(stmt)).scalars().all())

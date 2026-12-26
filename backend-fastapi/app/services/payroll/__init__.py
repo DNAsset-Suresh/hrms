@@ -9,6 +9,7 @@ from app.services.payroll.calculator import (
 )
 from app.services.payroll.fms_handoff import (
     create_payroll_export,
+    get_company_payroll_run,
     get_fms_boundary_projections,
     get_run_results_for_fms,
     ingest_fms_event,
@@ -48,6 +49,7 @@ __all__ = [
     "create_statutory_rule",
     "execute_payroll_run",
     "finalise_payroll_run",
+    "get_company_payroll_run",
     "get_fms_boundary_projections",
     "get_run_results_for_fms",
     "ingest_fms_event",

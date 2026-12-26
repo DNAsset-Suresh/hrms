@@ -278,3 +278,15 @@ async def get_fms_boundary_projections(
 
     pairs = (await session.execute(stmt)).all()
     return [await _build_fms_projection_item(session, caller, emp, asgn) for emp, asgn in pairs]
+
+
+async def get_company_payroll_run(
+    session: AsyncSession, company_id: UUID, run_id: UUID
+) -> HrPayrollRuns | None:
+    """Return a payroll run only if its parent period belongs to caller's company."""
+    stmt = (
+        select(HrPayrollRuns)
+        .join(HrPayrollPeriods, HrPayrollPeriods.payroll_period_id == HrPayrollRuns.payroll_period_id)
+        .where(HrPayrollRuns.payroll_run_id == run_id, HrPayrollPeriods.company_id == company_id)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()

@@ -2,22 +2,8 @@
   "max_python_file_lines": 450,
   "max_python_function_lines": 50,
   "max_frontend_file_lines": 400,
-  "legacy_python_files": {
-    "app/mcp/tools.py": 492
-  },
-  "legacy_python_functions": {
-    "app/mcp/guardrails.py:execute_pdp_guarded_tool": 106,
-    "app/mcp/guardrails.py:_run_in_session": 71,
-    "app/mcp/tools.py:register_hrms_mcp_tools": 460,
-    "app/mcp/tools_h12.py:register_h12_mcp_tools": 100,
-    "app/mcp/tools_payroll.py:register_payroll_mcp_tools": 77,
-    "app/mcp/tools_performance.py:register_performance_mcp_tools": 75,
-    "app/mcp/tools_reporting.py:register_reporting_mcp_tools": 68,
-    "app/mcp/tools_talent.py:register_talent_mcp_tools": 96,
-    "app/pdp/engine.py:evaluate_policy": 82,
-    "app/services/ai_assistant.py:resolve_ai_intent": 152,
-    "app/services/ai_assistant.py:handle_ai_chat": 65
-  },
+  "legacy_python_files": {},
+  "legacy_python_functions": {},
   "legacy_router_db_imports": [],
   "legacy_frontend_files": {
     "src/components/AddFilter.tsx": 560,

@@ -9,13 +9,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.auth import CallerIdentity
+from app.core.errors import ValidationAppError
 from app.main import create_app
 from app.mcp.guardrails import (
     bind_mcp_caller,
     execute_pdp_guarded_tool,
     get_mcp_caller,
+    parse_mcp_date,
+    parse_mcp_uuid,
     redact_ai_text,
 )
+from app.mcp.server import mcp
 from app.pdp.engine import ResourceContext
 
 COMPANY_ID = uuid4()
@@ -171,3 +175,80 @@ async def test_mcp_20_cell_policy_matrix_4_4(
 
     assert out["allowed"] is expected_allowed
     assert handler_executed is expected_allowed
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_split_preserves_full_catalogue_and_resource() -> None:
+    tools = await mcp.list_tools()
+    names = {t.name for t in tools}
+    expected = {
+        "org_list_branches",
+        "org_get_chart",
+        "employee_get_profile",
+        "employee_list_statutory_masked",
+        "me_add_contact",
+        "attendance_punch",
+        "attendance_list_exceptions",
+        "attendance_review_exception",
+        "leave_get_my_balance",
+        "leave_apply",
+        "leave_read_document",
+        "payroll_list_branch_salaries",
+        "payroll_finalize_run",
+        "payroll_get_my_payslips",
+        "payroll_get_run_summary",
+        "performance_list_kpis",
+        "performance_get_my_reviews",
+        "reporting_get_workforce_metrics",
+        "reporting_get_executive_summary",
+        "talent_list_requisitions",
+        "onboarding_get_checklist_status",
+        "onboarding_list_probation_alerts",
+        "lifecycle_list_events",
+        "lifecycle_terminate_employee",
+        "districts_list_offices",
+        "districts_list_available_field_officers",
+        "crms_list_persona_catalogue",
+        "districts_list_franchises",
+        "governance_explain_policy",
+    }
+    assert expected.issubset(names)
+    resources = await mcp.list_resources()
+    assert any(str(r.uri) == "hrms://policies/sensitivity-classes" for r in resources)
+
+
+@pytest.mark.asyncio
+async def test_mcp_parsers_and_app_error_redacted_audit_logging() -> None:
+    with pytest.raises(ValidationAppError, match="Invalid UUID"):
+        parse_mcp_uuid("not-a-uuid", "employee_id")
+    with pytest.raises(ValidationAppError, match="Invalid ISO date"):
+        parse_mcp_date("2027-99-99", "work_date")
+
+    hr = _caller("HR_ADMIN", branch_ids=(BRANCH_A,), mfa=True)
+    added: list[object] = []
+    session = AsyncMock()
+    session.add = added.append
+
+    async def _failing_handler(_db, _caller):
+        raise ValidationAppError("Salary ₹95,000 exceeds cap for PAN ABCDE1234F")
+
+    res = ResourceContext(
+        resource_type="EMPLOYEE",
+        company_id=COMPANY_ID,
+        sensitivity_class="CONFIDENTIAL",
+    )
+    with bind_mcp_caller(hr):
+        out = await execute_pdp_guarded_tool(
+            actions=("employee.view",),
+            resource=res,
+            prompt_summary="Inspect record PAN ABCDE1234F",
+            handler=_failing_handler,
+            session=session,
+        )
+
+    assert out["allowed"] is False
+    assert out["reason_code"] == "VALIDATION_ERROR"
+    assert "ABCDE1234F" not in out["message"]
+    assert "95,000" not in out["message"]
+    assert len(added) == 2
+    assert session.commit.await_count == 1
