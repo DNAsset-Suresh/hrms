@@ -29,3 +29,7 @@
 | [0025](0025-database-backed-mock-shared-offices.md) | Mock Mode Checks Shared Offices Against Database Records (amends 0023) | accepted | 2026-12-27 |
 | [0026](0026-department-management-access-and-closing.md) | Who Manages Departments, and How They Are Moved and Removed (amends 0024) | accepted | 2026-12-27 |
 | [0027](0027-designations-kept-separate-from-access-roles.md) | Job Titles Kept Separate From Access Roles; Two-Person Role Mappings (`HR-FR-003`) | accepted | 2026-12-27 |
+| [0028](0028-one-position-is-one-seat.md) | One Position Is One Seat for One Person (`HR-FR-004`) | accepted | 2026-12-28 |
+| [0029](0029-seat-status-is-set-by-the-system.md) | The System Sets Seat Status; an Accepted Offer Reserves the Seat (`HR-FR-004`) | accepted | 2026-12-28 |
+| [0030](0030-how-seat-rules-are-enforced.md) | Seat Rules in One Service, Backed by a Database Index and Daily Refresh (`HR-FR-004`) | accepted | 2026-12-28 |
+| [0031](0031-three-tier-branching.md) | Three-Tier Git Branching, One Feature Branch per Requirement | accepted | 2026-12-28 |
