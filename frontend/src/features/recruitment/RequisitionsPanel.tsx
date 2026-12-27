@@ -234,7 +234,7 @@ export function RequisitionsPanel({
               <label htmlFor="req-pos">Position</label>
               <select id="req-pos" value={positionId} onChange={(e) => setPositionId(e.target.value)}>
                 <option value="">None (proposed designation)</option>
-                {positions.map((p) => (
+                {positions.filter((p) => p.position_status === 'VACANT' && !p.reserved).map((p) => (
                   <option key={p.position_id} value={p.position_id}>{p.position_code}</option>
                 ))}
               </select>

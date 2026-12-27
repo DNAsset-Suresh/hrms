@@ -30,6 +30,7 @@ from app.services.employee.directory import (
     enforce_employee_access,
     load_employee_and_primary_assignment,
 )
+from app.services.organisation.seat_hiring import assert_manager_seat
 from app.services.organisation.shared_offices import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
@@ -91,6 +92,7 @@ async def assign_district_manager(
     if branch is None:
         raise NotFoundError("Branch")
 
+    await assert_manager_seat(session, branch, position_id)
     branch.branch_manager_position_id = position_id
     enqueue_outbox_event(
         session,

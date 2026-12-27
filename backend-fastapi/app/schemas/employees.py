@@ -141,6 +141,10 @@ class AssignmentCreate(BaseModel):
     valid_from: date
 
 
+class AssignmentEnd(BaseModel):
+    valid_until: date
+
+
 class AssignmentOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

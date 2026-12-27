@@ -13,13 +13,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ValidationAppError
 from app.core.logging import get_logger
-from app.db.session import apply_rls_context
+from app.db.session import apply_rls_context, company_wide_rls
 from app.models.h1_org import HrBranches, HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h4_lifecycle import HrAccessProvisioningRequests, HrLifecycleEvents
 from app.models.h12_district import HrAccessGrants
 from app.models.outbox import HrInboxEvent
 from app.services.notifications import create_user_notification
+from app.services.organisation.seats import sync_seats
 from app.services.organisation.shared_offices import enqueue_branch_event
 from app.services.outbox import enqueue_outbox_event
 
@@ -75,6 +76,20 @@ async def _revoke_grants_and_emit(session: AsyncSession, emp: HrEmployees, now: 
     return len(active_grants)
 
 
+async def _release_seats(session: AsyncSession, emp: HrEmployees) -> None:
+    """End the leaver's assignments so their positions can be filled again (HR-FR-004)."""
+    assert emp.separation_date is not None
+    async with company_wide_rls(session, emp.company_id):
+        stmt = select(HrEmployeeAssignments).where(
+            HrEmployeeAssignments.employee_id == emp.employee_id,
+            HrEmployeeAssignments.valid_until.is_(None),
+        )
+        held = (await session.execute(stmt)).scalars().all()
+        for assignment in held:
+            assignment.valid_until = max(emp.separation_date, assignment.valid_from)
+        await sync_seats(session, [a.position_id for a in held])
+
+
 async def _handle_user_disabled(session: AsyncSession, payload: dict[str, Any], now: datetime) -> tuple[InboundStatus, str]:
     target_user_id = _parse_optional_uuid(payload.get("user_id"))
     target_emp_id = _parse_optional_uuid(payload.get("employee_id"))
@@ -95,6 +110,7 @@ async def _handle_user_disabled(session: AsyncSession, payload: dict[str, Any], 
         emp.employee_status = "SEPARATED"
     if emp.separation_date is None:
         emp.separation_date = now.date()
+    await _release_seats(session, emp)
 
     session.add(
         HrLifecycleEvents(

@@ -2,9 +2,9 @@ name: BTP HRMS CI
 
 on:
   push:
-    branches: [main, feat/fastapi-postgres-mcp]
+    branches: [main, development, feat/fastapi-postgres-mcp]
   pull_request:
-    branches: [main]
+    branches: [main, development]
 
 permissions:
   contents: read

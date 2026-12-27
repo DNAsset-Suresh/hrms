@@ -123,6 +123,8 @@ async def test_r1_5_leave_decision_over_3_days_requires_hr_admin() -> None:
 
 async def test_r1_5_flow25_inbound_user_disabled_and_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.worker.r1_inbound.apply_rls_context", AsyncMock())
+    # Releasing the leaver's positions is covered against PostgreSQL in test_hr_fr_004_positions.py.
+    monkeypatch.setattr("app.worker.r1_inbound._release_seats", AsyncMock())
     emp_id, uid = uuid4(), uuid4()
     emp = MagicMock(employee_id=emp_id, user_id=uid, employee_status="ACTIVE", separation_date=None)
     grant = MagicMock(revoked_at=None)

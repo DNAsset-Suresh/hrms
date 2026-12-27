@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any, Literal
 from uuid import UUID
 
@@ -24,6 +25,7 @@ from app.schemas.employees import AssignmentCreate, EmployeeCreate, EmployeeOpti
 from app.services.employee.validators import assert_unique_employee_identity, escape_like_pattern
 from app.services.organisation.departments import assert_unit_accepts_people
 from app.services.organisation.designations import assert_designation_assignable
+from app.services.organisation.seats import claim_seat, seat_claim, sync_seats
 from app.services.organisation.shared_offices import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
@@ -183,12 +185,13 @@ async def create_employee(
     emp = _build_employee_model(caller, payload, normalized_emp_no)
     session.add(emp)
     await session.flush()
-
+    claim = seat_claim(payload, caller.company_id, emp.employee_id, payload.joining_date)
+    department_id, team_id = await claim_seat(session, claim)
     assignment = HrEmployeeAssignments(
         employee_id=emp.employee_id,
         branch_id=payload.branch_id,
-        department_id=payload.department_id,
-        team_id=payload.team_id,
+        department_id=department_id,
+        team_id=team_id,
         designation_id=payload.designation_id,
         position_id=payload.position_id,
         grade_id=payload.grade_id,
@@ -197,6 +200,7 @@ async def create_employee(
         created_by_user_id=caller.user_id,
     )
     session.add(assignment)
+    await sync_seats(session, [payload.position_id])
     enqueue_outbox_event(
         session,
         aggregate_type="EMPLOYEE",
@@ -245,16 +249,22 @@ async def create_assignment(
         session, employee_id, company_id=caller.company_id, for_update=True
     )
     await _assert_assignment_refs_in_company(session, caller.company_id, payload, employee_id=employee_id)
-    if payload.is_primary and current_primary is not None:
-        if payload.valid_from < current_primary.valid_from:
-            raise ValidationAppError("New primary assignment valid_from cannot precede current assignment.")
-        current_primary.valid_until = payload.valid_from
+    replaced = current_primary if payload.is_primary else None
+    if replaced is not None and payload.valid_from < replaced.valid_from:
+        raise ValidationAppError("New primary assignment valid_from cannot precede current assignment.")
+    department_id, team_id = await claim_seat(
+        session,
+        seat_claim(payload, caller.company_id, emp.employee_id, payload.valid_from, replaced),
+    )
+    if replaced is not None:
+        # valid_until is the last day worked, so it is the day before the new one starts.
+        replaced.valid_until = max(payload.valid_from - timedelta(days=1), replaced.valid_from)
 
     assignment = HrEmployeeAssignments(
         employee_id=emp.employee_id,
         branch_id=payload.branch_id,
-        department_id=payload.department_id,
-        team_id=payload.team_id,
+        department_id=department_id,
+        team_id=team_id,
         designation_id=payload.designation_id,
         position_id=payload.position_id,
         grade_id=payload.grade_id,
@@ -264,6 +274,7 @@ async def create_assignment(
     )
     session.add(assignment)
     await session.flush()
+    await sync_seats(session, [payload.position_id, replaced.position_id if replaced else None])
     enqueue_outbox_event(
         session,
         aggregate_type="EMPLOYEE",

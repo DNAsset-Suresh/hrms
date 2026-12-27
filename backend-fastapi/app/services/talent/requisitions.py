@@ -23,6 +23,7 @@ from app.services.organisation import (
     load_branch_in_company,
 )
 from app.services.organisation.designations import assert_designation_assignable
+from app.services.organisation.seat_hiring import assert_seat_recruitable
 
 
 def build_requisition_approval_steps(reason: str) -> list[tuple[int, str]]:
@@ -116,6 +117,10 @@ async def _validate_requisition_inputs(
         if pos is None:
             raise NotFoundError("Position")
         assert_position_open_for_requisition(pos.position_status)
+        await assert_seat_recruitable(
+            session, pos, branch_id=payload.branch_id, department_id=payload.department_id,
+            designation_id=payload.proposed_designation_id, headcount=payload.headcount,
+        )
 
 
 async def create_requisition(

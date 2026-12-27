@@ -168,6 +168,8 @@ export interface PositionOut {
   readonly position_status: string;
   readonly valid_from: string;
   readonly valid_until: string | null;
+  /** Vacant, but promised to someone who has not started. */
+  readonly reserved?: boolean;
 }
 
 export interface PositionCreate {

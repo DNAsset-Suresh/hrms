@@ -19,6 +19,7 @@ from app.core.errors import AppError, ValidationAppError
 from app.core.logging import get_logger, redact_text
 from app.db.session import get_session_maker, ping_database
 from app.models.outbox import HrOutboxEvent
+from app.services.organisation.seats import refresh_seat_statuses, seat_today
 from app.services.outbox import sanitize_event_payload
 from app.worker.r1_inbound import process_inbound_event
 from app.worker.r1_jobs import R1JobName, run_scheduled_r1_job
@@ -202,6 +203,26 @@ async def run_scheduled_r1_pass(
         return await run_scheduled_r1_job(session, job_name, target_date=target_date)
 
 
+async def run_seat_refresh_once() -> int:
+    """Apply position starts and last days that have arrived (HR-FR-004)."""
+    session_maker = get_session_maker()
+    async with session_maker() as session:
+        return await refresh_seat_statuses(session, seat_today())
+
+
+async def _refresh_seats_daily(refreshed_on: date | None) -> date | None:
+    """Run the seat refresh once per business day; a failure is logged and retried next tick."""
+    today = seat_today()
+    if refreshed_on == today:
+        return refreshed_on
+    try:
+        await run_seat_refresh_once()
+    except Exception:
+        logger.exception("Position status refresh failed; retrying on the next tick.")
+        return refreshed_on
+    return today
+
+
 async def check_worker_health() -> None:
     """Verify PostgreSQL readiness for non-HTTP worker container healthchecks."""
     session_maker = get_session_maker()
@@ -214,6 +235,10 @@ async def _run_cli_once(job_name: str, target_date: date | None, *, pump_inbound
         in_sum = await run_inbound_worker_once()
         print(f"Inbound pump complete: {in_sum}")
         return
+    if job_name in ("seat-status", "all"):
+        print(f"Position statuses updated: {await run_seat_refresh_once()}")
+        if job_name == "seat-status":
+            return
     if job_name != "outbox":
         result = await run_scheduled_r1_pass(job_name, target_date=target_date)  # type: ignore[arg-type]
         print(f"Scheduled R1 job '{job_name}' complete: {result}")
@@ -232,7 +257,7 @@ def main() -> None:
     parser.add_argument("--healthcheck", action="store_true", help="Verify DB readiness and exit.")
     parser.add_argument(
         "--job",
-        choices=["outbox", "inbound", "attendance-exceptions", "leave-accruals", "alerts", "housekeeping", "all"],
+        choices=["outbox", "inbound", "attendance-exceptions", "leave-accruals", "alerts", "housekeeping", "seat-status", "all"],
         default="outbox",
         help="Worker job mode to execute.",
     )
@@ -261,7 +286,9 @@ def main() -> None:
         return
 
     async def _loop() -> None:
+        refreshed_on: date | None = None
         while True:
+            refreshed_on = await _refresh_seats_daily(refreshed_on)
             await run_worker_once()
             if args.pump_inbound:
                 await run_inbound_worker_once()

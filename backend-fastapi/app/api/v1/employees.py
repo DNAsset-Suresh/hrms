@@ -14,6 +14,7 @@ from app.pdp.dependencies import require_any_pdp, require_pdp
 from app.pdp.engine import PdpDecisionResult
 from app.schemas.employees import (
     AssignmentCreate,
+    AssignmentEnd,
     AssignmentOut,
     BankAccountCreate,
     BankAccountOut,
@@ -127,6 +128,22 @@ async def create_assignment_route(
     created = await emp_service.create_assignment(session, caller, employee_id, payload)
     response.headers["Location"] = f"/api/v1/employees/{employee_id}/assignments/{created.assignment_id}"
     return created  # type: ignore[return-value]
+
+
+@router.post("/{employee_id}/assignments/{assignment_id}/end", response_model=AssignmentOut)
+async def end_assignment_route(
+    employee_id: UUID,
+    assignment_id: UUID,
+    payload: AssignmentEnd,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_pdp("employee.lifecycle.manage", resource_type="EMPLOYEE_ASSIGNMENT", sensitivity_class="CONFIDENTIAL")
+    ),
+) -> AssignmentOut:
+    return await emp_service.end_assignment(  # type: ignore[return-value]
+        session, caller, employee_id, assignment_id, payload.valid_until
+    )
 
 
 @router.get("/{employee_id}/assignments", response_model=list[AssignmentOut])
