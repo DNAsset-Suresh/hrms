@@ -12,7 +12,7 @@ from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, NotFoundError
 from app.core.logging import get_correlation_id, get_logger
-from app.models.h1_org import HrBranches, HrDesignations
+from app.models.h1_org import HrBranches
 from app.models.h2_employees import HrEmployees
 from app.models.h3_talent import (
     HrApplications,
@@ -21,6 +21,7 @@ from app.models.h3_talent import (
     HrOffers,
     HrRequisitions,
 )
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.talent import (
     ApplicationCreate,
     CandidateCreate,
@@ -29,6 +30,8 @@ from app.schemas.talent import (
     OfferCreate,
     OfferOut,
 )
+from app.services.organisation import assert_unit_accepts_people
+from app.services.organisation.designations import assert_designation_assignable
 from app.services.talent.offer_queries import serialize_offer_for_caller
 from app.services.talent.onboarding import create_prejoining_from_offer
 from app.services.talent.requisitions import load_requisition_in_company
@@ -202,16 +205,7 @@ async def _validate_offer_creation(
     )
     if app_row.application_stage in {"HIRED", "REJECTED"}:
         raise ConflictError(f"Cannot issue offer for {app_row.application_stage} application.")
-    desig = (
-        await session.execute(
-            select(HrDesignations.designation_id).where(
-                HrDesignations.designation_id == payload.designation_id,
-                HrDesignations.company_id == caller.company_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if desig is None:
-        raise NotFoundError("Designation")
+    await assert_designation_assignable(session, caller.company_id, payload.designation_id)
     existing_open = (
         await session.execute(
             select(HrOffers.offer_id).where(
@@ -222,6 +216,16 @@ async def _validate_offer_creation(
     ).scalar_one_or_none()
     if existing_open is not None:
         raise ConflictError("Application already has an active or accepted offer.")
+    unit = (
+        await session.execute(
+            select(HrRequisitions.branch_id, HrRequisitions.department_id).where(
+                HrRequisitions.requisition_id == app_row.requisition_id
+            )
+        )
+    ).one()
+    await assert_unit_accepts_people(
+        session, branch_id=unit.branch_id, department_id=unit.department_id, team_id=None
+    )
     return app_row
 
 
@@ -290,6 +294,7 @@ async def accept_offer(
     connectors: ConnectorBundle | None = None,
 ) -> dict[str, str]:
     """Accept a SENT offer inside caller's company, provisioning PRE_JOINING employee & checklist."""
+    await apply_caller_rls_context(session, caller)
     offer = await _load_offer_for_acceptance(session, caller, offer_id)
     app_row = await _load_application_in_company(
         session, offer.application_id, caller.company_id, for_update=True

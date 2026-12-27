@@ -15,3 +15,17 @@
 | [0011](0011-loop-bound-async-engine-and-single-payout-fms-ledger.md) | Loop-Bound Async Engine Registry and Single-Payout FMS Reimbursement Ledger | accepted | 2026-12-27 |
 | [0012](0012-live-service-bus-cloudevents-dbless-ai-proxy-and-blob-payslips.md) | Live Connector Wiring, Service Bus CloudEvents v1, DB-Less AI Proxy, and Blob-Backed PDF Payslips | accepted | 2026-12-27 |
 | [0013](0013-auth-jwks-rotation-csrf-hardening-and-ci-alignment.md) | Production Auth Hardening, Cookie CSRF Parity, Frontend Query Tuning, and CI Alignment | accepted | 2026-12-27 |
+| [0014](0014-server-side-session-revocation-and-request-size-guards.md) | Server-Side Session Digest Revocation and Edge Request Body Size Limits | accepted | 2026-12-27 |
+| [0015](0015-tenant-org-isolation-and-oracle-free-unmasking.md) | Strict Tenant/Organisation Isolation, Oracle-Free Statutory Unmasking & Proxy Decision Ownership | accepted | 2026-12-27 |
+| [0016](0016-fail-closed-talent-and-lifecycle-abac.md) | Fail-Closed Talent/Lifecycle ABAC, Candidate/Template Tenant Scoping & F&F State Guards | accepted | 2026-12-27 |
+| [0017](0017-file-magic-signature-sha256-and-upload-csrf-parity.md) | Magic-Byte Signature Verification, Download SHA-256 Integrity, Storage Fault Mapping & Upload CSRF Parity | accepted | 2026-12-27 |
+| [0018](0018-time-leave-abac-and-paid-balance-reservation.md) | H5/H6 Time & Leave ABAC Scoping, Shift Team Ownership & Paid Leave Balance Reservation | accepted | 2026-12-27 |
+| [0019](0019-payroll-fms-tenant-abac-locking-and-ui-gating.md) | Payroll & FMS Tenant Validation, Row-Locking Concurrency, Branch ABAC & UI Permission Gating | accepted | 2026-12-27 |
+| [0020](0020-performance-sop-tenant-abac-and-reporting-anonymity.md) | Performance SOP Tenant Isolation, Goals/KPI ABAC, Reporting Consolidation & CSV Safety | accepted | 2026-12-27 |
+| [0021](0021-ai-proxy-fallback-guardrails-and-worker-skip-locked-isolation.md) | AI Proxy Fallback Resilience, Extended Guardrails & Worker Skip-Locked Batch Isolation | accepted | 2026-12-27 |
+| [0022](0022-db-503-fault-containment-and-frontend-chaos-recovery.md) | DB 503 Fault Containment, Typed Network Errors & Chaos Recovery Guarantees | accepted | 2026-12-27 |
+| [0023](0023-hr-fr-001-company-ho-shared-office-boundaries.md) | Company-Head Office Lifecycle, Shared Office Verification & Tenant Boundaries (`HR-FR-001`) | accepted | 2026-12-27 |
+| [0024](0024-overall-admin-company-branch-setup-across-companies.md) | Overall Admin Sets Up Head Office & Branches for Every Company (amends 0015/0023) | accepted | 2026-12-27 |
+| [0025](0025-database-backed-mock-shared-offices.md) | Mock Mode Checks Shared Offices Against Database Records (amends 0023) | accepted | 2026-12-27 |
+| [0026](0026-department-management-access-and-closing.md) | Who Manages Departments, and How They Are Moved and Removed (amends 0024) | accepted | 2026-12-27 |
+| [0027](0027-designations-kept-separate-from-access-roles.md) | Job Titles Kept Separate From Access Roles; Two-Person Role Mappings (`HR-FR-003`) | accepted | 2026-12-27 |

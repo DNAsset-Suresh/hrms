@@ -138,12 +138,35 @@ def aggregate_executive_metrics(
     return summaries, suppressed_count
 
 
+def _resolve_reporting_branch_scope(
+    caller: CallerIdentity,
+    requested_branch_id: UUID | None,
+) -> tuple[bool, list[UUID] | None]:
+    """Resolve branch-restriction mode and allowed branch UUIDs; fail closed for unscoped branch roles."""
+    is_board_or_exec = bool(
+        set(caller.roles) & {"HR_ADMIN", "CEO", "CFO", "COO", "BOARD_CHAIRPERSON", "BOARD_MEMBER"}
+    )
+    restrict_branches = "BRANCH_MANAGER" in caller.roles and not is_board_or_exec
+    if not restrict_branches:
+        return False, ([requested_branch_id] if requested_branch_id is not None else None)
+    if not caller.assigned_branch_ids or (
+        requested_branch_id is not None and requested_branch_id not in caller.assigned_branch_ids
+    ):
+        raise ForbiddenError(
+            "Requested branch is outside caller's assigned branch scope.",
+            code="OUT_OF_SCOPE",
+        )
+    allowed = [requested_branch_id] if requested_branch_id is not None else list(caller.assigned_branch_ids)
+    return True, allowed
+
+
 async def query_workforce_metrics(
     session: AsyncSession, caller: CallerIdentity, payload: ReportingQueryRequest
 ) -> ReportingResponse:
     """Query metric slices in caller's company with branch scoping and small-cell suppression."""
     assert_metric_allowed(caller, payload.metric_code)
     assert_dimensions_permitted_for_caller(caller, list(payload.dimensions))
+    restrict_branches, branch_filter = _resolve_reporting_branch_scope(caller, payload.branch_id)
     await apply_rls_context(
         session,
         company_id=caller.company_id,
@@ -161,15 +184,13 @@ async def query_workforce_metrics(
         .order_by(HrReportingProjection.period_date.desc())
         .limit(500)
     )
-    if payload.branch_id is not None:
-        stmt = stmt.where(HrReportingProjection.branch_id == payload.branch_id)
+    if branch_filter is not None:
+        stmt = stmt.where(HrReportingProjection.branch_id.in_(branch_filter))
     if payload.department_id is not None:
         stmt = stmt.where(HrReportingProjection.department_id == payload.department_id)
 
     rows = list((await session.execute(stmt)).scalars().all())
     is_board_or_exec = any(r in caller.roles for r in ("BOARD_CHAIRPERSON", "BOARD_MEMBER", "CEO", "COO"))
-    restrict_branches = "BRANCH_MANAGER" in caller.roles and "HR_ADMIN" not in caller.roles and not is_board_or_exec
-
     visible, suppressed = filter_and_suppress_projections(
         rows,
         consolidated=payload.consolidated or is_board_or_exec,
@@ -187,6 +208,9 @@ async def get_executive_summary(
     session: AsyncSession, caller: CallerIdentity, payload: ExecutiveSummaryRequest
 ) -> ExecutiveSummaryResponse:
     """Return Fabric/Power-BI-ready executive rollups with role filtering and group_size >= 5."""
+    if payload.department_id is not None:
+        assert_dimensions_permitted_for_caller(caller, ["department"])
+    restrict_branches, branch_filter = _resolve_reporting_branch_scope(caller, payload.branch_id)
     await apply_rls_context(
         session,
         company_id=caller.company_id,
@@ -197,29 +221,31 @@ async def get_executive_summary(
         HrReportingProjection.period_date >= payload.from_date,
         HrReportingProjection.period_date <= payload.to_date,
     )
-    effective_branch = payload.branch_id
-    if "BRANCH_MANAGER" in caller.roles and "HR_ADMIN" not in caller.roles and caller.assigned_branch_ids:
-        effective_branch = caller.assigned_branch_ids[0]
-    if effective_branch is not None:
-        stmt = stmt.where(HrReportingProjection.branch_id == effective_branch)
+    if branch_filter is not None:
+        stmt = stmt.where(HrReportingProjection.branch_id.in_(branch_filter))
     if payload.department_id is not None:
         stmt = stmt.where(HrReportingProjection.department_id == payload.department_id)
 
     rows = list((await session.execute(stmt)).scalars().all())
-    permitted_metrics: set[str] = set()
-    for metric_code in {r.metric_code for r in rows}:
-        try:
-            assert_metric_allowed(caller, metric_code)
-            permitted_metrics.add(metric_code)
-        except ForbiddenError:
-            continue
-
+    permitted_metrics = {
+        m
+        for m in {r.metric_code for r in rows}
+        if _can_view_metric(caller, m)
+    }
     summaries, suppressed_count = aggregate_executive_metrics(rows, allowed_metrics=permitted_metrics)
     return ExecutiveSummaryResponse(
         from_date=payload.from_date,
         to_date=payload.to_date,
-        branch_id=effective_branch,
+        branch_id=(payload.branch_id or caller.assigned_branch_ids[0]) if restrict_branches else payload.branch_id,
         department_id=payload.department_id,
         suppressed_metric_count=suppressed_count,
         metrics=summaries,
     )
+
+
+def _can_view_metric(caller: CallerIdentity, metric_code: str) -> bool:
+    try:
+        assert_metric_allowed(caller, metric_code)
+    except ForbiddenError:
+        return False
+    return True

@@ -220,7 +220,7 @@ describe('F6 Phase 2 — Performance (HR-SCR-13) & Unified FastAPI Approvals', (
       { lifecycle_event_id: LIFE_ID, employee_id: REPORT_EMP_ID, event_type: 'PROMOTION', effective_date: '2027-01-01', from_values: null, to_values: {}, reason: 'Annual cycle promotion', event_status: 'PENDING_APPROVAL', applied_at: null, arrears_required: false, provisioning_request_id: null },
     ];
     const mapItems = [
-      { role_mapping_id: MAP_ID, designation_id: DOC_ID, designation_code: 'BM', unit_type: 'BRANCH', shared_role_id: 'BRANCH_MANAGER', scope_code: 'BRANCH', allowed_classes: ['INTERNAL'], denied_classes: [], version_no: 1, approved_by_user_id: '', is_approved: false, created_by_user_id: USER_ID, valid_from: '2026-12-01', valid_until: null },
+      { role_mapping_id: MAP_ID, designation_id: DOC_ID, designation_code: 'BM', unit_type: 'BRANCH', shared_role_id: 'BRANCH_MANAGER', scope_code: 'BRANCH', allowed_classes: ['INTERNAL'], denied_classes: [], version_no: 1, role_code: 'BRANCH_MANAGER', mapping_status: 'PENDING', proposed_by_user_id: USER_ID, approved_by_user_id: null, is_approved: false, created_by_user_id: USER_ID, valid_from: '2026-12-01', valid_until: null },
     ];
 
     server.use(

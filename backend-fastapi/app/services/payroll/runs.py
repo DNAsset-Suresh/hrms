@@ -19,6 +19,7 @@ from app.core.logging import get_correlation_id, get_logger
 from app.models.h2_employees import HrEmployees
 from app.models.h5_attendance import HrAttendancePeriods
 from app.models.h7_payroll import HrPayrollPeriods, HrPayrollRuns
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.payroll import PayrollRunExecuteRequest, PayrollRunOut, PayrollSubmitRequest
 from app.services.outbox import enqueue_outbox_event
 from app.services.payroll.calculator import (
@@ -43,15 +44,15 @@ FINALISE_ALLOWED_ROLES = frozenset({"FINANCIAL_ADMIN", "CFO"})
 def assert_finaliser_allowed(*, caller: CallerIdentity, prepared_by_user_id: UUID) -> None:
     """Enforce HR-FR-033 SoD, Financial Admin/CFO restriction, and MFA step-up."""
     roles = set(caller.roles)
-    if not (roles & FINALISE_ALLOWED_ROLES):
-        raise ForbiddenError(
-            "Only Financial Administrator or CFO can finalise payroll.",
-            code="RESTRICTED_CLASS",
-        )
     if (roles & FINALISE_DISALLOWED_ROLES) and not (roles & FINALISE_ALLOWED_ROLES):
         raise ForbiddenError(
             "HR Admin, Branch Manager, and Associate Finance Officer cannot finalise payroll.",
             code="SOD_VIOLATION",
+        )
+    if not (roles & FINALISE_ALLOWED_ROLES):
+        raise ForbiddenError(
+            "Only Financial Administrator or CFO can finalise payroll.",
+            code="RESTRICTED_CLASS",
         )
     if caller.user_id == prepared_by_user_id:
         raise ForbiddenError(
@@ -94,14 +95,13 @@ def _to_run_out(
 async def _validate_run_preconditions(
     session: AsyncSession, caller: CallerIdentity, payload: PayrollRunExecuteRequest
 ) -> HrPayrollPeriods:
-    period = (
-        await session.execute(
-            select(HrPayrollPeriods).where(
-                HrPayrollPeriods.payroll_period_id == payload.payroll_period_id,
-                HrPayrollPeriods.company_id == caller.company_id,
-            )
-        )
-    ).scalar_one_or_none()
+    period_stmt = select(HrPayrollPeriods).where(
+        HrPayrollPeriods.payroll_period_id == payload.payroll_period_id,
+        HrPayrollPeriods.company_id == caller.company_id,
+    )
+    if isinstance(session, AsyncSession):
+        period_stmt = period_stmt.with_for_update()
+    period = (await session.execute(period_stmt)).scalar_one_or_none()
     if period is None:
         raise NotFoundError("Payroll period")
     if period.period_status == "LOCKED":
@@ -175,6 +175,8 @@ async def execute_payroll_run(
     session: AsyncSession, caller: CallerIdentity, payload: PayrollRunExecuteRequest
 ) -> PayrollRunOut:
     """Calculate payroll run per company/period with statutory snapshot & variance check."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     period = await _validate_run_preconditions(session, caller, payload)
     employees = await _load_eligible_employees(session, caller, payload.employee_ids)
 
@@ -224,7 +226,9 @@ async def submit_payroll_run(
     payload: PayrollSubmitRequest,
 ) -> PayrollRunOut:
     """Submit a calculated run for finalisation; requires variance_note when > 10%."""
-    run, _ = await load_run_and_period(session, caller.company_id, payroll_run_id)
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
+    run, _ = await load_run_and_period(session, caller.company_id, payroll_run_id, lock_run=True)
     if run.run_status != "CALCULATED":
         raise ConflictError("Only CALCULATED payroll runs can be submitted.")
 
@@ -338,7 +342,9 @@ async def finalise_payroll_run(
     connectors: ConnectorBundle | None = None,
 ) -> PayrollRunOut:
     """Finalise payroll (SoD + MFA), publish payslips, lock period & emit PayrollFinalised."""
-    run, period = await load_run_and_period(session, caller.company_id, payroll_run_id)
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
+    run, period = await load_run_and_period(session, caller.company_id, payroll_run_id, lock_run=True)
     if run.run_status != "SUBMITTED":
         raise ConflictError("Only SUBMITTED payroll runs can be finalised.")
 

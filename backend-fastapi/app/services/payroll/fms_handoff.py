@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
-from app.core.errors import ValidationAppError
+from app.core.errors import ForbiddenError, NotFoundError, ValidationAppError
 from app.models.h1_org import HrReportingLines
 from app.models.h2_employees import (
     HrEmployeeAssignments,
@@ -27,12 +27,15 @@ from app.models.h7_payroll import (
     HrPayslips,
 )
 from app.models.outbox import HrInboxEvent
+from app.pdp.catalogue import ROLE_POLICIES
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.payroll import (
     FmsBoundaryEmployeeProjectionOut,
     FmsEventIngestRequest,
     PayrollExportCreate,
     PayrollResultFmsLineOut,
 )
+from app.services.blob_storage import get_blob_storage
 from app.services.outbox import enqueue_outbox_event
 from app.services.payroll.calculator import load_run_and_period
 
@@ -72,6 +75,8 @@ async def get_run_results_for_fms(
     session: AsyncSession, caller: CallerIdentity, payroll_run_id: UUID
 ) -> list[PayrollResultFmsLineOut]:
     """Return net-pay lines and tokenised bank references for BTP FMS disbursement (Flow #19)."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     await load_run_and_period(session, caller.company_id, payroll_run_id)
     rows = (
         await session.execute(select(HrPayrollResults).where(HrPayrollResults.payroll_run_id == payroll_run_id))
@@ -132,13 +137,29 @@ async def list_my_payslips(session: AsyncSession, caller: CallerIdentity) -> lis
     """List published payslips belonging strictly to the signed-in caller."""
     if caller.employee_id is None:
         return []
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrPayslips)
         .join(HrPayrollResults, HrPayrollResults.payroll_result_id == HrPayslips.payroll_result_id)
-        .where(HrPayrollResults.employee_id == caller.employee_id)
+        .join(HrPayrollRuns, HrPayrollRuns.payroll_run_id == HrPayrollResults.payroll_run_id)
+        .join(HrPayrollPeriods, HrPayrollPeriods.payroll_period_id == HrPayrollRuns.payroll_period_id)
+        .where(
+            HrPayrollResults.employee_id == caller.employee_id,
+            HrPayrollPeriods.company_id == caller.company_id,
+        )
         .order_by(HrPayslips.published_at.desc())
     )
     return list((await session.execute(stmt)).scalars().all())
+
+
+def _assert_export_document_company(caller: CallerIdentity, document_id: UUID) -> None:
+    try:
+        meta = get_blob_storage().read_meta(document_id)
+    except NotFoundError:
+        return
+    if meta.get("company_id") != str(caller.company_id):
+        raise ForbiddenError("Cross-company document reference denied.", code="OUT_OF_SCOPE")
 
 
 async def create_payroll_export(
@@ -148,7 +169,10 @@ async def create_payroll_export(
     payload: PayrollExportCreate,
 ) -> HrPayrollExports:
     """Record SHA-256 manual bank/journal/statutory export fallback (HR-FR-034)."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     await load_run_and_period(session, caller.company_id, payroll_run_id)
+    _assert_export_document_company(caller, payload.document_id)
     digest = hashlib.sha256(payload.content_digest_input.encode("utf-8")).hexdigest()
     exp = HrPayrollExports(
         payroll_run_id=payroll_run_id,
@@ -197,8 +221,56 @@ def _parse_event_uuid(raw: Any, *, field: str) -> UUID:
         raise ValidationAppError(f"Invalid UUID for '{field}' in FMS event payload.") from exc
 
 
-async def ingest_fms_event(session: AsyncSession, payload: FmsEventIngestRequest) -> dict[str, Any]:
+async def _validate_fms_event_tenant(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    payload: FmsEventIngestRequest,
+    run_uuid: UUID | None,
+) -> dict[str, Any]:
+    await apply_caller_rls_context(session, caller)
+    body = dict(payload.payload)
+    payload_cid = body.get("company_id")
+    if payload_cid is not None and str(payload_cid) != str(caller.company_id):
+        raise ForbiddenError("Cross-company FMS event payload rejected.", code="OUT_OF_SCOPE")
+
+    if run_uuid is not None:
+        await load_run_and_period(session, caller.company_id, run_uuid)
+
+    if payload.event_type == "ExpenseApproved" and body.get("employee_id") is not None:
+        emp_uuid = _parse_event_uuid(body["employee_id"], field="employee_id")
+        emp_ok = (
+            await session.execute(
+                select(HrEmployees.employee_id).where(
+                    HrEmployees.employee_id == emp_uuid,
+                    HrEmployees.company_id == caller.company_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if emp_ok is None:
+            raise NotFoundError("Employee")
+
+    body.setdefault("company_id", str(caller.company_id))
+    return body
+
+
+async def ingest_fms_event(
+    session: AsyncSession,
+    payload: FmsEventIngestRequest,
+    *,
+    caller: CallerIdentity | None = None,
+) -> dict[str, Any]:
     """Idempotently consume SalaryPaymentCompleted & ExpenseApproved from BTP FMS (Flow #20)."""
+    run_uuid = (
+        _parse_event_uuid(payload.payload["payroll_run_id"], field="payroll_run_id")
+        if payload.event_type == "SalaryPaymentCompleted" and payload.payload.get("payroll_run_id")
+        else None
+    )
+    event_body = (
+        await _validate_fms_event_tenant(session, caller, payload, run_uuid)
+        if caller is not None and isinstance(session, AsyncSession)
+        else dict(payload.payload)
+    )
+
     dup = (
         await session.execute(
             select(HrInboxEvent.message_id).where(HrInboxEvent.message_id == payload.message_id)
@@ -207,19 +279,13 @@ async def ingest_fms_event(session: AsyncSession, payload: FmsEventIngestRequest
     if dup is not None:
         return {"status": "DUPLICATE_IGNORED", "message_id": payload.message_id}
 
-    run_uuid = (
-        _parse_event_uuid(payload.payload["payroll_run_id"], field="payroll_run_id")
-        if payload.event_type == "SalaryPaymentCompleted" and payload.payload.get("payroll_run_id")
-        else None
-    )
-
     session.add(
         HrInboxEvent(
             message_id=payload.message_id,
             event_type=payload.event_type,
             source_system="BTP_FMS",
             correlation_id=payload.correlation_id,
-            payload=payload.payload,
+            payload=event_body,
         )
     )
     if run_uuid is not None:
@@ -249,16 +315,36 @@ async def _build_fms_projection_item(
     )
 
 
+def _resolve_fms_projection_branches(
+    caller: CallerIdentity, branch_id: UUID | None
+) -> list[UUID] | None:
+    """Resolve permitted branch UUIDs for FMS projections; fail closed for unscoped branch callers."""
+    has_company_scope = any(
+        (pol := ROLE_POLICIES.get(r.upper())) is not None and pol.scope in {"COMPANY", "CONSOLIDATED"}
+        for r in caller.roles
+    )
+    if has_company_scope:
+        return [branch_id] if branch_id is not None else None
+    if not caller.assigned_branch_ids:
+        raise ForbiddenError(
+            "Assigned branch scope is required for FMS employee projections.",
+            code="OUT_OF_SCOPE",
+        )
+    if branch_id is not None and branch_id not in caller.assigned_branch_ids:
+        raise ForbiddenError(
+            "Requested branch is outside caller's assigned branch scope.",
+            code="OUT_OF_SCOPE",
+        )
+    return [branch_id] if branch_id is not None else list(caller.assigned_branch_ids)
+
+
 async def get_fms_boundary_projections(
     session: AsyncSession, caller: CallerIdentity, *, branch_id: UUID | None = None
 ) -> list[FmsBoundaryEmployeeProjectionOut]:
     """Supply employee, manager, bank-token & AFO projections to BTP FMS (HR-FR-035..036)."""
-    effective_branch = branch_id
-    if (
-        ("ASSOCIATE_FINANCE_OFFICER" in caller.roles or "BRANCH_MANAGER" in caller.roles)
-        and caller.assigned_branch_ids
-    ):
-        effective_branch = caller.assigned_branch_ids[0]
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
+    branch_filter = _resolve_fms_projection_branches(caller, branch_id)
 
     stmt = (
         select(HrEmployees, HrEmployeeAssignments)
@@ -273,8 +359,8 @@ async def get_fms_boundary_projections(
             HrEmployees.employee_status.in_(("ACTIVE", "ON_NOTICE")),
         )
     )
-    if effective_branch is not None:
-        stmt = stmt.where(HrEmployeeAssignments.branch_id == effective_branch)
+    if branch_filter is not None:
+        stmt = stmt.where(HrEmployeeAssignments.branch_id.in_(branch_filter))
 
     pairs = (await session.execute(stmt)).all()
     return [await _build_fms_projection_item(session, caller, emp, asgn) for emp, asgn in pairs]

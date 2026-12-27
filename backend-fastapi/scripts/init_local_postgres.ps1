@@ -111,10 +111,13 @@ if (Test-Path $alembicExe) {
 
 # Switch to app user credentials for optional dev seed & connection check
 $env:PGPASSWORD = $AppPassword
-$devSeedPath = Join-Path $backendRoot "sql\003_dev_seed_r1.sql"
-if ($WithDevSeed -and (Test-Path $devSeedPath)) {
-    Write-Host "Applying optional HR R1 dev seed ($devSeedPath)..."
-    & $psqlExe -h $PostgresHost -p $PostgresPort -U $AppUser -d $DatabaseName -v ON_ERROR_STOP=1 -f $devSeedPath
+if ($WithDevSeed) {
+    foreach ($seedFile in @("003_dev_seed_r1.sql", "004_dev_seed_mock_offices.sql")) {
+        $devSeedPath = Join-Path $backendRoot "sql\$seedFile"
+        Write-Host "Applying optional dev seed ($devSeedPath)..."
+        & $psqlExe -h $PostgresHost -p $PostgresPort -U $AppUser -d $DatabaseName -v ON_ERROR_STOP=1 -f $devSeedPath
+        if ($LASTEXITCODE -ne 0) { throw "Dev seed $seedFile failed with exit code $LASTEXITCODE" }
+    }
 }
 $tableCount = & $psqlExe -h $PostgresHost -p $PostgresPort -U $AppUser -d $DatabaseName -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';"
 $env:PGPASSWORD = ""

@@ -8,7 +8,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
-from app.core.errors import ConflictError, NotFoundError, ValidationAppError
+from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.models.h1_org import HrCompanies
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h12_district import (
     FranchiseAgreements,
@@ -26,6 +27,18 @@ from app.schemas.districts import (
     FranchiseTerritoryOut,
 )
 from app.services.outbox import enqueue_outbox_event
+
+
+# @nist ac-3 "Enforce caller organisation boundary across franchise & agreement operations"
+async def _resolve_caller_org_id(session: AsyncSession, company_id: UUID) -> UUID:
+    org_id = (
+        await session.execute(
+            select(HrCompanies.organisation_id).where(HrCompanies.company_id == company_id)
+        )
+    ).scalar_one_or_none()
+    if org_id is None:
+        raise NotFoundError("Company")
+    return org_id
 
 
 def assert_agreement_activatable(
@@ -48,6 +61,12 @@ async def create_franchise(
     session: AsyncSession, caller: CallerIdentity, payload: FranchiseCreate
 ) -> HrFranchises:
     """Create a franchise partner and emit FranchiseChanged outbox event."""
+    caller_org_id = await _resolve_caller_org_id(session, caller.company_id)
+    if payload.organisation_id != caller_org_id:
+        raise ForbiddenError(
+            "Cannot create a franchise for another organisation.",
+            code="TENANT_MISMATCH",
+        )
     franchise = HrFranchises(
         organisation_id=payload.organisation_id,
         franchise_name=payload.franchise_name,
@@ -78,6 +97,18 @@ async def create_franchise_agreement(
     )
     if payload.agreement_document_id is None:
         raise ValidationAppError("Franchise agreement requires agreement_document_id.")
+
+    caller_org_id = await _resolve_caller_org_id(session, caller.company_id)
+    owned = (
+        await session.execute(
+            select(HrFranchises.franchise_id).where(
+                HrFranchises.franchise_id == payload.franchise_id,
+                HrFranchises.organisation_id == caller_org_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if owned is None:
+        raise NotFoundError("Franchise")
 
     agreement = FranchiseAgreements(
         franchise_id=payload.franchise_id,
@@ -128,10 +159,15 @@ async def add_franchise_territory(
     session: AsyncSession, caller: CallerIdentity, payload: FranchiseTerritoryCreate
 ) -> FranchiseTerritories:
     """Attach a district territory to an active/draft franchise agreement."""
+    caller_org_id = await _resolve_caller_org_id(session, caller.company_id)
     agreement = (
         await session.execute(
             select(FranchiseAgreements)
-            .where(FranchiseAgreements.franchise_agreement_id == payload.franchise_agreement_id)
+            .join(HrFranchises, HrFranchises.franchise_id == FranchiseAgreements.franchise_id)
+            .where(
+                FranchiseAgreements.franchise_agreement_id == payload.franchise_agreement_id,
+                HrFranchises.organisation_id == caller_org_id,
+            )
             .with_for_update()
         )
     ).scalar_one_or_none()
@@ -198,17 +234,19 @@ def _build_franchise_details(
 
 
 async def list_franchises(
-    session: AsyncSession, *, limit: int = 100, offset: int = 0
+    session: AsyncSession,
+    *,
+    company_id: UUID | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[FranchiseDetailOut]:
-    """List franchises with linked agreements and territories within bounded page limits."""
+    """List franchises scoped to caller organisation with linked agreements and territories."""
+    stmt = select(HrFranchises).order_by(HrFranchises.franchise_name.asc())
+    if company_id is not None:
+        caller_org_id = await _resolve_caller_org_id(session, company_id)
+        stmt = stmt.where(HrFranchises.organisation_id == caller_org_id)
     franchises = list(
-        (
-            await session.execute(
-                select(HrFranchises).order_by(HrFranchises.franchise_name.asc()).limit(limit).offset(offset)
-            )
-        )
-        .scalars()
-        .all()
+        (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
     )
     if not franchises:
         return []
@@ -233,16 +271,18 @@ async def list_franchises(
 
 
 async def update_franchise_status(
-    session: AsyncSession, franchise_id: UUID, status: str
+    session: AsyncSession,
+    franchise_id: UUID,
+    status: str,
+    *,
+    company_id: UUID | None = None,
 ) -> HrFranchises:
     """Update franchise lifecycle status and emit FranchiseChanged (Flow #21)."""
-    franchise = (
-        await session.execute(
-            select(HrFranchises)
-            .where(HrFranchises.franchise_id == franchise_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
+    stmt = select(HrFranchises).where(HrFranchises.franchise_id == franchise_id).with_for_update()
+    if company_id is not None:
+        caller_org_id = await _resolve_caller_org_id(session, company_id)
+        stmt = stmt.where(HrFranchises.organisation_id == caller_org_id)
+    franchise = (await session.execute(stmt)).scalar_one_or_none()
     if franchise is None:
         raise NotFoundError("Franchise")
 
@@ -264,15 +304,18 @@ async def activate_franchise_agreement(
     agreement_id: UUID,
     *,
     agreement_document_id: UUID | None = None,
+    company_id: UUID | None = None,
 ) -> FranchiseAgreements:
     """Activate a DRAFT franchise agreement after verifying signed document XREF."""
-    agreement = (
-        await session.execute(
-            select(FranchiseAgreements)
-            .where(FranchiseAgreements.franchise_agreement_id == agreement_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
+    stmt = select(FranchiseAgreements).where(
+        FranchiseAgreements.franchise_agreement_id == agreement_id
+    ).with_for_update()
+    if company_id is not None:
+        caller_org_id = await _resolve_caller_org_id(session, company_id)
+        stmt = stmt.join(
+            HrFranchises, HrFranchises.franchise_id == FranchiseAgreements.franchise_id
+        ).where(HrFranchises.organisation_id == caller_org_id)
+    agreement = (await session.execute(stmt)).scalar_one_or_none()
     if agreement is None:
         raise NotFoundError("Franchise agreement")
     if agreement.status == "ENDED":
@@ -299,16 +342,18 @@ async def activate_franchise_agreement(
 
 
 async def end_franchise_agreement(
-    session: AsyncSession, agreement_id: UUID
+    session: AsyncSession, agreement_id: UUID, *, company_id: UUID | None = None
 ) -> FranchiseAgreements:
     """End a franchise agreement, freeing exclusive territories and notifying FMS."""
-    agreement = (
-        await session.execute(
-            select(FranchiseAgreements)
-            .where(FranchiseAgreements.franchise_agreement_id == agreement_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
+    stmt = select(FranchiseAgreements).where(
+        FranchiseAgreements.franchise_agreement_id == agreement_id
+    ).with_for_update()
+    if company_id is not None:
+        caller_org_id = await _resolve_caller_org_id(session, company_id)
+        stmt = stmt.join(
+            HrFranchises, HrFranchises.franchise_id == FranchiseAgreements.franchise_id
+        ).where(HrFranchises.organisation_id == caller_org_id)
+    agreement = (await session.execute(stmt)).scalar_one_or_none()
     if agreement is None:
         raise NotFoundError("Franchise agreement")
 
@@ -377,11 +422,11 @@ async def list_franchise_staff(
     offset: int = 0,
 ) -> list[CrmsFieldOfficerOut]:
     """List active FRANCHISE_STAFF workers mapped to a franchise's territory districts."""
-    franchise = (
-        await session.execute(
-            select(HrFranchises.franchise_id).where(HrFranchises.franchise_id == franchise_id)
-        )
-    ).scalar_one_or_none()
+    stmt = select(HrFranchises.franchise_id).where(HrFranchises.franchise_id == franchise_id)
+    if company_id is not None:
+        caller_org_id = await _resolve_caller_org_id(session, company_id)
+        stmt = stmt.where(HrFranchises.organisation_id == caller_org_id)
+    franchise = (await session.execute(stmt)).scalar_one_or_none()
     if franchise is None:
         raise NotFoundError("Franchise")
 

@@ -22,6 +22,9 @@ from app.api.v1.me import router as me_router
 from app.api.v1.notifications import router as notifications_router
 from app.api.v1.onboarding import router as onboarding_router
 from app.api.v1.org import router as org_router
+from app.api.v1.org_departments import router as org_departments_router
+from app.api.v1.org_designations import router as org_designations_router
+from app.api.v1.org_workforce import router as org_workforce_router
 from app.api.v1.payroll import router as payroll_router
 from app.api.v1.performance import router as performance_router
 from app.api.v1.reports import router as reports_router
@@ -44,7 +47,7 @@ TEN_HRMS_SERVICES: dict[str, ServiceDescriptor] = {
     "organisation": ServiceDescriptor(
         name="organisation",
         owned_modules=("H1", "H12:districts_franchises"),
-        routers=(org_router, board_router, districts_router),
+        routers=(org_router, org_workforce_router, org_departments_router, org_designations_router, board_router, districts_router),
     ),
     "employee": ServiceDescriptor(
         name="employee",

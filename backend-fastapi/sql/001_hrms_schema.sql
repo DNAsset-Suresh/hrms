@@ -1488,3 +1488,34 @@ ALTER TABLE hr_reporting_projection ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS p_hr_reporting_projection_company ON hr_reporting_projection;
 CREATE POLICY p_hr_reporting_projection_company ON hr_reporting_projection
     USING (fn_hrms_rls_company_match(company_id));
+
+-- ============================================================================
+-- HR-FR-001 Company/Branch Constraints & Lookup Indexes
+-- ============================================================================
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_hr_companies_status') THEN
+        ALTER TABLE hr_companies
+            ADD CONSTRAINT ck_hr_companies_status
+            CHECK (company_status IN ('PLANNED', 'ACTIVE', 'INACTIVE'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_hr_branches_status') THEN
+        ALTER TABLE hr_branches
+            ADD CONSTRAINT ck_hr_branches_status
+            CHECK (branch_status IN ('PLANNED', 'ACTIVE', 'CLOSED'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_hr_branches_pattern') THEN
+        ALTER TABLE hr_branches
+            ADD CONSTRAINT ck_hr_branches_pattern
+            CHECK (reporting_pattern IN ('HEAD_OFFICE', 'LARGE_BRANCH', 'SMALL_BRANCH')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_hr_branches_dates') THEN
+        ALTER TABLE hr_branches
+            ADD CONSTRAINT ck_hr_branches_dates
+            CHECK (closed_on IS NULL OR opened_on IS NULL OR closed_on >= opened_on);
+    END IF;
+END
+$$;
+
+CREATE INDEX IF NOT EXISTS ix_hr_companies_status ON hr_companies (company_status, company_code);
+CREATE INDEX IF NOT EXISTS ix_hr_branches_company_status ON hr_branches (company_id, branch_status, branch_code);

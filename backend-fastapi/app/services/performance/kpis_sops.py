@@ -17,6 +17,7 @@ from app.models.h9_performance import (
     HrSopAcknowledgements,
     HrSopPublications,
 )
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.performance import KpiCreate, KpiResultCreate, SopPublicationCreate
 from app.services.organisation import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
@@ -56,6 +57,8 @@ async def create_kpi(
     session: AsyncSession, caller: CallerIdentity, payload: KpiCreate
 ) -> HrKpis:
     """Publish a KPI definition within COO company scope or Dept Head subtree scope."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     await _validate_kpi_scope(session, caller, payload)
     kpi = HrKpis(
         company_id=caller.company_id,
@@ -83,6 +86,8 @@ async def list_kpis(
     offset: int = 0,
 ) -> list[HrKpis]:
     """List company KPIs respecting Department Head subtree ABAC scope and bounded pagination."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrKpis)
         .where(HrKpis.company_id == caller.company_id)
@@ -93,8 +98,9 @@ async def list_kpis(
         and "HR_ADMIN" not in caller.roles
         and "CEO" not in caller.roles
         and "DEPARTMENT_HEAD" in caller.roles
-        and caller.department_subtree_ids
     ):
+        if not caller.department_subtree_ids:
+            return []
         stmt = stmt.where(HrKpis.owner_department_id.in_(caller.department_subtree_ids))
     return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
 
@@ -102,17 +108,28 @@ async def list_kpis(
 async def record_kpi_result(
     session: AsyncSession, caller: CallerIdentity, payload: KpiResultCreate
 ) -> HrKpiResults:
-    """Record actual KPI performance result inside caller's company."""
-    kpi = (
+    """Record actual KPI performance result inside caller's company and subtree scope."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
+    row = (
         await session.execute(
-            select(HrKpis.kpi_id).where(
+            select(HrKpis.kpi_id, HrKpis.owner_department_id).where(
                 HrKpis.kpi_id == payload.kpi_id,
                 HrKpis.company_id == caller.company_id,
             )
         )
-    ).scalar_one_or_none()
-    if kpi is None:
+    ).first()
+    if row is None:
         raise NotFoundError("KPI")
+    if (
+        "COO" not in caller.roles
+        and "DEPARTMENT_HEAD" in caller.roles
+        and (row[1] is None or row[1] not in caller.department_subtree_ids)
+    ):
+        raise ForbiddenError(
+            "Department Head can only record KPI results for owned department subtrees.",
+            code="OUT_OF_SCOPE",
+        )
 
     result = HrKpiResults(
         kpi_id=payload.kpi_id,
@@ -162,12 +179,18 @@ async def publish_sop(
     session: AsyncSession, caller: CallerIdentity, payload: SopPublicationCreate
 ) -> HrSopPublications:
     """Publish an SOP to scoped branches/departments/designations (HR-FR-037)."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     await _validate_sop_audience(session, caller, payload)
 
+    audience_payload = {
+        **payload.audience.model_dump(mode="json"),
+        "company_id": str(caller.company_id),
+    }
     sop = HrSopPublications(
         document_id=payload.document_id,
         title=payload.title,
-        audience_json=payload.audience.model_dump(mode="json"),
+        audience_json=audience_payload,
         acknowledge_by=payload.acknowledge_by,
         published_by_user_id=caller.user_id,
         created_by_user_id=caller.user_id,
@@ -189,20 +212,41 @@ async def publish_sop(
     return sop
 
 
-async def acknowledge_sop(
+async def _load_company_sop(
     session: AsyncSession, caller: CallerIdentity, sop_publication_id: UUID
-) -> HrSopAcknowledgements:
-    """Record unique employee acknowledgement for an SOP publication."""
-    if caller.employee_id is None:
-        raise ForbiddenError("Employee profile required to acknowledge SOPs.")
-
-    sop = (
+) -> UUID | None:
+    if not isinstance(session, AsyncSession):
+        return (
+            await session.execute(
+                select(HrSopPublications.sop_publication_id).where(
+                    HrSopPublications.sop_publication_id == sop_publication_id
+                )
+            )
+        ).scalar_one_or_none()
+    await apply_caller_rls_context(session, caller)
+    row = (
         await session.execute(
-            select(HrSopPublications.sop_publication_id).where(
+            select(HrSopPublications.sop_publication_id, HrSopPublications.audience_json).where(
                 HrSopPublications.sop_publication_id == sop_publication_id
             )
         )
-    ).scalar_one_or_none()
+    ).first()
+    if row is None:
+        return None
+    aud = row[1] if isinstance(row[1], dict) else {}
+    if aud.get("company_id") != str(caller.company_id):
+        return None
+    return row[0]
+
+
+async def acknowledge_sop(
+    session: AsyncSession, caller: CallerIdentity, sop_publication_id: UUID
+) -> HrSopAcknowledgements:
+    """Record unique employee acknowledgement for an SOP publication in caller's company."""
+    if caller.employee_id is None:
+        raise ForbiddenError("Employee profile required to acknowledge SOPs.")
+
+    sop = await _load_company_sop(session, caller, sop_publication_id)
     if sop is None:
         raise NotFoundError("SOP publication")
 
@@ -236,16 +280,21 @@ async def list_pending_sops_for_employee(
     limit: int = 100,
     offset: int = 0,
 ) -> list[HrSopPublications]:
-    """List SOPs pending acknowledgement by the signed-in employee with bounded pagination."""
+    """List SOPs in caller's company pending acknowledgement by the signed-in employee."""
     _ = today
     if caller.employee_id is None:
         return []
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     acked_subq = select(HrSopAcknowledgements.sop_publication_id).where(
         HrSopAcknowledgements.employee_id == caller.employee_id
     )
     stmt = (
         select(HrSopPublications)
-        .where(HrSopPublications.sop_publication_id.not_in(acked_subq))
+        .where(
+            HrSopPublications.sop_publication_id.not_in(acked_subq),
+            HrSopPublications.audience_json["company_id"].astext == str(caller.company_id),
+        )
         .order_by(HrSopPublications.created_at.desc())
         .limit(limit)
         .offset(offset)

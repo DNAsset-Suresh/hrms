@@ -18,13 +18,19 @@ from app.models.h1_org import HrBranches, HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h6_leave import HrLeaveRequests
 from app.models.h12_district import HrBranchDistricts, HrWorkerLocations
+from app.pdp.dependencies import assert_any_role_permission, has_any_role_permission
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.districts import (
     BranchDistrictCreate,
     CrmsDistrictOfficeOut,
     CrmsFieldOfficerOut,
     WorkerLocationUpsert,
 )
-from app.services.organisation.entities import load_branch_in_company
+from app.services.employee.directory import (
+    enforce_employee_access,
+    load_employee_and_primary_assignment,
+)
+from app.services.organisation.shared_offices import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
 logger = get_logger(__name__)
@@ -220,6 +226,34 @@ async def _dispatch_location_connectors(
         )
 
 
+async def _authorize_worker_location_write(
+    session: AsyncSession, caller: CallerIdentity, employee_id: UUID
+) -> None:
+    assert_any_role_permission(
+        caller,
+        ("employee.lifecycle.manage", "employee.view"),
+        message="Caller lacks permission to update field officer base location.",
+    )
+    await apply_caller_rls_context(session, caller)
+    emp, assignment = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id
+    )
+    action = (
+        "employee.lifecycle.manage"
+        if has_any_role_permission(caller, ("employee.lifecycle.manage",))
+        else "employee.view"
+    )
+    await enforce_employee_access(
+        session,
+        caller=caller,
+        emp=emp,
+        assignment=assignment,
+        action=action,
+        sensitivity_class="CONFIDENTIAL",
+        resource_type="WORKER_LOCATION",
+    )
+
+
 async def upsert_worker_base_location(
     session: AsyncSession,
     caller: CallerIdentity,
@@ -228,17 +262,8 @@ async def upsert_worker_base_location(
     *,
     connectors: ConnectorBundle | None = None,
 ) -> HrWorkerLocations:
-    """Upsert SRID 4326 POINT base location for a field officer in caller's company."""
-    emp = (
-        await session.execute(
-            select(HrEmployees.employee_id).where(
-                HrEmployees.employee_id == employee_id,
-                HrEmployees.company_id == caller.company_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if emp is None:
-        raise NotFoundError("Employee")
+    """Upsert SRID 4326 POINT base location enforcing branch ABAC for field officers."""
+    await _authorize_worker_location_write(session, caller, employee_id)
 
     handler = _upsert_worker_location_pg if isinstance(session, AsyncSession) else _upsert_worker_location_orm
     loc = await handler(

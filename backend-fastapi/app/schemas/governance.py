@@ -96,7 +96,7 @@ class RecertificationDecisionResponse(BaseModel):
 
 
 class RoleMappingCreate(BaseModel):
-    """Create a designation -> access role mapping revision (pending or dual-approved)."""
+    """Propose a designation -> access role mapping; it waits for a second person."""
 
     designation_id: UUID
     unit_type: RoleMappingUnitType = "ANY"
@@ -105,7 +105,13 @@ class RoleMappingCreate(BaseModel):
     allowed_classes: list[SensitivityClass] = Field(min_length=1)
     denied_classes: list[SensitivityClass] = Field(default_factory=list)
     valid_from: datetime | None = None
-    approved_by_user_id: UUID | None = None
+
+
+class AccessRoleOut(BaseModel):
+    """An access role a mapping can point to."""
+
+    shared_role_id: UUID
+    role_code: str
 
 
 class RoleMappingOut(BaseModel):
@@ -116,14 +122,17 @@ class RoleMappingOut(BaseModel):
     designation_code: str
     unit_type: str
     shared_role_id: UUID
+    role_code: str | None
     scope_code: str
     allowed_classes: list[str]
     denied_classes: list[str]
     version_no: int
-    approved_by_user_id: UUID
+    mapping_status: str
+    proposed_by_user_id: UUID
+    approved_by_user_id: UUID | None
     is_approved: bool
     created_by_user_id: UUID | None
-    valid_from: datetime
+    valid_from: datetime | None
     valid_until: datetime | None
 
 

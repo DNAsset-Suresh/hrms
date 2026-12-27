@@ -98,6 +98,11 @@ export function useAuth(): AuthContextValue {
   return ctx;
 }
 
+/** The signed-in user, or null outside an AuthProvider or before sign-in. */
+export function useOptionalMe(): Me | null {
+  return useContext(AuthCtx)?.me ?? null;
+}
+
 export function useMe(): Me {
   const { me } = useAuth();
   if (me === null) {

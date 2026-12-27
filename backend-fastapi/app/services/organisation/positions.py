@@ -3,23 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import date
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, NotFoundError, ValidationAppError
+from app.db.session import apply_rls_context
 from app.models.h1_org import (
-    HrDesignations,
     HrGrades,
     HrPositions,
     HrReportingLines,
 )
-from app.models.h2_employees import HrEmployees
+from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.org import (
-    DesignationCreate,
     GradeCreate,
     GradeOut,
     PositionCreate,
@@ -27,18 +27,20 @@ from app.schemas.org import (
     ReportingLineCreate,
 )
 from app.services.organisation.chart import export_org_chart, get_org_chart
+from app.services.organisation.departments import assert_unit_accepts_people
+from app.services.organisation.designations import assert_designation_assignable
+from app.services.organisation.setup_scope import enforce_caller_company_scope
+from app.services.organisation.shared_offices import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
 __all__ = [
     "assert_position_open_for_requisition",
     "close_reporting_line",
-    "create_designation",
     "create_grade",
     "create_position",
     "create_reporting_line",
     "export_org_chart",
     "get_org_chart",
-    "list_designations",
     "list_grades",
     "list_positions",
     "validate_solid_reporting_cycle",
@@ -69,54 +71,9 @@ def assert_position_open_for_requisition(position_status: str) -> None:
         raise ConflictError(f"Cannot raise requisition against a {position_status} position.")
 
 
-async def create_designation(
-    session: AsyncSession, caller: CallerIdentity, payload: DesignationCreate
-) -> HrDesignations:
-    """Create a designation title (grants zero permissions under HR-FR-003)."""
-    code = payload.designation_code.upper()
-    existing = (
-        await session.execute(
-            select(HrDesignations.designation_id).where(
-                HrDesignations.company_id == payload.company_id,
-                HrDesignations.designation_code == code,
-            )
-        )
-    ).scalar_one_or_none()
-    if existing is not None:
-        raise ConflictError("Designation code already exists for this company.")
-
-    designation = HrDesignations(
-        company_id=payload.company_id,
-        designation_code=code,
-        title=payload.title,
-        title_ta=payload.title_ta,
-        role_category=payload.role_category,
-        default_grade_id=payload.default_grade_id,
-        is_active=True,
-        created_by_user_id=caller.user_id,
-    )
-    session.add(designation)
-    await session.commit()
-    await session.refresh(designation)
-    return designation
-
-
-async def list_designations(
-    session: AsyncSession, company_id: UUID, *, limit: int = 100, offset: int = 0
-) -> list[HrDesignations]:
-    """List designations in a company with deterministic ordering and pagination bounds."""
-    stmt = (
-        select(HrDesignations)
-        .where(HrDesignations.company_id == company_id)
-        .order_by(HrDesignations.designation_code.asc())
-        .limit(limit)
-        .offset(offset)
-    )
-    return list((await session.execute(stmt)).scalars().all())
-
-
 async def create_grade(session: AsyncSession, caller: CallerIdentity, payload: GradeCreate) -> HrGrades:
     """Create a compensation grade band for a company."""
+    enforce_caller_company_scope(caller, payload.company_id)
     grade = HrGrades(
         company_id=payload.company_id,
         grade_code=payload.grade_code.upper(),
@@ -176,10 +133,22 @@ async def list_grades(
     ]
 
 
+async def _assert_position_refs_in_company(
+    session: AsyncSession, company_id: UUID, payload: PositionCreate
+) -> None:
+    await load_branch_in_company(session, payload.branch_id, company_id)
+    await assert_unit_accepts_people(
+        session, branch_id=payload.branch_id, department_id=payload.department_id, team_id=payload.team_id
+    )
+    await assert_designation_assignable(session, company_id, payload.designation_id)
+
+
 async def create_position(
     session: AsyncSession, caller: CallerIdentity, payload: PositionCreate
 ) -> HrPositions:
     """Create an organisational headcount position and emit PositionChanged outbox event."""
+    enforce_caller_company_scope(caller, payload.company_id)
+    await _assert_position_refs_in_company(session, caller.company_id, payload)
     code = payload.position_code.upper()
     existing = (
         await session.execute(select(HrPositions.position_id).where(HrPositions.position_code == code))
@@ -202,6 +171,46 @@ async def create_position(
     )
     session.add(position)
     await session.flush()
+    enqueue_outbox_event(
+        session,
+        aggregate_type="POSITION",
+        aggregate_id=position.position_id,
+        event_type="PositionChanged",
+        payload={"position_id": position.position_id, "position_status": position.position_status},
+    )
+    await session.commit()
+    await session.refresh(position)
+    return position
+
+
+async def close_position(session: AsyncSession, caller: CallerIdentity, position_id: UUID) -> HrPositions:
+    """Close a position that nobody holds, now or from a future date. It is kept in history."""
+    position = (
+        await session.execute(
+            select(HrPositions)
+            .where(HrPositions.position_id == position_id, HrPositions.company_id == caller.company_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if position is None:
+        raise NotFoundError("Position")
+    await apply_rls_context(session, company_id=position.company_id, branch_ids=["*"])
+    held = await session.scalar(
+        select(HrEmployeeAssignments.assignment_id)
+        .where(
+            HrEmployeeAssignments.position_id == position_id,
+            or_(
+                HrEmployeeAssignments.valid_until.is_(None),
+                HrEmployeeAssignments.valid_until >= date.today(),
+            ),
+        )
+        .limit(1)
+    )
+    if held is not None:
+        raise ConflictError(
+            "Move the employee out of this position before closing it.", code="POSITION_HAS_ACTIVE_EMPLOYEES"
+        )
+    position.position_status = "CLOSED"
     enqueue_outbox_event(
         session,
         aggregate_type="POSITION",
@@ -258,10 +267,33 @@ def _handle_existing_solid_line(open_lines: Sequence[HrReportingLines], payload:
     )
 
 
+async def _assert_reporting_employees_in_company(
+    session: AsyncSession, company_id: UUID, employee_id: UUID, manager_employee_id: UUID
+) -> None:
+    target_ids = {employee_id, manager_employee_id}
+    found = set(
+        (
+            await session.execute(
+                select(HrEmployees.employee_id).where(
+                    HrEmployees.company_id == company_id,
+                    HrEmployees.employee_id.in_(target_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if found != target_ids:
+        raise NotFoundError("Employee")
+
+
 async def create_reporting_line(
     session: AsyncSession, caller: CallerIdentity, payload: ReportingLineCreate
 ) -> HrReportingLines:
     """Create a SOLID or DOTTED reporting line, guarding SOLID cycles in company scope."""
+    await _assert_reporting_employees_in_company(
+        session, caller.company_id, payload.employee_id, payload.manager_employee_id
+    )
     stmt = (
         select(HrReportingLines)
         .join(HrEmployees, HrEmployees.employee_id == HrReportingLines.employee_id)

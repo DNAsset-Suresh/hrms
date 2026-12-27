@@ -12,9 +12,15 @@ export function Performance() {
   const { t } = useI18n();
   const [tab, setTab] = useState<PerformanceTab>('goals');
 
-  const canManage =
-    me.user.role === 'hr' ||
-    me.user.permissions.some((p) => p === 'performance.manage' || p === 'kpi.manage');
+  const canManage = me.user.permissions.some(
+    (p) =>
+      p === 'performance.manage' ||
+      p === 'kpi.manage' ||
+      p === 'review.manage' ||
+      p === 'employee.lifecycle.manage' ||
+      p === 'operational.kpi.manage' ||
+      p === 'sop.publish',
+  );
   const canReview =
     canManage ||
     me.user.role === 'manager' ||

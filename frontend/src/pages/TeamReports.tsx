@@ -12,7 +12,7 @@ import { ApiError, saveBlob } from '../services/api';
 import { listEmployeeOptions } from '../services/api/employees';
 import { listVisibleReviews } from '../services/api/insights';
 import { listAttendanceRecords, listLeaveRequests, listRegularisations } from '../services/api/time';
-import { fdate, todayIST } from '../services/format';
+import { fdate, sanitizeCsvCell, todayIST } from '../services/format';
 
 function shiftDays(isoDate: string, delta: number): string {
   const d = new Date(`${isoDate}T00:00:00Z`);
@@ -21,7 +21,7 @@ function shiftDays(isoDate: string, delta: number): string {
 }
 
 function exportTeamCsv(from: string, to: string, members: readonly TeamMemberSummaryRow[]): void {
-  const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const esc = (v: unknown) => `"${sanitizeCsvCell(v).replace(/"/g, '""')}"`;
   const headers = ['Code', 'Name', 'Status', 'Present Days', 'Half Days', 'Leave Days', 'Reviews'];
   const rows = members.map((m) => [
     m.code,

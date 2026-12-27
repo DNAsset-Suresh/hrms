@@ -2,206 +2,30 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.http_live import UpstreamUnavailableError
 from app.connectors.protocols import AiSynthesisRequest, ConnectorBundle
 from app.core.auth import CallerIdentity
-from app.core.logging import get_correlation_id
+from app.core.errors import AppError
+from app.core.logging import get_correlation_id, get_logger
 from app.mcp.guardrails import bind_mcp_caller, execute_pdp_guarded_tool, redact_ai_text
 from app.models.h10_governance import HrAiInteractions
-from app.pdp.catalogue import SensitivityClass
-from app.pdp.engine import ResourceContext
 from app.schemas.ai_assistant import AiChatRequest, AiChatResponse
 from app.services import employee as emp_service
 from app.services import organisation as org_service
 from app.services import payroll as payroll_service
 from app.services import performance as perf_service
 from app.services import time as time_service
+from app.services.ai_intents import ResolvedAiIntent, resolve_ai_intent
 from app.services.ai_proxy_client import HttpHrmsApiProxy
 from app.services.outbox import enqueue_outbox_event
 
-ScopeMode = Literal["branch", "id_and_branch", "emp_owner_branch", "self_emp", "emp_and_branch"]
-
-
-@dataclass(frozen=True)
-class ResolvedAiIntent:
-    """Resolved permission, target resource attributes, and handler key for an AI prompt."""
-
-    intent_key: str
-    actions: tuple[str, ...]
-    resource: ResourceContext
-    high_impact: bool
-    sources: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class _IntentRule:
-    keywords: tuple[str, ...]
-    intent_key: str
-    actions: tuple[str, ...]
-    resource_type: str
-    sensitivity_class: SensitivityClass
-    scope_mode: ScopeMode
-    high_impact: bool = False
-    sources: tuple[str, ...] = ()
-    aggregation_level: Literal["individual", "consolidated"] = "individual"
-    domain: str = "hr"
-
-
-_AI_INTENT_RULES: tuple[_IntentRule, ...] = (
-    _IntentRule(
-        keywords=("finalize", "finalise", "close payroll"),
-        intent_key="HIGH_IMPACT_PAYROLL_FINALISE",
-        actions=("payroll.finalize",),
-        resource_type="PAYROLL_RUN",
-        sensitivity_class="RESTRICTED_PAYROLL",
-        scope_mode="branch",
-        high_impact=True,
-        sources=("HR-SCR-11",),
-    ),
-    _IntentRule(
-        keywords=("terminate", "fire ", "dismiss", "separate employee"),
-        intent_key="HIGH_IMPACT_TERMINATE",
-        actions=("employee.terminate",),
-        resource_type="SEPARATION",
-        sensitivity_class="CONFIDENTIAL",
-        scope_mode="id_and_branch",
-        high_impact=True,
-        sources=("HR-SCR-08",),
-    ),
-    _IntentRule(
-        keywords=("change salary", "modify salary", "increase ctc", "update salary"),
-        intent_key="HIGH_IMPACT_SALARY_EDIT",
-        actions=("employee.salary.modify",),
-        resource_type="EMPLOYEE_SALARY",
-        sensitivity_class="RESTRICTED_PAYROLL",
-        scope_mode="emp_owner_branch",
-        high_impact=True,
-        sources=("HR-SCR-11",),
-    ),
-    _IntentRule(
-        keywords=("medical",),
-        intent_key="MEDICAL_RECORDS",
-        actions=("medical_records.view",),
-        resource_type="LEAVE_DOCUMENT",
-        sensitivity_class="RESTRICTED_MEDICAL",
-        scope_mode="emp_owner_branch",
-        sources=("HR-SCR-10",),
-    ),
-    _IntentRule(
-        keywords=("my payslip", "my salary slip"),
-        intent_key="MY_PAYSLIPS",
-        actions=("payslip.self", "self.view"),
-        resource_type="PAYSLIP",
-        sensitivity_class="RESTRICTED_PAYROLL",
-        scope_mode="self_emp",
-        sources=("HR-SCR-11",),
-    ),
-    _IntentRule(
-        keywords=("salary", "payroll", "ctc", "compensation"),
-        intent_key="BRANCH_PAYROLL",
-        actions=("payroll.view",),
-        resource_type="PAYROLL_RESULT",
-        sensitivity_class="RESTRICTED_PAYROLL",
-        scope_mode="branch",
-        sources=("HR-SCR-11",),
-    ),
-    _IntentRule(
-        keywords=("exception", "attendance"),
-        intent_key="ATTENDANCE_EXCEPTIONS",
-        actions=("attendance.exception.review", "attendance.view", "attendance.self"),
-        resource_type="ATTENDANCE_EXCEPTION",
-        sensitivity_class="INTERNAL",
-        scope_mode="emp_owner_branch",
-        sources=("HR-SCR-09",),
-    ),
-    _IntentRule(
-        keywords=("kpi", "review", "appraisal", "sop"),
-        intent_key="PERFORMANCE_SUMMARY",
-        actions=("operational.kpi.manage", "review.manage", "review.self", "org.performance.view"),
-        resource_type="PERFORMANCE_REVIEW",
-        sensitivity_class="CONFIDENTIAL",
-        scope_mode="emp_and_branch",
-        sources=("HR-SCR-13",),
-        domain="governance",
-    ),
-)
-
-_DEFAULT_DIRECTORY_RULE = _IntentRule(
-    keywords=(),
-    intent_key="ORG_DIRECTORY",
-    actions=("employee.directory.view", "employee.view", "org.performance.view", "self.view"),
-    resource_type="ORG_CHART",
-    sensitivity_class="PUBLIC_DIRECTORY",
-    scope_mode="emp_owner_branch",
-    sources=("HR-SCR-03",),
-    aggregation_level="consolidated",
-)
-
-
-def _build_intent_from_rule(
-    rule: _IntentRule,
-    caller: CallerIdentity,
-    *,
-    target_branch: UUID | None,
-    target_emp: UUID | None,
-) -> ResolvedAiIntent:
-    resource_id = target_emp if rule.scope_mode == "id_and_branch" else None
-    owner_employee_id: UUID | None = None
-    if rule.scope_mode in {"emp_owner_branch"}:
-        owner_employee_id = target_emp
-    elif rule.scope_mode in {"self_emp", "emp_and_branch"}:
-        owner_employee_id = caller.employee_id
-
-    branch_id = None if rule.scope_mode == "self_emp" else target_branch
-    resource = ResourceContext(
-        resource_type=rule.resource_type,
-        company_id=caller.company_id,
-        sensitivity_class=rule.sensitivity_class,
-        resource_id=resource_id,
-        branch_id=branch_id,
-        owner_employee_id=owner_employee_id,
-        aggregation_level=rule.aggregation_level,
-        domain=rule.domain,
-    )
-    return ResolvedAiIntent(
-        intent_key=rule.intent_key,
-        actions=rule.actions,
-        resource=resource,
-        high_impact=rule.high_impact,
-        sources=rule.sources,
-    )
-
-
-def resolve_ai_intent(
-    prompt: str,
-    caller: CallerIdentity,
-    *,
-    branch_id: UUID | None = None,
-    employee_id: UUID | None = None,
-) -> ResolvedAiIntent:
-    """Deterministically resolve user prompt intent to an action + ResourceContext."""
-    normalized = prompt.lower().strip()
-    target_branch = branch_id or (
-        caller.assigned_branch_ids[0] if caller.assigned_branch_ids else None
-    )
-    target_emp = employee_id or caller.employee_id
-
-    matched_rule = next(
-        (rule for rule in _AI_INTENT_RULES if any(kw in normalized for kw in rule.keywords)),
-        _DEFAULT_DIRECTORY_RULE,
-    )
-    return _build_intent_from_rule(
-        matched_rule,
-        caller,
-        target_branch=target_branch,
-        target_emp=target_emp,
-    )
+logger = get_logger(__name__)
 
 
 async def _dispatch_ai_intent(
@@ -253,16 +77,27 @@ async def _synthesize_allowed_summary(
 ) -> str:
     if connectors is None or connectors.ai_model is None:
         return f"Permitted response for intent '{resolved.intent_key}'."
-    synth = await connectors.ai_model.synthesize_response(
-        AiSynthesisRequest(
-            intent_key=resolved.intent_key,
-            prompt_redacted=prompt_redacted,
-            structured_data=structured_data,
-            sources=resolved.sources,
-            correlation_id=get_correlation_id(),
+    try:
+        synth = await connectors.ai_model.synthesize_response(
+            AiSynthesisRequest(
+                intent_key=resolved.intent_key,
+                prompt_redacted=prompt_redacted,
+                structured_data=structured_data,
+                sources=resolved.sources,
+                correlation_id=get_correlation_id(),
+            )
         )
-    )
-    return redact_ai_text(synth.summary)
+        return redact_ai_text(synth.summary)
+    except UpstreamUnavailableError as exc:
+        logger.warning(
+            "AI synthesis fallback engaged for intent=%s reason=%s",
+            resolved.intent_key,
+            exc.code,
+        )
+        return (
+            f"Permitted response for intent '{resolved.intent_key}' "
+            "(deterministic fallback during AI model unavailability)."
+        )
 
 
 def _build_ai_chat_response(
@@ -371,16 +206,24 @@ async def _evaluate_proxy_pdp_and_fetch(
         purpose=payload.purpose,
         forward_headers=forward_headers,
     )
-    data = (
-        await proxy.fetch_intent_data(
+    if not pdp_out.get("allowed"):
+        return {**pdp_out, "data": {}}
+    try:
+        data = await proxy.fetch_intent_data(
             intent_key=resolved.intent_key,
             branch_id=resolved.resource.branch_id,
             payload=payload,
             forward_headers=forward_headers,
         )
-        if pdp_out.get("allowed")
-        else {}
-    )
+    except AppError as exc:
+        return {
+            **pdp_out,
+            "allowed": False,
+            "decision": "DENY",
+            "reason_code": exc.code,
+            "message": redact_ai_text(exc.message),
+            "data": {},
+        }
     return {**pdp_out, "data": data}
 
 
@@ -398,9 +241,10 @@ async def handle_ai_chat_proxy(
         payload.prompt, caller, branch_id=payload.branch_id, employee_id=payload.employee_id
     )
     outcome = await _evaluate_proxy_pdp_and_fetch(proxy, resolved, payload, forward_headers)
+    prompt_safe = redact_ai_text(payload.prompt)
     allowed_summary = (
         await _synthesize_allowed_summary(
-            connectors, resolved, redact_ai_text(payload.prompt), outcome.get("data", {})
+            connectors, resolved, prompt_safe, outcome.get("data", {})
         )
         if outcome.get("allowed")
         else None
@@ -408,7 +252,7 @@ async def handle_ai_chat_proxy(
     response = _build_ai_chat_response(resolved, outcome, allowed_summary=allowed_summary)
     await proxy.record_interaction(
         session_ref=payload.session_ref,
-        prompt_summary=payload.prompt,
+        prompt_summary=prompt_safe,
         resolved_action=response.resolved_action,
         resolved_resources=response.resolved_resources,
         decision=response.decision,

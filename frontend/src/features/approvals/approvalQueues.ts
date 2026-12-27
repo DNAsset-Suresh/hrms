@@ -1,7 +1,7 @@
 import type { ChangeRequestOut, EmployeeOptionOut } from '../../services/api/employees';
 import { decideChangeRequest } from '../../services/api/employees';
 import type { RoleMappingOut } from '../../services/api/governance';
-import { approveRoleMapping } from '../../services/api/governance';
+import { approveRoleMapping, rejectRoleMapping } from '../../services/api/governance';
 import type { LifecycleEventOut } from '../../services/api/lifecycle';
 import { decideLifecycleStep } from '../../services/api/lifecycle';
 import type { RequisitionOut } from '../../services/api/talent';
@@ -141,11 +141,11 @@ export function normalizeApprovalItems(src: ApprovalQueueSources): ApprovalItem[
       kind: 'role_mapping',
       requesterName: rm.designation_code,
       requesterCode: rm.unit_type,
-      summary: `${rm.shared_role_id} (${rm.scope_code})`,
+      summary: `${rm.role_code ?? rm.shared_role_id} (${rm.scope_code})`,
       detail: `Allowed: ${rm.allowed_classes.join(', ')}`,
-      submittedAt: rm.valid_from,
-      status: rm.is_approved ? 'APPROVED' : 'PENDING',
-      isPending: !rm.is_approved,
+      submittedAt: rm.valid_from ?? '',
+      status: rm.mapping_status,
+      isPending: rm.mapping_status === 'PENDING',
       canRecommend: false,
     });
   }
@@ -203,5 +203,5 @@ export async function dispatchApprovalAction(
     return;
   }
 
-  await approveRoleMapping(item.id);
+  await (action === 'REJECT' ? rejectRoleMapping(item.id) : approveRoleMapping(item.id));
 }

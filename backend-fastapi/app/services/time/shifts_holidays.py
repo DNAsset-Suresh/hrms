@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.models.h1_org import HrDepartments, HrTeams
 from app.models.h2_employees import HrEmployees
 from app.models.h5_attendance import (
     HrAttendancePeriods,
@@ -20,6 +21,7 @@ from app.models.h5_attendance import (
     HrShiftAssignments,
     HrShifts,
 )
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.time import (
     AttendancePeriodCreate,
     DevicePunchRow,
@@ -28,7 +30,7 @@ from app.schemas.time import (
     ShiftAssignmentCreate,
     ShiftCreate,
 )
-from app.services.organisation.entities import load_branch_in_company
+from app.services.organisation.shared_offices import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
 EARTH_RADIUS_METERS = 6371000
@@ -150,34 +152,33 @@ async def create_shift(session: AsyncSession, caller: CallerIdentity, payload: S
     return shift
 
 
+async def _validate_shift_assignment_refs(
+    session: AsyncSession, company_id: UUID, payload: ShiftAssignmentCreate
+) -> None:
+    if (await session.execute(select(HrShifts.shift_id).where(HrShifts.shift_id == payload.shift_id, HrShifts.company_id == company_id))).scalar_one_or_none() is None:
+        raise NotFoundError("Shift")
+    if payload.branch_id is not None:
+        await load_branch_in_company(session, payload.branch_id, company_id)
+    if payload.team_id is not None:
+        team = (
+            await session.execute(
+                select(HrTeams.team_id).join(HrDepartments, HrDepartments.department_id == HrTeams.department_id).where(HrTeams.team_id == payload.team_id, HrDepartments.company_id == company_id)
+            )
+        ).scalar_one_or_none()
+        if team is None:
+            raise NotFoundError("Team")
+    if payload.employee_id is not None:
+        emp = (await session.execute(select(HrEmployees.employee_id).where(HrEmployees.employee_id == payload.employee_id, HrEmployees.company_id == company_id))).scalar_one_or_none()
+        if emp is None:
+            raise NotFoundError("Employee")
+
+
 async def create_shift_assignment(
     session: AsyncSession, caller: CallerIdentity, payload: ShiftAssignmentCreate
 ) -> HrShiftAssignments:
     """Assign a company-owned shift to a company branch, team, or employee."""
-    shift = (
-        await session.execute(
-            select(HrShifts.shift_id).where(
-                HrShifts.shift_id == payload.shift_id,
-                HrShifts.company_id == caller.company_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if shift is None:
-        raise NotFoundError("Shift")
-    if payload.branch_id is not None:
-        await load_branch_in_company(session, payload.branch_id, caller.company_id)
-    if payload.employee_id is not None:
-        emp = (
-            await session.execute(
-                select(HrEmployees.employee_id).where(
-                    HrEmployees.employee_id == payload.employee_id,
-                    HrEmployees.company_id == caller.company_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if emp is None:
-            raise NotFoundError("Employee")
-
+    await apply_caller_rls_context(session, caller)
+    await _validate_shift_assignment_refs(session, caller.company_id, payload)
     assignment = HrShiftAssignments(
         shift_id=payload.shift_id,
         branch_id=payload.branch_id,

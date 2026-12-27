@@ -38,7 +38,9 @@ from app.schemas.governance import (
 from app.services.governance_mappings import (
     approve_role_mapping,
     create_role_mapping,
+    list_access_roles,
     list_role_mappings,
+    reject_role_mapping,
 )
 
 __all__ = [
@@ -47,6 +49,7 @@ __all__ = [
     "create_role_mapping",
     "decide_recertification",
     "evaluate_ai_pdp_for_proxy",
+    "list_access_roles",
     "list_policy_decisions",
     "list_recertifications",
     "list_restricted_access_logs",
@@ -54,6 +57,7 @@ __all__ = [
     "list_role_policies",
     "list_sensitivity_classes",
     "record_ai_interaction_for_proxy",
+    "reject_role_mapping",
     "run_policy_test",
 ]
 
@@ -120,7 +124,7 @@ async def run_policy_test(
     """Simulate a (subject, action, resource) decision without mutating business data (HR-FR-046)."""
     simulated_caller, simulated_resource = _build_simulated_contexts(payload)
     if isinstance(session, AsyncSession):
-        overrides, db_denies = await load_approved_role_mappings(session, company_id=payload.company_id)
+        overrides, db_denies = await load_approved_role_mappings(session, company_id=payload.company_id, held_roles=simulated_caller.roles)
         matching_ov = tuple(o for o in overrides if o.role_code in simulated_caller.roles)
         if matching_ov:
             merged_denies = tuple(sorted(set(simulated_caller.explicit_denies) | set(db_denies)))
@@ -378,12 +382,41 @@ async def evaluate_ai_pdp_for_proxy(
     )
 
 
+# @nist ac-6 "Require active authenticated role and caller-owned decision_id on AI proxy logs"
+async def _assert_ai_interaction_caller_and_decision(
+    session: AsyncSession, caller: CallerIdentity, decision_id: str | None
+) -> None:
+    if not caller.is_active or not (set(caller.roles) & set(ROLE_POLICIES)):
+        raise ForbiddenError(
+            "Inactive or unprivileged caller cannot record AI interactions.",
+            code="MISSING_PERMISSION",
+        )
+    if not decision_id or not isinstance(session, AsyncSession):
+        return
+    try:
+        dec_uuid = UUID(str(decision_id))
+    except ValueError as exc:
+        raise ForbiddenError("Invalid policy decision reference.", code="TENANT_MISMATCH") from exc
+    owner = (
+        await session.execute(
+            select(HrPolicyDecisions.subject_user_id).where(HrPolicyDecisions.decision_id == dec_uuid)
+        )
+    ).scalar_one_or_none()
+    if owner is None or owner != caller.user_id:
+        raise ForbiddenError(
+            "Cannot reference another caller's or unknown policy decision.",
+            code="TENANT_MISMATCH",
+        )
+
+
 async def record_ai_interaction_for_proxy(
     session: AsyncSession, caller: CallerIdentity, payload: AiInteractionRecordRequest
 ) -> HrAiInteractions:
     """Persist redacted AI interaction and AiInteractionLogged outbox for DB-less ai_assistant."""
     from app.mcp.guardrails import redact_ai_text
     from app.services.outbox import enqueue_outbox_event
+
+    await _assert_ai_interaction_caller_and_decision(session, caller, payload.decision_id)
 
     decision_list = {"decision_ids": [payload.decision_id]} if payload.decision_id else {"decision_ids": []}
     row = HrAiInteractions(

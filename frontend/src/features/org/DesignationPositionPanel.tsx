@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Async, Card, Modal, Pill, Table } from '../../components/ui';
+import { useOptionalMe } from '../../hooks/auth';
 import { useAction, useDialog, useGet } from '../../hooks/data';
 import { ApiError } from '../../services/api';
 import {
@@ -12,13 +13,21 @@ import {
   type PositionOut,
   type RoleCategory,
 } from '../../services/api/org';
+import { ClosePositionButton } from './ClosePositionButton';
+import { DesignationActions } from './DesignationActions';
+import { RoleCategorySelect } from './RoleCategorySelect';
 
 type RoleDialog = 'designation' | 'position';
 
 export function DesignationPositionPanel() {
   const companiesQuery = useGet<CompanyOut[]>('/org/companies');
   const branchesQuery = useGet<BranchOut[]>('/org/branches');
-  const designationsQuery = useGet<DesignationOut[]>('/org/designations');
+  const [chosenCompanyId, setChosenCompanyId] = useState('');
+  const companyFilter = chosenCompanyId ? `&company_id=${encodeURIComponent(chosenCompanyId)}` : '';
+  const designationsQuery = useGet<DesignationOut[]>(`/org/designations?limit=200${companyFilter}`);
+  const permissions = useOptionalMe()?.user.permissions;
+  // HR Admin manages job titles only; grades and positions stay with configuration (ADR-0027).
+  const canConfigure = !permissions || permissions.includes('org.configure');
   const gradesQuery = useGet<GradeOut[]>('/org/grades');
   const positionsQuery = useGet<PositionOut[]>('/org/positions');
   const runAction = useAction();
@@ -35,8 +44,9 @@ export function DesignationPositionPanel() {
   const [errorMessage, setErrorMessage] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const companyId = companiesQuery.data?.[0]?.company_id ?? branchesQuery.data?.[0]?.company_id ?? '';
-  const resolvedDesigId = posDesigId || designationsQuery.data?.[0]?.designation_id || '';
+  const companies = companiesQuery.data ?? [];
+  const companyId = chosenCompanyId || companies[0]?.company_id || branchesQuery.data?.[0]?.company_id || '';
+  const resolvedDesigId = posDesigId || designationsQuery.data?.find((d) => d.is_active)?.designation_id || '';
   const resolvedBranchId = posBranchId || branchesQuery.data?.[0]?.branch_id || '';
 
   const handleCreateDesignation = async (e: FormEvent) => {
@@ -114,6 +124,17 @@ export function DesignationPositionPanel() {
           </button>
         }
       >
+        <p>A job title gives no access. Access comes only from approved role mappings.</p>
+        {companies.length > 1 && (
+          <div className="fld">
+            <label htmlFor="org-desig-company">Company</label>
+            <select id="org-desig-company" value={companyId} onChange={(e) => setChosenCompanyId(e.target.value)}>
+              {companies.map((c) => (
+                <option key={c.company_id} value={c.company_id}>{c.legal_name} ({c.company_code})</option>
+              ))}
+            </select>
+          </div>
+        )}
         <Async q={designationsQuery}>
           {(rows) => (
             <Table<DesignationOut>
@@ -124,13 +145,16 @@ export function DesignationPositionPanel() {
                 { h: 'Code', k: 'designation_code' },
                 { h: 'Title', k: 'title' },
                 { h: 'Role Category', k: 'role_category' },
-                { h: 'Status', f: (r) => <Pill kind={r.is_active ? 'good' : 'warn'}>{r.is_active ? 'Active' : 'Inactive'}</Pill> },
+                { h: 'Status', f: (r) => <Pill kind={r.is_active ? 'good' : 'warn'}>{r.is_active ? 'Active' : 'Retired'}</Pill> },
+                { h: 'Actions', f: (r) => <DesignationActions designation={r} /> },
               ]}
             />
           )}
         </Async>
       </Card>
 
+      {canConfigure && (
+      <>
       <Card title="Salary Grades">
         <Async q={gradesQuery}>
           {(rows) => (
@@ -174,11 +198,18 @@ export function DesignationPositionPanel() {
                 { h: 'Code', k: 'position_code' },
                 { h: 'Status', f: (r) => <Pill>{r.position_status}</Pill> },
                 { h: 'Valid From', k: 'valid_from' },
+                {
+                  h: 'Actions',
+                  f: (r) => (r.position_status !== 'CLOSED' ? <ClosePositionButton position={r} /> : null),
+                },
               ]}
             />
           )}
         </Async>
       </Card>
+
+      </>
+      )}
 
       {dialog === 'designation' && (
         <Modal title="Add designation" onClose={closeDialog}>
@@ -191,20 +222,7 @@ export function DesignationPositionPanel() {
               <label htmlFor="org-desig-title">Title</label>
               <input id="org-desig-title" required value={desigTitle} onChange={(e) => setDesigTitle(e.target.value)} />
             </div>
-            <div className="fld full">
-              <label htmlFor="org-desig-cat">Role category</label>
-              <select
-                id="org-desig-cat"
-                value={roleCategory}
-                onChange={(e) => setRoleCategory(e.target.value as RoleCategory)}
-              >
-                <option value="CORPORATE_ADMIN">Corporate Admin</option>
-                <option value="DEPARTMENT_HIERARCHY">Department Hierarchy</option>
-                <option value="BRANCH_LEADERSHIP">Branch Leadership</option>
-                <option value="BRANCH_FUNCTIONAL">Branch Functional</option>
-                <option value="BRANCH_WORKFORCE">Branch Workforce</option>
-              </select>
-            </div>
+            <RoleCategorySelect id="org-desig-cat" value={roleCategory} onChange={setRoleCategory} />
             {errorMessage && <div className="form-err full" role="alert">{errorMessage}</div>}
             <div className="dlg-actions full">
               <button type="button" className="btn ghost" onClick={closeDialog}>Cancel</button>
@@ -228,7 +246,7 @@ export function DesignationPositionPanel() {
             <div className="fld">
               <label htmlFor="org-pos-desig">Designation</label>
               <select id="org-pos-desig" value={resolvedDesigId} onChange={(e) => setPosDesigId(e.target.value)}>
-                {(designationsQuery.data ?? []).map((d) => (
+                {(designationsQuery.data ?? []).filter((d) => d.is_active).map((d) => (
                   <option key={d.designation_id} value={d.designation_id}>{d.title}</option>
                 ))}
               </select>

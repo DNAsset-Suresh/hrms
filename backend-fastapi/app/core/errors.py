@@ -6,7 +6,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.core.logging import get_correlation_id, get_logger
 
@@ -104,7 +104,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
 
 def _register_db_exception_handlers(app: FastAPI) -> None:
-    """Map database constraint violations to conflict responses without leaking SQL."""
+    """Map database faults to typed HTTP envelopes without leaking SQL or credentials."""
 
     @app.exception_handler(IntegrityError)
     async def handle_integrity_error(_req: Request, exc: IntegrityError) -> JSONResponse:
@@ -112,4 +112,15 @@ def _register_db_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_409_CONFLICT,
             content=_error_payload("CONFLICT", "Operation conflicts with an existing record or constraint."),
+        )
+
+    @app.exception_handler(OperationalError)
+    async def handle_operational_error(_req: Request, exc: OperationalError) -> JSONResponse:
+        logger.error("Database service unavailable: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=_error_payload(
+                "DATABASE_UNAVAILABLE",
+                "Database service is temporarily unavailable.",
+            ),
         )

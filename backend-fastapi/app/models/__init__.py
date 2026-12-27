@@ -93,6 +93,7 @@ from app.models.h12_district import (
     HrPersonaCatalogue,
     HrWorkerLocations,
 )
+from app.models.mock_shared_offices import MockSharedOffices
 from app.models.notifications import HrUserNotifications
 from app.models.outbox import HrInboxEvent, HrInboxEventConsumption, HrOutboxEvent
 
@@ -179,4 +180,5 @@ __all__ = [
     "HrTeams",
     "HrUserNotifications",
     "HrWorkerLocations",
+    "MockSharedOffices",
 ]

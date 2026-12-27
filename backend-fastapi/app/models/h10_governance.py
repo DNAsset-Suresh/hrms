@@ -75,6 +75,9 @@ class HrRoleMappings(Base, AuditColumnsMixin):
     shared_role_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), nullable=False, comment="Shared roles",
     )
+    role_code: Mapped[str | None] = mapped_column(
+        String(40), nullable=True, comment="Name of the shared role, read when proposed",
+    )
     scope_code: Mapped[str] = mapped_column(
         String(30), ForeignKey("hr_access_scopes.scope_code"), nullable=False, comment="Scope",
     )
@@ -87,11 +90,17 @@ class HrRoleMappings(Base, AuditColumnsMixin):
     version_no: Mapped[int] = mapped_column(
         Integer, nullable=False, comment="Version",
     )
-    approved_by_user_id: Mapped[UUID] = mapped_column(
-        PG_UUID(as_uuid=True), nullable=False, comment="Approver",
+    mapping_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="PENDING", comment="PENDING, APPROVED, REJECTED, CLOSED",
     )
-    valid_from: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, comment="Start",
+    proposed_by_user_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=False, comment="Who proposed it",
+    )
+    approved_by_user_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=True, comment="Approver",
+    )
+    valid_from: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="Start",
     )
     valid_until: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="End",

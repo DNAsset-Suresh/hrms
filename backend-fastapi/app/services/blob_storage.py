@@ -124,32 +124,44 @@ class AzureBlobStorageAdapter:
     def _get_blob_client(self, blob_name: str) -> Any:
         return self._client().get_blob_client(blob=blob_name)
 
+    def _call_azure(self, op: Any) -> Any:
+        try:
+            return op()
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(
+                "Document storage backend is temporarily unavailable.",
+                code="BLOB_STORAGE_UNAVAILABLE",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+
     def write_meta(self, file_id: UUID, meta: dict[str, Any]) -> None:
         payload = json.dumps(meta, sort_keys=True).encode("utf-8")
-        self._get_blob_client(f"{file_id}.json").upload_blob(payload, overwrite=True)
+        self._call_azure(lambda: self._get_blob_client(f"{file_id}.json").upload_blob(payload, overwrite=True))
 
     def read_meta(self, file_id: UUID) -> dict[str, Any]:
         client = self._get_blob_client(f"{file_id}.json")
-        if not client.exists():
+        if not self._call_azure(client.exists):
             raise NotFoundError("File")
+        raw = self._call_azure(lambda: client.download_blob().readall())
         try:
-            raw = client.download_blob().readall()
             data: dict[str, Any] = json.loads(raw.decode("utf-8"))
         except (KeyError, ValueError, UnicodeDecodeError) as exc:
             raise _parse_corrupt_meta("", exc) from exc
         return data
 
     def write_blob(self, file_id: UUID, data: bytes) -> None:
-        self._get_blob_client(f"{file_id}.bin").upload_blob(data, overwrite=True)
+        self._call_azure(lambda: self._get_blob_client(f"{file_id}.bin").upload_blob(data, overwrite=True))
 
     def read_blob(self, file_id: UUID) -> bytes:
         client = self._get_blob_client(f"{file_id}.bin")
-        if not client.exists():
+        if not self._call_azure(client.exists):
             raise NotFoundError("Verified file")
-        return bytes(client.download_blob().readall())
+        return bytes(self._call_azure(lambda: client.download_blob().readall()))
 
     def blob_exists(self, file_id: UUID) -> bool:
-        return bool(self._get_blob_client(f"{file_id}.bin").exists())
+        return bool(self._call_azure(lambda: self._get_blob_client(f"{file_id}.bin").exists()))
 
 
 def get_blob_storage() -> BlobStoragePort:

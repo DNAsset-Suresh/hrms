@@ -136,6 +136,18 @@ function buildApiError(status: number, data: unknown): ApiError {
   return new ApiError(status, `HTTP_${status}`, `Request failed (${status}).`);
 }
 
+async function safeFetch(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch {
+    throw new ApiError(
+      0,
+      'NETWORK_ERROR',
+      'Network connection unavailable. Check your connection and retry.',
+    );
+  }
+}
+
 async function sendWithCsrfRetry(
   path: string,
   method: string,
@@ -146,12 +158,12 @@ async function sendWithCsrfRetry(
     await ensureCsrf();
   }
 
-  let response = await fetch(`/api/v1${path}`, createInit());
+  let response = await safeFetch(`/api/v1${path}`, createInit());
   if (response.status === 403 && method !== 'GET' && !skipAuthGuards) {
     const bodyText = await response.clone().text().catch(() => '');
     if (bodyText.includes('Security token') || bodyText.toLowerCase().includes('csrf')) {
       await ensureCsrf(true);
-      response = await fetch(`/api/v1${path}`, createInit());
+      response = await safeFetch(`/api/v1${path}`, createInit());
     }
   }
   return response;
@@ -257,12 +269,23 @@ export async function uploadFile(file: File, purpose: FilePurpose): Promise<stri
     },
   );
   const uploadBody = await file.arrayBuffer();
-  const uploadResponse = await fetch(init.uploadUrl, {
+  const relPath = init.uploadUrl.startsWith('/api/v1')
+    ? init.uploadUrl.slice('/api/v1'.length)
+    : init.uploadUrl;
+  const uploadResponse = await sendWithCsrfRetry(relPath, 'PUT', () => ({
     method: 'PUT',
-    headers: init.headers,
+    credentials: 'same-origin',
+    headers: buildAuthHeaders('PUT', false, init.headers),
     body: uploadBody,
-  });
+  }));
   if (!uploadResponse.ok) {
+    if (uploadResponse.status === 401) {
+      onUnauthenticated();
+    }
+    const errBody = parseJsonSafe(await uploadResponse.text().catch(() => ''));
+    if (isRecord(errBody) && isRecord(errBody['error'])) {
+      throw buildApiError(uploadResponse.status, errBody);
+    }
     throw new ApiError(
       uploadResponse.status,
       'UPLOAD_FAILED',

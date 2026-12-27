@@ -4,14 +4,19 @@ import { useAction, useDialog, useGet } from '../../hooks/data';
 import { ApiError } from '../../services/api';
 import {
   approveRoleMapping,
-  createRoleMapping,
   decideRecertification,
+  rejectRoleMapping,
   type RecertificationOut,
   type RoleMappingOut,
-  type RoleMappingUnitType,
-  type ScopeType,
-  type SensitivityClass,
 } from '../../services/api/governance';
+import { ProposeMappingModal } from './ProposeMappingModal';
+
+const STATUS = {
+  PENDING: { label: 'Pending', kind: 'warn' },
+  APPROVED: { label: 'Approved', kind: 'good' },
+  REJECTED: { label: 'Rejected', kind: 'bad' },
+  CLOSED: { label: 'Closed', kind: 'warn' },
+} as const;
 
 type PanelDialog =
   | { readonly kind: 'proposeMapping' }
@@ -22,12 +27,6 @@ export function RoleMappingsAndRecertPanel() {
   const recertQuery = useGet<RecertificationOut[]>('/governance/recertifications');
   const runAction = useAction();
   const [dialog, openDialog, closeDialog] = useDialog<PanelDialog>();
-
-  const [designationId, setDesignationId] = useState('');
-  const [sharedRoleId, setSharedRoleId] = useState('');
-  const [unitType, setUnitType] = useState<RoleMappingUnitType>('ANY');
-  const [scopeCode, setScopeCode] = useState<ScopeType>('BRANCH');
-  const [sensitivityClass, setSensitivityClass] = useState<SensitivityClass>('INTERNAL');
 
   const [revokeReason, setRevokeReason] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
@@ -42,29 +41,12 @@ export function RoleMappingsAndRecertPanel() {
     }
   };
 
-  const handleProposeMapping = async (e: FormEvent) => {
-    e.preventDefault();
+  const handleRejectMapping = async (mappingId: string) => {
     setErrorMessage('');
-    setBusy(true);
     try {
-      await runAction(
-        () =>
-          createRoleMapping({
-            designation_id: designationId.trim(),
-            shared_role_id: sharedRoleId.trim(),
-            unit_type: unitType,
-            scope_code: scopeCode,
-            allowed_classes: [sensitivityClass],
-          }),
-        'Role mapping proposed',
-      );
-      setDesignationId('');
-      setSharedRoleId('');
-      closeDialog();
+      await runAction(() => rejectRoleMapping(mappingId), 'Role mapping rejected');
     } catch (err: unknown) {
-      setErrorMessage(err instanceof ApiError ? err.message : 'Could not propose role mapping.');
-    } finally {
-      setBusy(false);
+      setErrorMessage(err instanceof ApiError ? err.message : 'The mapping could not be rejected.');
     }
   };
 
@@ -137,29 +119,32 @@ export function RoleMappingsAndRecertPanel() {
               empty="No designation role mappings configured."
               cols={[
                 { h: 'Designation', k: 'designation_code' },
+                { h: 'Access role', f: (r) => r.role_code ?? 'None (no effect)' },
                 { h: 'Unit Type', k: 'unit_type' },
                 { h: 'Scope', f: (r) => <Pill>{r.scope_code}</Pill> },
                 { h: 'Classes', f: (r) => r.allowed_classes.join(', ') },
                 { h: 'Ver', f: (r) => `v${r.version_no}` },
                 {
                   h: 'Approval',
-                  f: (r) => (
-                    <Pill kind={r.is_approved ? 'good' : 'warn'}>
-                      {r.is_approved ? 'Approved' : 'Pending'}
-                    </Pill>
-                  ),
+                  f: (r) => <Pill kind={STATUS[r.mapping_status].kind}>{STATUS[r.mapping_status].label}</Pill>,
                 },
                 {
                   h: 'Actions',
                   f: (r) =>
-                    !r.is_approved ? (
-                      <button
-                        type="button"
-                        className="btn sm"
-                        onClick={() => void handleApproveMapping(r.role_mapping_id)}
-                      >
-                        Approve
-                      </button>
+                    r.mapping_status === 'PENDING' ? (
+                      <div className="inline" style={{ gap: 6 }}>
+                        <button type="button" className="btn sm" onClick={() => void handleApproveMapping(r.role_mapping_id)}>
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm ghost"
+                          aria-label={`Reject mapping for ${r.designation_code}`}
+                          onClick={() => void handleRejectMapping(r.role_mapping_id)}
+                        >
+                          Reject
+                        </button>
+                      </div>
                     ) : null,
                 },
               ]}
@@ -215,56 +200,7 @@ export function RoleMappingsAndRecertPanel() {
         </Async>
       </Card>
 
-      {dialog?.kind === 'proposeMapping' && (
-        <Modal title="Propose designation role mapping" onClose={closeDialog}>
-          <form className="grid-form" onSubmit={(e) => void handleProposeMapping(e)}>
-            <div className="fld full">
-              <label htmlFor="gov-map-desig">Designation UUID</label>
-              <input id="gov-map-desig" required value={designationId} onChange={(e) => setDesignationId(e.target.value)} />
-            </div>
-            <div className="fld full">
-              <label htmlFor="gov-map-role">Shared Role UUID</label>
-              <input id="gov-map-role" required value={sharedRoleId} onChange={(e) => setSharedRoleId(e.target.value)} />
-            </div>
-            <div className="fld">
-              <label htmlFor="gov-map-unit">Unit type</label>
-              <select id="gov-map-unit" value={unitType} onChange={(e) => setUnitType(e.target.value as RoleMappingUnitType)}>
-                <option value="ANY">ANY</option>
-                <option value="HEAD_OFFICE">HEAD_OFFICE</option>
-                <option value="BRANCH">BRANCH</option>
-              </select>
-            </div>
-            <div className="fld">
-              <label htmlFor="gov-map-scope">ABAC scope</label>
-              <select id="gov-map-scope" value={scopeCode} onChange={(e) => setScopeCode(e.target.value as ScopeType)}>
-                <option value="BRANCH">BRANCH</option>
-                <option value="DEPARTMENT_SUBTREE">DEPARTMENT_SUBTREE</option>
-                <option value="TEAM">TEAM</option>
-                <option value="COMPANY">COMPANY</option>
-                <option value="SELF">SELF</option>
-              </select>
-            </div>
-            <div className="fld full">
-              <label htmlFor="gov-map-class">Allowed sensitivity class</label>
-              <select
-                id="gov-map-class"
-                value={sensitivityClass}
-                onChange={(e) => setSensitivityClass(e.target.value as SensitivityClass)}
-              >
-                <option value="INTERNAL">INTERNAL</option>
-                <option value="CONFIDENTIAL">CONFIDENTIAL</option>
-                <option value="RESTRICTED_PAYROLL">RESTRICTED_PAYROLL</option>
-                <option value="RESTRICTED_MEDICAL">RESTRICTED_MEDICAL</option>
-                <option value="BOARD">BOARD</option>
-              </select>
-            </div>
-            <div className="dlg-actions full">
-              <button type="button" className="btn ghost" onClick={closeDialog}>Cancel</button>
-              <button type="submit" className="btn primary" disabled={busy}>Submit proposal</button>
-            </div>
-          </form>
-        </Modal>
-      )}
+      {dialog?.kind === 'proposeMapping' && <ProposeMappingModal onClose={closeDialog} />}
 
       {dialog?.kind === 'revokeRecert' && (
         <Modal title="Revoke privileged access" onClose={closeDialog}>

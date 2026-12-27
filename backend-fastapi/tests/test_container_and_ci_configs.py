@@ -112,3 +112,18 @@ def test_db_less_session_guard_allows_ai_assistant_boot_without_database_url(
         monkeypatch.delenv("HRMS_API_BASE_URL", raising=False)
         get_settings.cache_clear()
         importlib.reload(session_mod)
+
+
+def test_legacy_express_decommissioned_and_docs_aligned() -> None:
+    assert not (REPO_ROOT / "backend").exists()
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "backend-fastapi" in readme
+    assert "PostgreSQL" in readme
+    assert "frontend" in readme
+
+    fe_env = (REPO_ROOT / "frontend" / ".env.example").read_text(encoding="utf-8")
+    assert "8000" in fe_env
+    assert "backend-fastapi/.env" in fe_env
+    assert "localhost:5000" not in fe_env
+    assert " backend/.env" not in fe_env

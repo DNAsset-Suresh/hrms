@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.models.h1_org import HrBranches
+from app.models.h2_employees import HrEmployees
 from app.models.h3_talent import (
     HrApplications,
     HrCandidates,
@@ -19,6 +20,7 @@ from app.models.h3_talent import (
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.talent import OfferOut
 from app.services.employee.validators import escape_like_pattern
+from app.services.talent.requisitions import apply_requisition_abac_scope
 
 
 # @nist ac-6 "Redact RESTRICTED_PAYROLL annual_ctc for non-payroll callers"
@@ -54,14 +56,34 @@ def serialize_offer_for_caller(offer: HrOffers, caller: CallerIdentity) -> Offer
 
 async def list_candidates(
     session: AsyncSession,
+    caller: CallerIdentity,
     *,
     source: str | None = None,
     search: str | None = None,
     limit: int = 100,
     offset: int = 0,
 ) -> list[HrCandidates]:
-    """List candidate profiles with optional source or name/email filter."""
-    stmt = select(HrCandidates).order_by(HrCandidates.created_at.desc())
+    """List candidate profiles scoped to caller's company applications or creators."""
+    company_cand_ids = (
+        select(HrApplications.candidate_id)
+        .join(HrRequisitions, HrRequisitions.requisition_id == HrApplications.requisition_id)
+        .join(HrBranches, HrBranches.branch_id == HrRequisitions.branch_id)
+        .where(HrBranches.company_id == caller.company_id)
+    )
+    company_user_ids = select(HrEmployees.user_id).where(
+        HrEmployees.company_id == caller.company_id, HrEmployees.user_id.is_not(None)
+    )
+    stmt = (
+        select(HrCandidates)
+        .where(
+            or_(
+                HrCandidates.candidate_id.in_(company_cand_ids),
+                HrCandidates.created_by_user_id == caller.user_id,
+                HrCandidates.created_by_user_id.in_(company_user_ids),
+            )
+        )
+        .order_by(HrCandidates.created_at.desc())
+    )
     if source is not None:
         stmt = stmt.where(HrCandidates.source == source.strip().upper())
     if search and search.strip():
@@ -92,8 +114,7 @@ async def list_applications(
         .where(HrBranches.company_id == caller.company_id)
         .order_by(HrApplications.created_at.desc())
     )
-    if "BRANCH_MANAGER" in caller.roles and caller.assigned_branch_ids and "HR_ADMIN" not in caller.roles:
-        stmt = stmt.where(HrRequisitions.branch_id.in_(caller.assigned_branch_ids))
+    stmt = apply_requisition_abac_scope(stmt, caller)
     if requisition_id is not None:
         stmt = stmt.where(HrApplications.requisition_id == requisition_id)
     if application_stage is not None:
@@ -118,6 +139,7 @@ async def list_interviews(
         .where(HrBranches.company_id == caller.company_id)
         .order_by(HrInterviews.scheduled_at.desc())
     )
+    stmt = apply_requisition_abac_scope(stmt, caller)
     if application_id is not None:
         stmt = stmt.where(HrInterviews.application_id == application_id)
     return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
@@ -141,6 +163,7 @@ async def list_offers(
         .where(HrBranches.company_id == caller.company_id)
         .order_by(HrOffers.created_at.desc())
     )
+    stmt = apply_requisition_abac_scope(stmt, caller)
     if application_id is not None:
         stmt = stmt.where(HrOffers.application_id == application_id)
     if offer_status is not None:

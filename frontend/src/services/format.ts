@@ -72,3 +72,11 @@ export function addDaysIso(d: string, n: number) {
   t.setUTCDate(t.getUTCDate() + n);
   return t.toISOString().slice(0, 10);
 }
+
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+
+/** Neutralizes leading spreadsheet formula characters before CSV serialization. */
+export function sanitizeCsvCell(value: unknown): string {
+  const raw = value == null ? '' : String(value);
+  return CSV_FORMULA_PREFIX.test(raw) ? `'${raw}` : raw;
+}

@@ -50,7 +50,7 @@ async def get_executive_summary_route(
         require_any_pdp(
             ("hr.dashboard.view", "branch.summary.view", "org.performance.view", "payroll.cost.view"),
             resource_type="REPORTING_PROJECTION",
-            sensitivity_class="INTERNAL",
+            sensitivity_class="PUBLIC_DIRECTORY",
             aggregation_level="consolidated",
         )
     ),
@@ -67,8 +67,9 @@ async def query_workforce_metrics_route(
         require_any_pdp(
             ("hr.dashboard.view", "branch.summary.view", "org.performance.view", "payroll.cost.view", "employee.view"),
             resource_type="REPORTING_PROJECTION",
-            sensitivity_class="INTERNAL",
+            sensitivity_class="PUBLIC_DIRECTORY",
             aggregation_level="consolidated",
+            scope_from_caller=True,
         )
     ),
 ) -> ReportingResponse:
@@ -106,7 +107,7 @@ async def create_export_job_route(
         require_any_pdp(
             ("hr.dashboard.view", "hr.records.view", "payroll.cost.view", "branch.summary.view"),
             resource_type="HR_EXPORT",
-            sensitivity_class="INTERNAL",
+            sensitivity_class="PUBLIC_DIRECTORY",
             aggregation_level="consolidated",
         )
     ),
@@ -118,6 +119,7 @@ async def create_export_job_route(
 
 @router.post("/exports/expire-stale")
 async def expire_stale_export_jobs_route(
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -128,5 +130,5 @@ async def expire_stale_export_jobs_route(
         )
     ),
 ) -> dict[str, int]:
-    count = await reporting_service.expire_stale_export_jobs(session)
+    count = await reporting_service.expire_stale_export_jobs(session, company_id=caller.company_id)
     return {"expired_count": count}

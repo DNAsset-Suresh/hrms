@@ -6,12 +6,13 @@ from collections.abc import Callable
 from typing import Literal
 
 from fastapi import Depends, Header
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.core.errors import ForbiddenError
 from app.db.session import get_db
-from app.pdp.catalogue import SensitivityClass
+from app.pdp.catalogue import ROLE_POLICIES, SensitivityClass
 from app.pdp.engine import PdpDecisionResult, ResourceContext, evaluate_policy, record_policy_decision
 from app.pdp.rls import apply_caller_rls_context
 
@@ -38,16 +39,22 @@ async def _evaluate_and_enforce(
                 final_result = candidate_result
                 break
 
-    await record_policy_decision(
-        session,
-        caller=caller,
-        resource=resource,
-        action=final_action,
-        channel="API",
-        purpose=purpose,
-        result=final_result,
-    )
-    await session.commit()
+    try:
+        await record_policy_decision(
+            session,
+            caller=caller,
+            resource=resource,
+            action=final_action,
+            channel="API",
+            purpose=purpose,
+            result=final_result,
+        )
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        if final_result.decision != "ALLOW":
+            raise ForbiddenError(final_result.detail, code=final_result.reason_code) from None
+        raise
 
     if final_result.decision != "ALLOW":
         raise ForbiddenError(final_result.detail, code=final_result.reason_code)
@@ -113,3 +120,23 @@ def require_pdp(
         aggregation_level=aggregation_level,
         self_scoped=self_scoped,
     )
+
+
+def has_any_role_permission(caller: CallerIdentity, actions: tuple[str, ...]) -> bool:
+    """Return True when active caller holds at least one listed role permission."""
+    if not caller.is_active:
+        return False
+    needed = set(actions)
+    return any(
+        bool(policy.permissions & needed)
+        for role_code in caller.roles
+        if (policy := ROLE_POLICIES.get(role_code.upper())) is not None
+    )
+
+
+def assert_any_role_permission(
+    caller: CallerIdentity, actions: tuple[str, ...], message: str = "Caller lacks required permission."
+) -> None:
+    """Raise ForbiddenError (MISSING_PERMISSION) before DB lookup if caller has none of actions."""
+    if not has_any_role_permission(caller, actions):
+        raise ForbiddenError(message, code="MISSING_PERMISSION")

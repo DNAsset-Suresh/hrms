@@ -18,6 +18,7 @@ from app.models.h5_attendance import (
     HrAttendanceRecords,
     HrAttendanceRegularisations,
 )
+from app.pdp.dependencies import assert_any_role_permission
 from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
 from app.pdp.rls import apply_caller_rls_context
 from app.schemas.time import (
@@ -28,13 +29,15 @@ from app.schemas.time import (
     RegularisationCreate,
     RegularisationDecide,
 )
-from app.services.organisation.entities import load_branch_in_company
+from app.services.employee.directory import load_employee_and_primary_assignment
+from app.services.organisation.shared_offices import load_branch_in_company
 from app.services.time.shifts_holidays import (
     MAX_PUNCH_DURATION,
     find_open_period,
     merge_duplicate_punches,
     strip_unconsented_geotag,
 )
+from app.services.time.time_queries import _assert_can_view_employee_balances
 
 
 async def _load_attendance_record_in_company(
@@ -111,7 +114,7 @@ async def record_punch(
     """Record check-in or check-out punch for the caller against an unlocked period."""
     if caller.employee_id is None:
         raise ForbiddenError("Employee profile required to punch attendance.")
-
+    await apply_caller_rls_context(session, caller)
     period = await find_open_period(session, caller.company_id, payload.work_date)
     if period.locked_at is not None:
         raise ConflictError("Attendance period is locked; submit an HR-approved regularisation.")
@@ -119,22 +122,13 @@ async def record_punch(
     now = datetime.now(UTC)
     rec = (
         await session.execute(
-            select(HrAttendanceRecords)
-            .where(
+            select(HrAttendanceRecords).where(
                 HrAttendanceRecords.employee_id == caller.employee_id,
                 HrAttendanceRecords.work_date == payload.work_date,
-            )
-            .with_for_update()
+            ).with_for_update()
         )
     ).scalar_one_or_none()
-
-    if payload.punch_kind == "OUT":
-        rec = _apply_checkout_punch(rec, now)
-    else:
-        rec = _apply_checkin_punch(
-            session, caller, payload, rec, period.attendance_period_id, now
-        )
-
+    rec = _apply_checkout_punch(rec, now) if payload.punch_kind == "OUT" else _apply_checkin_punch(session, caller, payload, rec, period.attendance_period_id, now)
     await session.commit()
     await session.refresh(rec)
     return rec
@@ -195,6 +189,7 @@ async def import_device_punches(
     session: AsyncSession, caller: CallerIdentity, payload: DevicePunchImportRequest
 ) -> HrAttendanceImports:
     """Import deduplicated biometric punch batches for a branch in caller's company."""
+    await apply_caller_rls_context(session, caller)
     await load_branch_in_company(session, payload.branch_id, caller.company_id)
     merged = merge_duplicate_punches(payload.rows)
     codes = list({emp_code for emp_code, _ in merged})
@@ -298,6 +293,8 @@ async def review_attendance_exception(
     payload: ExceptionReviewRequest,
 ) -> HrAttendanceExceptions:
     """Review an OPEN attendance exception inside caller company & ABAC branch scope."""
+    assert_any_role_permission(caller, ("attendance.exception.review", "attendance.manage"))
+
     await apply_caller_rls_context(session, caller)
     exc = (
         await session.execute(
@@ -316,10 +313,10 @@ async def review_attendance_exception(
     ).scalar_one_or_none()
     if exc is None:
         raise NotFoundError("Attendance exception")
-    if exc.review_status != "OPEN":
-        raise ConflictError("Attendance exception has already been reviewed.")
 
     await _authorize_exception_review(session, caller, exc)
+    if exc.review_status != "OPEN":
+        raise ConflictError("Attendance exception has already been reviewed.")
     exc.review_status = payload.review_status
     exc.reviewed_by_user_id = caller.user_id
     exc.review_note = payload.review_note
@@ -332,19 +329,14 @@ async def submit_regularisation(
     session: AsyncSession, caller: CallerIdentity, payload: RegularisationCreate
 ) -> HrAttendanceRegularisations:
     """Submit a missed-punch or timing correction request in caller's company."""
-    rec = await _load_attendance_record_in_company(
-        session, payload.attendance_record_id, caller.company_id
-    )
+    await apply_caller_rls_context(session, caller)
+    rec = await _load_attendance_record_in_company(session, payload.attendance_record_id, caller.company_id)
     if caller.employee_id != rec.employee_id and "HR_ADMIN" not in caller.roles:
         raise ForbiddenError("You can only regularise your own attendance records.")
-
     reg = HrAttendanceRegularisations(
-        attendance_record_id=rec.attendance_record_id,
-        requested_in_at=payload.requested_in_at,
-        requested_out_at=payload.requested_out_at,
-        reason=payload.reason,
-        request_status="PENDING",
-        created_by_user_id=caller.user_id,
+        attendance_record_id=rec.attendance_record_id, requested_in_at=payload.requested_in_at,
+        requested_out_at=payload.requested_out_at, reason=payload.reason,
+        request_status="PENDING", created_by_user_id=caller.user_id,
     )
     session.add(reg)
     await session.commit()
@@ -393,35 +385,31 @@ def _apply_approved_regularisation(
     rec.day_status = "PRESENT"
 
 
-# @nist ac-6 "Require HR_ADMIN approval to modify attendance in a locked period"
+# @nist ac-6 "Require ABAC scope, SoD, and HR_ADMIN override to decide regularisations"
 async def decide_regularisation(
     session: AsyncSession,
     caller: CallerIdentity,
     regularisation_id: UUID,
     payload: RegularisationDecide,
 ) -> HrAttendanceRegularisations:
-    """Approve or reject an attendance regularisation with period-lock & company checks."""
-    reg = await _load_pending_regularisation_in_company(
-        session, regularisation_id, caller.company_id
-    )
-    rec = await _load_attendance_record_in_company(
-        session, reg.attendance_record_id, caller.company_id, for_update=True
-    )
+    """Approve or reject an attendance regularisation with ABAC, SoD & period-lock checks."""
+    await apply_caller_rls_context(session, caller)
+    reg = await _load_pending_regularisation_in_company(session, regularisation_id, caller.company_id)
+    rec = await _load_attendance_record_in_company(session, reg.attendance_record_id, caller.company_id, for_update=True)
+    if caller.employee_id is not None and rec.employee_id == caller.employee_id:
+        raise ForbiddenError("Segregation of duties: cannot decide your own attendance regularisation.", code="SOD_VIOLATION")
     period = (
-        await session.execute(
-            select(HrAttendancePeriods).where(
-                HrAttendancePeriods.attendance_period_id == rec.attendance_period_id
-            )
-        )
+        await session.execute(select(HrAttendancePeriods).where(HrAttendancePeriods.attendance_period_id == rec.attendance_period_id))
     ).scalar_one()
     if period.locked_at is not None and "HR_ADMIN" not in caller.roles:
         raise ForbiddenError("Locked attendance period corrections require HR Admin approval.")
-
+    if isinstance(session, AsyncSession) and "HR_ADMIN" not in caller.roles:
+        _, assignment = await load_employee_and_primary_assignment(session, rec.employee_id, company_id=caller.company_id)
+        _assert_can_view_employee_balances(caller, assignment)
     reg.request_status = payload.decision
     reg.decided_by_user_id = caller.user_id
     if payload.decision == "APPROVED":
         _apply_approved_regularisation(rec, reg)
-
     await session.commit()
     await session.refresh(reg)
     return reg

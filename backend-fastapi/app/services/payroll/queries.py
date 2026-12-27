@@ -17,6 +17,7 @@ from app.models.h7_payroll import (
     HrSalaryStructures,
     HrStatutoryRules,
 )
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.payroll import PayrollRunOut
 from app.services.payroll.runs import _to_run_out
 
@@ -30,6 +31,8 @@ async def list_payroll_periods(
     offset: int = 0,
 ) -> list[HrPayrollPeriods]:
     """List company payroll periods ordered from newest period_start."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrPayrollPeriods)
         .where(HrPayrollPeriods.company_id == caller.company_id)
@@ -50,6 +53,8 @@ async def list_payroll_runs(
     offset: int = 0,
 ) -> list[PayrollRunOut]:
     """List company payroll runs ordered newest pay_date first."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrPayrollRuns)
         .join(HrPayrollPeriods, HrPayrollPeriods.payroll_period_id == HrPayrollRuns.payroll_period_id)
@@ -72,6 +77,8 @@ async def list_salary_components(
     offset: int = 0,
 ) -> list[HrSalaryComponents]:
     """List salary components configured for the caller company."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrSalaryComponents)
         .where(HrSalaryComponents.company_id == caller.company_id)
@@ -90,6 +97,8 @@ async def list_salary_structures(
     offset: int = 0,
 ) -> list[HrSalaryStructures]:
     """List effective-dated salary structures for the caller company."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrSalaryStructures)
         .where(HrSalaryStructures.company_id == caller.company_id)
@@ -109,6 +118,8 @@ async def list_employee_salaries(
     offset: int = 0,
 ) -> list[HrEmployeeSalaries]:
     """List employee CTC assignments within the caller company."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrEmployeeSalaries)
         .join(HrEmployees, HrEmployees.employee_id == HrEmployeeSalaries.employee_id)
@@ -130,6 +141,8 @@ async def list_statutory_rules(
     offset: int = 0,
 ) -> list[HrStatutoryRules]:
     """List registered statutory scheme rules for the caller company."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrStatutoryRules)
         .where(HrStatutoryRules.company_id == caller.company_id)

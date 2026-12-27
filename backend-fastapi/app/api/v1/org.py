@@ -1,13 +1,15 @@
-"""Organisation structure, reporting lines, and org chart API routes (HR-SCR-01..03)."""
+"""Organisation structure, companies, Head Office, branches & org chart API routes."""
 
 from __future__ import annotations
 
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import ConnectorBundle
+from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.db.session import get_db
 from app.pdp.dependencies import require_any_pdp, require_pdp
@@ -16,68 +18,134 @@ from app.schemas.org import (
     BranchCloseRequest,
     BranchCreate,
     BranchOut,
+    BranchStatus,
+    BranchUpdate,
     CompanyCreate,
     CompanyOut,
-    DepartmentCreate,
-    DepartmentOut,
-    DesignationCreate,
-    DesignationOut,
-    GradeCreate,
-    GradeOut,
+    CompanyStructureOut,
+    CompanyUpdate,
     OrgChartResponse,
-    PositionCreate,
-    PositionOut,
-    PositionStatus,
-    ReportingLineCloseRequest,
-    ReportingLineCreate,
-    ReportingLineOut,
-    TeamCreate,
-    TeamOut,
+    SharedOfficeCreate,
+    SharedOfficeOut,
 )
 from app.services import organisation as org_service
 
 router = APIRouter(prefix="/org", tags=["organisation"])
 
+_COMPANY_READ_ACTIONS = ("org.configure", "employee.directory.view", "employee.view")
+_BRANCH_READ_ACTIONS = (
+    "org.configure",
+    "employee.directory.view",
+    "employee.view",
+    "branch.summary.view",
+)
+
 
 @router.post("/companies", response_model=CompanyOut, status_code=status.HTTP_201_CREATED)
 async def create_company_route(
     payload: CompanyCreate,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
     _pdp: PdpDecisionResult = Depends(
         require_pdp("org.configure", resource_type="COMPANY", domain="config")
     ),
 ) -> CompanyOut:
-    return await org_service.create_company(session, caller, payload)  # type: ignore[return-value]
+    company = await org_service.create_company(session, caller, payload, connectors=connectors)
+    response.headers["Location"] = f"/api/v1/org/companies/{company.company_id}"
+    return company  # type: ignore[return-value]
 
 
 @router.get("/companies", response_model=list[CompanyOut])
 async def list_companies_route(
+    all_companies: bool = False,
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
-            ("org.configure", "employee.directory.view", "employee.view"),
+            _COMPANY_READ_ACTIONS,
             resource_type="COMPANY",
             sensitivity_class="PUBLIC_DIRECTORY",
             domain="config",
         )
     ),
 ) -> list[CompanyOut]:
-    return await org_service.list_companies(session, limit=limit, offset=offset)  # type: ignore[return-value]
+    everyone = all_companies and org_service.can_set_up_any_company(caller)
+    return await org_service.list_companies(
+        session,
+        company_id=None if everyone else caller.company_id,
+        first_company_id=caller.company_id,
+        limit=limit,
+        offset=offset,
+    )  # type: ignore[return-value]
+
+
+@router.get("/companies/{company_id}", response_model=CompanyOut)
+async def get_company_route(
+    company_id: UUID,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            _COMPANY_READ_ACTIONS,
+            resource_type="COMPANY",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            domain="config",
+        )
+    ),
+) -> CompanyOut:
+    return await org_service.get_company(session, caller, company_id)  # type: ignore[return-value]
+
+
+@router.patch("/companies/{company_id}", response_model=CompanyOut)
+async def update_company_route(
+    company_id: UUID,
+    payload: CompanyUpdate,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_pdp("org.configure", resource_type="COMPANY", domain="config")
+    ),
+) -> CompanyOut:
+    return await org_service.update_company(session, caller, company_id, payload)  # type: ignore[return-value]
+
+
+@router.get("/companies/{company_id}/structure", response_model=CompanyStructureOut)
+async def get_company_structure_route(
+    company_id: UUID,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            (*_BRANCH_READ_ACTIONS, "org.performance.view"),
+            resource_type="COMPANY",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            aggregation_level="consolidated",
+            domain="config",
+            scope_from_caller=True,
+        )
+    ),
+) -> CompanyStructureOut:
+    return await org_service.get_company_structure(session, caller, company_id)
 
 
 @router.post("/branches", response_model=BranchOut, status_code=status.HTTP_201_CREATED)
 async def create_branch_route(
     payload: BranchCreate,
+    response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
     _pdp: PdpDecisionResult = Depends(
         require_pdp("org.configure", resource_type="BRANCH", domain="config")
     ),
 ) -> BranchOut:
-    return await org_service.create_branch(session, caller, payload)  # type: ignore[return-value]
+    branch = await org_service.create_branch(session, caller, payload, connectors=connectors)
+    response.headers["Location"] = f"/api/v1/org/branches/{branch.branch_id}"
+    return branch  # type: ignore[return-value]
 
 
 @router.post("/branches/{branch_id}/close", response_model=BranchOut)
@@ -96,228 +164,105 @@ async def close_branch_route(
 @router.get("/branches", response_model=list[BranchOut])
 async def list_branches_route(
     company_id: UUID | None = None,
+    branch_status: BranchStatus | None = None,
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
-            ("org.configure", "employee.directory.view", "employee.view", "branch.summary.view"),
+            _BRANCH_READ_ACTIONS,
             resource_type="BRANCH",
             sensitivity_class="PUBLIC_DIRECTORY",
             domain="config",
         )
     ),
 ) -> list[BranchOut]:
+    target_company_id = org_service.resolve_setup_company(caller, company_id)
+    allowed_branches = (
+        caller.assigned_branch_ids
+        if not org_service.is_company_wide_directory_viewer(caller) and "BRANCH_MANAGER" in caller.roles
+        else None
+    )
     return await org_service.list_branches(
-        session, company_id or caller.company_id, limit=limit, offset=offset
-    )  # type: ignore[return-value]
-
-
-@router.post("/departments", response_model=DepartmentOut, status_code=status.HTTP_201_CREATED)
-async def create_department_route(
-    payload: DepartmentCreate,
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_pdp("org.configure", resource_type="DEPARTMENT", domain="config")
-    ),
-) -> DepartmentOut:
-    return await org_service.create_department(session, caller, payload)  # type: ignore[return-value]
-
-
-@router.get("/departments", response_model=list[DepartmentOut])
-async def list_departments_route(
-    branch_id: UUID | None = None,
-    limit: int = Query(default=100, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(
-            ("org.configure", "employee.directory.view", "employee.view"),
-            resource_type="DEPARTMENT",
-            sensitivity_class="PUBLIC_DIRECTORY",
-            domain="config",
-        )
-    ),
-) -> list[DepartmentOut]:
-    return await org_service.list_departments(
-        session, branch_id, company_id=caller.company_id, limit=limit, offset=offset
-    )  # type: ignore[return-value]
-
-
-@router.post("/teams", response_model=TeamOut, status_code=status.HTTP_201_CREATED)
-async def create_team_route(
-    payload: TeamCreate,
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_pdp("org.configure", resource_type="TEAM", domain="config")
-    ),
-) -> TeamOut:
-    return await org_service.create_team(session, caller, payload)  # type: ignore[return-value]
-
-
-@router.get("/teams", response_model=list[TeamOut])
-async def list_teams_route(
-    department_id: UUID | None = None,
-    limit: int = Query(default=100, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(
-            ("org.configure", "employee.directory.view", "employee.view", "team.view"),
-            resource_type="TEAM",
-            sensitivity_class="PUBLIC_DIRECTORY",
-            domain="config",
-        )
-    ),
-) -> list[TeamOut]:
-    return await org_service.list_teams(
-        session, company_id=caller.company_id, department_id=department_id, limit=limit, offset=offset
-    )  # type: ignore[return-value]
-
-
-@router.post("/designations", response_model=DesignationOut, status_code=status.HTTP_201_CREATED)
-async def create_designation_route(
-    payload: DesignationCreate,
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_pdp("org.configure", resource_type="DESIGNATION", domain="config")
-    ),
-) -> DesignationOut:
-    return await org_service.create_designation(session, caller, payload)  # type: ignore[return-value]
-
-
-@router.get("/designations", response_model=list[DesignationOut])
-async def list_designations_route(
-    company_id: UUID | None = None,
-    limit: int = Query(default=100, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(
-            ("org.configure", "employee.directory.view", "employee.view"),
-            resource_type="DESIGNATION",
-            sensitivity_class="PUBLIC_DIRECTORY",
-            domain="config",
-        )
-    ),
-) -> list[DesignationOut]:
-    return await org_service.list_designations(
-        session, company_id or caller.company_id, limit=limit, offset=offset
-    )  # type: ignore[return-value]
-
-
-@router.post("/grades", response_model=GradeOut, status_code=status.HTTP_201_CREATED)
-async def create_grade_route(
-    payload: GradeCreate,
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_pdp("payroll.configure", resource_type="GRADE_BAND", sensitivity_class="RESTRICTED_PAYROLL")
-    ),
-) -> GradeOut:
-    grade = await org_service.create_grade(session, caller, payload)
-    return GradeOut(
-        grade_id=grade.grade_id,
-        company_id=grade.company_id,
-        grade_code=grade.grade_code,
-        band_min=grade.band_min,
-        band_max=grade.band_max,
-        currency_code=grade.currency_code,
-    )
-
-
-@router.get("/grades", response_model=list[GradeOut])
-async def list_grades_route(
-    company_id: UUID | None = None,
-    limit: int = Query(default=100, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(
-            ("org.configure", "employee.view", "payroll.view"),
-            resource_type="GRADE",
-            sensitivity_class="INTERNAL",
-            domain="config",
-        )
-    ),
-) -> list[GradeOut]:
-    return await org_service.list_grades(
-        session, caller, company_id or caller.company_id, limit=limit, offset=offset
-    )
-
-
-@router.post("/positions", response_model=PositionOut, status_code=status.HTTP_201_CREATED)
-async def create_position_route(
-    payload: PositionCreate,
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="POSITION", domain="config")
-    ),
-) -> PositionOut:
-    return await org_service.create_position(session, caller, payload)  # type: ignore[return-value]
-
-
-@router.get("/positions", response_model=list[PositionOut])
-async def list_positions_route(
-    branch_id: UUID | None = None,
-    department_id: UUID | None = None,
-    position_status: PositionStatus | None = None,
-    limit: int = Query(default=100, ge=1, le=200),
-    offset: int = Query(default=0, ge=0),
-    caller: CallerIdentity = Depends(get_caller_identity),
-    session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(
-            ("org.configure", "employee.directory.view", "employee.view", "recruitment.manage"),
-            resource_type="POSITION",
-            sensitivity_class="PUBLIC_DIRECTORY",
-            domain="config",
-        )
-    ),
-) -> list[PositionOut]:
-    return await org_service.list_positions(
         session,
-        company_id=caller.company_id,
-        branch_id=branch_id,
-        department_id=department_id,
-        position_status=position_status,
+        target_company_id,
+        branch_status=branch_status,
+        allowed_branch_ids=allowed_branches,
         limit=limit,
         offset=offset,
     )  # type: ignore[return-value]
 
 
-@router.post("/reporting-lines", response_model=ReportingLineOut, status_code=status.HTTP_201_CREATED)
-async def create_reporting_line_route(
-    payload: ReportingLineCreate,
+@router.get("/branches/{branch_id}", response_model=BranchOut)
+async def get_branch_route(
+    branch_id: UUID,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
-        require_pdp("employee.lifecycle.manage", resource_type="REPORTING_LINE")
+        require_any_pdp(
+            _BRANCH_READ_ACTIONS,
+            resource_type="BRANCH",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            domain="config",
+            scope_from_caller=True,
+        )
     ),
-) -> ReportingLineOut:
-    return await org_service.create_reporting_line(session, caller, payload)  # type: ignore[return-value]
+) -> BranchOut:
+    return await org_service.get_branch(session, caller, branch_id)  # type: ignore[return-value]
 
 
-@router.post("/reporting-lines/{reporting_line_id}/close", response_model=ReportingLineOut)
-async def close_reporting_line_route(
-    reporting_line_id: UUID,
-    payload: ReportingLineCloseRequest,
+@router.patch("/branches/{branch_id}", response_model=BranchOut)
+async def update_branch_route(
+    branch_id: UUID,
+    payload: BranchUpdate,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
     _pdp: PdpDecisionResult = Depends(
-        require_pdp("employee.lifecycle.manage", resource_type="REPORTING_LINE")
+        require_pdp("org.configure", resource_type="BRANCH", domain="config")
     ),
-) -> ReportingLineOut:
-    return await org_service.close_reporting_line(session, caller, reporting_line_id, payload)  # type: ignore[return-value]
+) -> BranchOut:
+    return await org_service.update_branch(
+        session, caller, branch_id, payload, connectors=connectors
+    )  # type: ignore[return-value]
+
+
+@router.get("/shared-offices", response_model=list[SharedOfficeOut])
+async def list_shared_offices_route(
+    company_id: UUID | None = None,
+    active_only: bool = True,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            _COMPANY_READ_ACTIONS,
+            resource_type="SHARED_OFFICE",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            domain="config",
+        )
+    ),
+) -> list[SharedOfficeOut]:
+    return await org_service.list_shared_offices_with_mapping(
+        session, caller, company_id=company_id, active_only=active_only, connectors=connectors
+    )
+
+
+@router.post("/shared-offices", response_model=SharedOfficeOut, status_code=status.HTTP_201_CREATED)
+async def request_shared_office_route(
+    payload: SharedOfficeCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
+    _pdp: PdpDecisionResult = Depends(
+        require_pdp("org.configure", resource_type="SHARED_OFFICE", domain="config")
+    ),
+) -> SharedOfficeOut:
+    return await org_service.request_shared_office(
+        session, caller, payload, idempotency_key=idempotency_key, connectors=connectors
+    )
 
 
 @router.get("/chart", response_model=OrgChartResponse)

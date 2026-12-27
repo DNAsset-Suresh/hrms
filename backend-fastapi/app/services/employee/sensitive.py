@@ -11,12 +11,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.crypto import decrypt_field, encrypt_field, mask_identifier, sha256_hash
-from app.core.errors import AppError, ConflictError, NotFoundError, ValidationAppError
+from app.core.errors import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationAppError,
+)
 from app.models.h2_employees import (
+    HrEmployeeAssignments,
     HrEmployeeBankAccounts,
     HrEmployeeDocuments,
+    HrEmployees,
     HrEmployeeStatutoryIds,
 )
+from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
 from app.pdp.rls import apply_caller_rls_context
 from app.schemas.employees import (
     STATUTORY_PATTERNS,
@@ -59,6 +68,7 @@ async def upsert_statutory_id(
     session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: StatutoryIdUpsert
 ) -> HrEmployeeStatutoryIds:
     """Create or update an encrypted statutory ID in caller company scope."""
+    await apply_caller_rls_context(session, caller)
     emp, _ = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id
     )
@@ -148,6 +158,32 @@ def _decrypt_statutory_value(encrypted_blob: bytes) -> str:
         ) from exc
 
 
+async def _assert_unmask_precheck(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    emp: HrEmployees,
+    assignment: HrEmployeeAssignments | None,
+    purpose: str,
+) -> None:
+    """Evaluate hr.statutory.unmask before statutory row lookup to avoid 404 existence oracle."""
+    res = ResourceContext(
+        resource_type="STATUTORY_ID",
+        company_id=emp.company_id,
+        sensitivity_class="CONFIDENTIAL",
+        branch_id=assignment.branch_id if assignment else None,
+        department_id=assignment.department_id if assignment else None,
+        team_id=assignment.team_id if assignment else None,
+        owner_employee_id=emp.employee_id,
+    )
+    verdict = evaluate_policy(caller, res, "hr.statutory.unmask", channel="API", purpose=purpose)
+    if verdict.decision != "ALLOW":
+        await record_policy_decision(
+            session, caller=caller, resource=res, action="hr.statutory.unmask", channel="API", purpose=purpose, result=verdict
+        )
+        await session.commit()
+        raise ForbiddenError(verdict.detail, code=verdict.reason_code)
+
+
 # @nist ac-6 "Require MFA + explicit purpose audit to unmask statutory ID"
 # @nist au-2 "Bind unmask output to recorded hr_policy_decisions decision_id"
 async def unmask_statutory_id(
@@ -166,6 +202,7 @@ async def unmask_statutory_id(
     emp, assignment = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id
     )
+    await _assert_unmask_precheck(session, caller, emp, assignment, purpose)
     row = (
         await session.execute(
             select(HrEmployeeStatutoryIds).where(
@@ -203,6 +240,7 @@ async def add_bank_account(
     session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: BankAccountCreate
 ) -> HrEmployeeBankAccounts:
     """Add a tokenised bank account in company scope, locking prior primary accounts."""
+    await apply_caller_rls_context(session, caller)
     await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id, for_update=True
     )
@@ -276,6 +314,7 @@ async def register_employee_document(
     session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: EmployeeDocumentCreate
 ) -> HrEmployeeDocuments:
     """Register employee document metadata and sensitivity class in caller company scope."""
+    await apply_caller_rls_context(session, caller)
     await load_employee_and_primary_assignment(session, employee_id, company_id=caller.company_id)
     doc = HrEmployeeDocuments(
         employee_id=employee_id,

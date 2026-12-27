@@ -86,11 +86,29 @@ export interface VisibleNavGroup {
 
 export type Theme = 'light' | 'dark';
 
+const STRICT_PERMISSION_ROUTES: Readonly<Record<string, readonly string[]>> = {
+  '/approvals': [
+    'leave.approve',
+    'attendance.exception.review',
+    'employee.lifecycle.manage',
+    'employee.change.approve',
+    'talent.requisition.approve',
+    'lifecycle.approve',
+  ],
+  '/compliance': ['payroll.configure', 'payroll.view', 'payroll.finalize'],
+};
+
 const ROUTE_PERMISSIONS_ANY: Readonly<Record<string, readonly string[]>> = {
-  '/settings': ['org.configure', 'user.administer'],
+  '/settings': ['org.configure', 'org.department.manage', 'org.designation.manage', 'user.administer'],
   '/governance': ['policy.test.run', 'role.mapping.manage', 'security.audit.view'],
   '/crms-access': ['user.administer', 'role.mapping.manage'],
   '/audit': ['policy.test.run', 'security.audit.view', 'org.performance.view', 'hr.dashboard.view'],
+};
+
+const ROUTE_DENIED_IF_CLASS: Readonly<Record<string, string>> = {
+  '/compliance': 'RESTRICTED_PAYROLL',
+  '/employees': 'CONFIDENTIAL',
+  '/employees/profiles': 'CONFIDENTIAL',
 };
 
 export function canViewNav(me: Me, path: string): boolean {
@@ -98,6 +116,14 @@ export function canViewNav(me: Me, path: string): boolean {
   const allowedRoles = navItem && navItem.length > 1 ? navItem[2] : undefined;
   if (allowedRoles && !allowedRoles.includes(me.user.role)) {
     return false;
+  }
+  const blockedClass = ROUTE_DENIED_IF_CLASS[path];
+  if (blockedClass && me.explicitDenies?.includes(blockedClass)) {
+    return false;
+  }
+  const strictPerms = STRICT_PERMISSION_ROUTES[path];
+  if (strictPerms) {
+    return strictPerms.some((perm) => me.user.permissions.includes(perm));
   }
   if (me.user.role !== 'hr' || me.user.isSuperAdmin || !me.user.modulePermissions) {
     return true;

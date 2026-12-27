@@ -9,6 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+CompanyStatus = Literal["PLANNED", "ACTIVE", "INACTIVE"]
 ReportingPattern = Literal["HEAD_OFFICE", "LARGE_BRANCH", "SMALL_BRANCH"]
 BranchStatus = Literal["PLANNED", "ACTIVE", "CLOSED"]
 RoleCategory = Literal[
@@ -28,11 +29,49 @@ MeetingType = Literal["BOARD", "COMMITTEE", "AGM", "EGM"]
 MeetingStatus = Literal["SCHEDULED", "HELD", "MINUTES_APPROVED"]
 
 
+class CompanyHeadOfficeCreate(BaseModel):
+    office_id: UUID
+    branch_code: str = Field(min_length=2, max_length=20)
+    branch_name: str = Field(min_length=2, max_length=160)
+    opened_on: date | None = None
+    holiday_calendar_id: UUID | None = None
+
+
 class CompanyCreate(BaseModel):
     organisation_id: UUID
     company_code: str = Field(min_length=2, max_length=20)
     legal_name: str = Field(min_length=2, max_length=200)
     payroll_currency: str = Field(default="INR", min_length=3, max_length=3)
+    head_office: CompanyHeadOfficeCreate | None = None
+
+    @model_validator(mode="after")
+    def validate_company_fields(self) -> CompanyCreate:
+        self.company_code = self.company_code.strip().upper()
+        self.legal_name = self.legal_name.strip()
+        self.payroll_currency = self.payroll_currency.strip().upper()
+        if len(self.company_code) < 2 or len(self.legal_name) < 2:
+            raise ValueError("company_code and legal_name must not be blank.")
+        if not self.payroll_currency.isalpha():
+            raise ValueError("payroll_currency must be a valid 3-letter currency code.")
+        return self
+
+
+class CompanyUpdate(BaseModel):
+    legal_name: str | None = Field(default=None, min_length=2, max_length=200)
+    payroll_currency: str | None = Field(default=None, min_length=3, max_length=3)
+    company_status: CompanyStatus | None = None
+
+    @model_validator(mode="after")
+    def validate_company_update(self) -> CompanyUpdate:
+        if self.legal_name is not None:
+            self.legal_name = self.legal_name.strip()
+            if len(self.legal_name) < 2:
+                raise ValueError("legal_name must not be blank.")
+        if self.payroll_currency is not None:
+            self.payroll_currency = self.payroll_currency.strip().upper()
+            if not self.payroll_currency.isalpha():
+                raise ValueError("payroll_currency must be a valid 3-letter currency code.")
+        return self
 
 
 class CompanyOut(BaseModel):
@@ -53,7 +92,39 @@ class BranchCreate(BaseModel):
     branch_name: str = Field(min_length=2, max_length=160)
     is_head_office: bool = False
     reporting_pattern: ReportingPattern = "SMALL_BRANCH"
+    holiday_calendar_id: UUID | None = None
     opened_on: date | None = None
+    branch_status: Literal["PLANNED", "ACTIVE"] = "ACTIVE"
+
+    @model_validator(mode="after")
+    def validate_branch_rules(self) -> BranchCreate:
+        self.branch_code = self.branch_code.strip().upper()
+        self.branch_name = self.branch_name.strip()
+        if len(self.branch_code) < 2 or len(self.branch_name) < 2:
+            raise ValueError("branch_code and branch_name must not be blank.")
+        if self.is_head_office:
+            if "reporting_pattern" in self.model_fields_set and self.reporting_pattern != "HEAD_OFFICE":
+                raise ValueError("Head Office branch must use HEAD_OFFICE reporting_pattern.")
+            self.reporting_pattern = "HEAD_OFFICE"
+        elif self.reporting_pattern == "HEAD_OFFICE":
+            raise ValueError("Non-Head Office branch cannot use HEAD_OFFICE reporting_pattern.")
+        return self
+
+
+class BranchUpdate(BaseModel):
+    branch_name: str | None = Field(default=None, min_length=2, max_length=160)
+    reporting_pattern: ReportingPattern | None = None
+    holiday_calendar_id: UUID | None = None
+    opened_on: date | None = None
+    branch_status: Literal["PLANNED", "ACTIVE"] | None = None
+
+    @model_validator(mode="after")
+    def validate_branch_update(self) -> BranchUpdate:
+        if self.branch_name is not None:
+            self.branch_name = self.branch_name.strip()
+            if len(self.branch_name) < 2:
+                raise ValueError("branch_name must not be blank.")
+        return self
 
 
 class BranchCloseRequest(BaseModel):
@@ -70,10 +141,37 @@ class BranchOut(BaseModel):
     branch_name: str
     is_head_office: bool
     reporting_pattern: str
+    holiday_calendar_id: UUID | None = None
     branch_manager_position_id: UUID | None
     opened_on: date | None
     closed_on: date | None
     branch_status: str
+
+
+class CompanyStructureOut(BaseModel):
+    company: CompanyOut
+    head_office: BranchOut | None
+    branches: list[BranchOut]
+    has_head_office: bool
+    total_branches: int
+
+
+class SharedOfficeCreate(BaseModel):
+    organisation_id: UUID
+    office_code: str = Field(min_length=2, max_length=30)
+    office_name: str = Field(min_length=2, max_length=160)
+    parent_office_id: UUID | None = None
+
+
+class SharedOfficeOut(BaseModel):
+    office_id: UUID
+    organisation_id: UUID
+    office_code: str
+    office_name: str
+    office_status: Literal["ACTIVE", "INACTIVE"]
+    parent_office_id: UUID | None = None
+    is_mapped_in_hrms: bool = False
+    mapped_branch_id: UUID | None = None
 
 
 class DepartmentCreate(BaseModel):
@@ -99,6 +197,17 @@ class DepartmentOut(BaseModel):
     valid_until: date | None
 
 
+class DepartmentUpdate(BaseModel):
+    """Send parent_department_id as null to move a department to the top level."""
+
+    department_name: str | None = Field(default=None, min_length=2, max_length=160)
+    parent_department_id: UUID | None = None
+
+
+class TeamUpdate(BaseModel):
+    team_name: str = Field(min_length=2, max_length=120)
+
+
 class TeamCreate(BaseModel):
     department_id: UUID
     team_name: str = Field(min_length=2, max_length=120)
@@ -121,6 +230,17 @@ class DesignationCreate(BaseModel):
     title: str = Field(min_length=2, max_length=120)
     title_ta: str | None = Field(default=None, max_length=120)
     role_category: RoleCategory
+    default_grade_id: UUID | None = None
+
+
+class DesignationUpdate(BaseModel):
+    """What may change on a job title. The code is fixed, so unknown fields are refused."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=2, max_length=120)
+    title_ta: str | None = Field(default=None, max_length=120)
+    role_category: RoleCategory | None = None
     default_grade_id: UUID | None = None
 
 

@@ -34,6 +34,7 @@ from app.services.files import save_generated_document
 from app.services.outbox import enqueue_outbox_event
 from app.services.reporting.projections import (
     DEFAULT_EXPORT_TTL_HOURS,
+    assert_dimensions_permitted_for_caller,
     assert_metric_allowed,
     filter_and_suppress_projections,
 )
@@ -196,6 +197,8 @@ async def refresh_reporting_projections(
     session: AsyncSession, caller: CallerIdentity, payload: ProjectionRefreshRequest
 ) -> ProjectionRefreshOut:
     """Materialise company & branch reporting slices across H1-H9 into hr_reporting_projection."""
+    if isinstance(session, AsyncSession):
+        await apply_rls_context(session, company_id=caller.company_id, branch_ids=["*"])
     period_date = payload.as_of_date or payload.to_date
     now = datetime.now(UTC)
 
@@ -340,6 +343,7 @@ async def create_export_job(
 ) -> HrExportJobs:
     """Queue and materialise a time-bounded export artifact, emitting ExportCompleted outbox event."""
     assert_metric_allowed(caller, payload.report_code)
+    assert_dimensions_permitted_for_caller(caller, list(payload.dimensions))
     if payload.is_unmasked:
         await _authorize_unmasked_export(session, caller, payload.purpose)
 
@@ -349,6 +353,7 @@ async def create_export_job(
         requested_by_user_id=caller.user_id,
         report_code=payload.report_code,
         filters_json={
+            "company_id": str(caller.company_id),
             "export_format": payload.export_format,
             "from_date": payload.from_date.isoformat(),
             "to_date": payload.to_date.isoformat(),
@@ -389,6 +394,8 @@ async def list_export_jobs(
     offset: int = 0,
 ) -> list[HrExportJobs]:
     """List export jobs visible to caller in company scope with bounded pagination."""
+    if isinstance(session, AsyncSession):
+        await apply_rls_context(session, company_id=caller.company_id, branch_ids=["*"])
     company_users = select(HrEmployees.user_id).where(
         HrEmployees.company_id == caller.company_id, HrEmployees.user_id.is_not(None)
     )
@@ -396,7 +403,7 @@ async def list_export_jobs(
         select(HrExportJobs)
         .where(
             or_(
-                HrExportJobs.requested_by_user_id == caller.user_id,
+                HrExportJobs.filters_json["company_id"].astext == str(caller.company_id),
                 HrExportJobs.requested_by_user_id.in_(company_users),
             )
         )
@@ -408,21 +415,29 @@ async def list_export_jobs(
 
 
 async def expire_stale_export_jobs(
-    session: AsyncSession, *, as_of: datetime | None = None
+    session: AsyncSession,
+    *,
+    as_of: datetime | None = None,
+    company_id: UUID | None = None,
 ) -> int:
     """Transition expired export jobs to EXPIRED status per HR-FR-052 retention policy."""
     now = as_of or datetime.now(UTC)
-    stale_jobs = (
-        await session.execute(
-            select(HrExportJobs)
-            .where(
-                HrExportJobs.job_status.in_(("QUEUED", "RUNNING", "DONE")),
-                HrExportJobs.expires_at.is_not(None),
-                HrExportJobs.expires_at <= now,
-            )
-            .with_for_update()
+    stmt = select(HrExportJobs).where(
+        HrExportJobs.job_status.in_(("QUEUED", "RUNNING", "DONE")),
+        HrExportJobs.expires_at.is_not(None),
+        HrExportJobs.expires_at <= now,
+    )
+    if company_id is not None:
+        company_users = select(HrEmployees.user_id).where(
+            HrEmployees.company_id == company_id, HrEmployees.user_id.is_not(None)
         )
-    ).scalars().all()
+        stmt = stmt.where(
+            or_(
+                HrExportJobs.filters_json["company_id"].astext == str(company_id),
+                HrExportJobs.requested_by_user_id.in_(company_users),
+            )
+        )
+    stale_jobs = (await session.execute(stmt.with_for_update())).scalars().all()
     for job in stale_jobs:
         job.job_status = "EXPIRED"
     await session.commit()

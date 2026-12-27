@@ -64,8 +64,52 @@ class NotificationMessage:
     correlation_id: str
 
 
+@dataclass(frozen=True)
+class SharedOfficeRecord:
+    """Authoritative shared office metadata owned by Shared Platform Core (Sales Module 1)."""
+
+    office_id: UUID
+    organisation_id: UUID
+    office_code: str
+    office_name: str
+    office_status: Literal["ACTIVE", "INACTIVE"]
+    parent_office_id: UUID | None = None
+
+
+@dataclass(frozen=True)
+class SharedOfficeRequest:
+    """Request payload sent to Shared Core to provision a new authoritative office."""
+
+    organisation_id: UUID
+    office_code: str
+    office_name: str
+    parent_office_id: UUID | None
+    correlation_id: str
+    idempotency_key: str
+
+
+@dataclass(frozen=True)
+class SharedRoleRecord:
+    """An access role in the shared platform's role catalogue."""
+
+    role_id: UUID
+    role_code: str
+
+
+class SharedOfficeStore(Protocol):
+    """Where the mock Shared Core adapter keeps its office records."""
+
+    async def get_office(self, office_id: UUID) -> SharedOfficeRecord | None: ...
+
+    async def list_offices(
+        self, *, organisation_id: UUID | None = None, active_only: bool = True
+    ) -> list[SharedOfficeRecord]: ...
+
+    async def request_office(self, req: SharedOfficeRequest) -> SharedOfficeRecord: ...
+
+
 class SharedCorePort(Protocol):
-    """Port for Shared Platform Core (Flows #24 and #26)."""
+    """Port for Shared Platform Core (Flows #24, #26, and shared office master)."""
 
     async def submit_access_request(self, req: AccessRequestSubmission) -> ConnectorReceipt: ...
 
@@ -76,6 +120,16 @@ class SharedCorePort(Protocol):
     async def write_audit_event(
         self, *, actor_user_id: UUID, action: str, resource_type: str, resource_id: str, correlation_id: str
     ) -> ConnectorReceipt: ...
+
+    async def get_office(self, office_id: UUID) -> SharedOfficeRecord | None: ...
+
+    async def list_offices(
+        self, *, organisation_id: UUID | None = None, active_only: bool = True
+    ) -> list[SharedOfficeRecord]: ...
+
+    async def request_office(self, req: SharedOfficeRequest) -> SharedOfficeRecord: ...
+
+    async def list_roles(self) -> list[SharedRoleRecord]: ...
 
 
 class CrmsPort(Protocol):

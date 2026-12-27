@@ -1,4 +1,4 @@
-import { download, get, post } from '../api';
+import { download, get, post, patch } from '../api';
 import { toQueryString } from './queryString';
 
 export type ReportingPattern = 'HEAD_OFFICE' | 'LARGE_BRANCH' | 'SMALL_BRANCH';
@@ -28,11 +28,20 @@ export interface CompanyOut {
   readonly company_status: string;
 }
 
+export interface CompanyHeadOfficeCreate {
+  readonly office_id: string;
+  readonly branch_code: string;
+  readonly branch_name: string;
+  readonly opened_on?: string | null;
+  readonly holiday_calendar_id?: string | null;
+}
+
 export interface CompanyCreate {
   readonly organisation_id: string;
   readonly company_code: string;
   readonly legal_name: string;
   readonly payroll_currency?: string;
+  readonly head_office?: CompanyHeadOfficeCreate | null;
 }
 
 export interface BranchOut {
@@ -43,6 +52,7 @@ export interface BranchOut {
   readonly branch_name: string;
   readonly is_head_office: boolean;
   readonly reporting_pattern: string;
+  readonly holiday_calendar_id?: string | null;
   readonly branch_manager_position_id: string | null;
   readonly opened_on: string | null;
   readonly closed_on: string | null;
@@ -56,7 +66,9 @@ export interface BranchCreate {
   readonly branch_name: string;
   readonly is_head_office?: boolean;
   readonly reporting_pattern?: ReportingPattern;
+  readonly holiday_calendar_id?: string | null;
   readonly opened_on?: string | null;
+  readonly branch_status?: 'PLANNED' | 'ACTIVE';
 }
 
 export interface DepartmentOut {
@@ -113,6 +125,18 @@ export interface DesignationCreate {
   readonly role_category: RoleCategory;
   readonly default_grade_id?: string | null;
 }
+
+export interface DesignationUpdate {
+  readonly title?: string;
+  readonly title_ta?: string | null;
+  readonly role_category?: RoleCategory;
+}
+
+export const updateDesignation = (id: string, payload: DesignationUpdate): Promise<DesignationOut> =>
+  patch<DesignationOut>(`/org/designations/${id}`, payload);
+
+export const closeDesignation = (id: string): Promise<DesignationOut> =>
+  post<DesignationOut>(`/org/designations/${id}/close`);
 
 export interface GradeOut {
   readonly grade_id: string;

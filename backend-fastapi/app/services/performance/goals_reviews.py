@@ -13,6 +13,8 @@ from app.core.errors import ConflictError, ForbiddenError, NotFoundError, Valida
 from app.models.h1_org import HrReportingLines
 from app.models.h2_employees import HrEmployees
 from app.models.h9_performance import HrGoals, HrKpis, HrReviews
+from app.pdp.catalogue import ROLE_POLICIES
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.performance import (
     GoalItemInput,
     GoalSetRequest,
@@ -74,14 +76,47 @@ async def _validate_goal_kpi_refs(
         raise NotFoundError("KPI")
 
 
+# @nist ac-3 "Enforce target employee ABAC and self-only goal boundaries"
+def _assert_goal_review_target_abac(
+    caller: CallerIdentity, target_employee_id: UUID, assignment: object | None
+) -> None:
+    if "HR_ADMIN" in caller.roles:
+        return
+    if caller.employee_id is not None and target_employee_id == caller.employee_id:
+        return
+    has_manage = any(
+        (pol := ROLE_POLICIES.get(r.upper())) is not None and "review.manage" in pol.permissions
+        for r in caller.roles
+    )
+    if not has_manage:
+        raise ForbiddenError(
+            "Employees without review management permissions can only manage their own goals.",
+            code="OUT_OF_SCOPE",
+        )
+    dept_id = getattr(assignment, "department_id", None)
+    branch_id = getattr(assignment, "branch_id", None)
+    dept_ok = dept_id is not None and dept_id in caller.department_subtree_ids
+    branch_ok = not caller.assigned_branch_ids or (
+        branch_id is not None and branch_id in caller.assigned_branch_ids
+    )
+    if not (dept_ok and branch_ok):
+        raise ForbiddenError(
+            "Target employee is outside caller's department or branch review scope.",
+            code="OUT_OF_SCOPE",
+        )
+
+
 async def set_employee_cycle_goals(
     session: AsyncSession, caller: CallerIdentity, payload: GoalSetRequest
 ) -> list[HrGoals]:
     """Replace goals for an employee review cycle ensuring total weight == 100.00%."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     validate_goal_weights(payload.goals)
-    await load_employee_and_primary_assignment(
+    _, assignment = await load_employee_and_primary_assignment(
         session, payload.employee_id, company_id=caller.company_id, for_update=True
     )
+    _assert_goal_review_target_abac(caller, payload.employee_id, assignment)
     await _validate_goal_kpi_refs(session, caller.company_id, payload.goals)
 
     cycle_code = payload.review_cycle_code.strip().upper()
@@ -144,9 +179,13 @@ async def initiate_review_cycle(
     session: AsyncSession, caller: CallerIdentity, payload: ReviewCycleInitRequest
 ) -> list[HrReviews]:
     """Create SELF, SOLID_MANAGER, DOTTED_MANAGER (if any), and HR review rows (HR-FR-038)."""
-    await load_employee_and_primary_assignment(
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
+    _, assignment = await load_employee_and_primary_assignment(
         session, payload.employee_id, company_id=caller.company_id, for_update=True
     )
+    if isinstance(session, AsyncSession):
+        _assert_goal_review_target_abac(caller, payload.employee_id, assignment)
     cycle_code = payload.review_cycle_code.strip().upper()
     existing = (
         await session.execute(
@@ -200,6 +239,8 @@ async def submit_review(
     payload: ReviewSubmitRequest,
 ) -> HrReviews:
     """Update rating/comments and submit or calibrate a review with participant checks."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     review = await _load_and_authorize_review(session, caller, review_id, payload.review_status)
     if payload.rating is not None:
         review.rating = payload.rating
@@ -236,6 +277,8 @@ async def list_visible_reviews(
     offset: int = 0,
 ) -> list[HrReviews]:
     """Return reviews visible strictly to the subject employee, assigned reviewers, and HR."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrReviews)
         .join(HrEmployees, HrEmployees.employee_id == HrReviews.employee_id)

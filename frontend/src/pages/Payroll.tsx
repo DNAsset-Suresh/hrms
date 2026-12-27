@@ -37,9 +37,9 @@ export function PayslipPage() {
 export function Payroll() {
   const me = useMe();
   const { t } = useI18n();
-  const canProcess =
-    me.user.role === 'hr' ||
-    me.user.permissions.some((p) => p === 'payroll.prepare' || p === 'payroll.finalize' || p === 'payroll.view');
+  const canProcess = me.user.permissions.some(
+    (p) => p === 'payroll.prepare' || p === 'payroll.finalize' || p === 'payroll.view',
+  );
 
   const [tab, setTab] = useState<PayrollTab>(me.employee ? 'payslips' : 'runs');
   const [selectedSlip, setSelectedSlip] = useState<PayslipOut | null>(null);

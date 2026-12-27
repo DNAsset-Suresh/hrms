@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
+from app.connectors.mock_roles import mock_role_id
 from app.connectors.registry import build_connector_bundle, get_connectors, get_mock_connector_state
 from app.core.auth import CallerIdentity, RoleMappingOverride, get_caller_identity
 from app.core.config import get_settings
@@ -341,7 +342,7 @@ async def test_pg19_r1_3_role_mappings_recertification_and_audit_logs() -> None:
             # 1. OVERALL_ADMIN cannot be granted RESTRICTED_*
             oa_bad = await client.post(
                 "/api/v1/governance/role-mappings",
-                json={"designation_id": str(desig_oa), "unit_type": "ANY", "shared_role_id": str(uuid4()), "scope_code": "CONFIG_ONLY", "allowed_classes": ["PUBLIC_DIRECTORY", "RESTRICTED_PAYROLL"]},
+                json={"designation_id": str(desig_oa), "unit_type": "ANY", "shared_role_id": str(mock_role_id("OVERALL_ADMIN")), "scope_code": "CONFIG_ONLY", "allowed_classes": ["PUBLIC_DIRECTORY", "RESTRICTED_PAYROLL"]},
                 headers=oa_a_hdrs,
             )
             assert oa_bad.status_code == 403 and oa_bad.json()["error"]["code"] == "RESTRICTED_CLASS"
@@ -349,7 +350,7 @@ async def test_pg19_r1_3_role_mappings_recertification_and_audit_logs() -> None:
             # 2. Create pending BRANCH_MANAGER mapping denying CONFIDENTIAL, enforce SoD on approval
             rm_create = await client.post(
                 "/api/v1/governance/role-mappings",
-                json={"designation_id": str(desig_bm), "unit_type": "BRANCH", "shared_role_id": str(uuid4()), "scope_code": "BRANCH", "allowed_classes": ["PUBLIC_DIRECTORY", "INTERNAL"], "denied_classes": ["CONFIDENTIAL", "RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"]},
+                json={"designation_id": str(desig_bm), "unit_type": "BRANCH", "shared_role_id": str(mock_role_id("BRANCH_MANAGER")), "scope_code": "BRANCH", "allowed_classes": ["PUBLIC_DIRECTORY", "INTERNAL"], "denied_classes": ["CONFIDENTIAL", "RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"]},
                 headers=oa_a_hdrs,
             )
             assert rm_create.status_code == 201 and rm_create.json()["is_approved"] is False
@@ -369,13 +370,15 @@ async def test_pg19_r1_3_role_mappings_recertification_and_audit_logs() -> None:
             assert sim_deny.status_code == 200 and sim_deny.json()["decision"] == "DENY"
             assert (await client.get(f"/api/v1/employees/{emp_target}", headers=bm_hdrs)).status_code == 403
 
-            # 4. Create & directly dual-approve v2 restoring CONFIDENTIAL, verify v1 superseded
+            # 4. Propose and approve v2 restoring CONFIDENTIAL, verify v1 superseded
             rm_v2 = await client.post(
                 "/api/v1/governance/role-mappings",
-                json={"designation_id": str(desig_bm), "unit_type": "BRANCH", "shared_role_id": str(uuid4()), "scope_code": "BRANCH", "allowed_classes": ["PUBLIC_DIRECTORY", "INTERNAL", "CONFIDENTIAL"], "denied_classes": ["RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"], "approved_by_user_id": str(admin_b)},
+                json={"designation_id": str(desig_bm), "unit_type": "BRANCH", "shared_role_id": str(mock_role_id("BRANCH_MANAGER")), "scope_code": "BRANCH", "allowed_classes": ["PUBLIC_DIRECTORY", "INTERNAL", "CONFIDENTIAL"], "denied_classes": ["RESTRICTED_PAYROLL", "RESTRICTED_MEDICAL"]},
                 headers=oa_a_hdrs,
             )
             assert rm_v2.status_code == 201 and rm_v2.json()["version_no"] == 2
+            v2_url = f"/api/v1/governance/role-mappings/{rm_v2.json()['role_mapping_id']}/approve"
+            assert (await client.post(v2_url, headers=oa_b_hdrs)).status_code == 200
             active_list = await client.get(f"/api/v1/governance/role-mappings?designation_id={desig_bm}&active_only=true", headers=cto_hdrs)
             assert active_list.status_code == 200 and [r["version_no"] for r in active_list.json()] == [2]
             assert (await client.get(f"/api/v1/employees/{emp_target}", headers=bm_hdrs)).status_code == 200

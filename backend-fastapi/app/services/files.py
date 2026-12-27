@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from fastapi import status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,13 +17,14 @@ from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity
 from app.core.crypto import TokenVerificationError, sign_scoped_token, verify_scoped_token
 from app.core.errors import (
+    AppError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
     UnauthorizedError,
     ValidationAppError,
 )
-from app.core.logging import get_correlation_id
+from app.core.logging import get_correlation_id, get_logger
 from app.models.h1_org import HrBoardDocuments, HrBoardMeetings
 from app.models.h2_employees import HrEmployeeDocuments, HrEmployees
 from app.models.h6_leave import HrLeaveDocuments, HrLeaveRequests
@@ -41,6 +44,29 @@ from app.services.employee.sensitive import read_employee_document
 from app.services.time.leave_ledger import read_leave_document
 
 _FILE_URL_TTL_SECONDS = 300
+logger = get_logger(__name__)
+
+_ACTIVE_HTML_PREFIXES = (b"<script", b"<!doctype html", b"<html", b"<svg")
+
+
+def _validate_blob_signature(mime_type: str, body: bytes) -> None:
+    """Verify binary magic header or non-active UTF-8 CSV content (@nist si-10)."""
+    if mime_type == "application/pdf" and not body.startswith(b"%PDF-"):
+        raise ValidationAppError("Uploaded content does not match PDF file signature.")
+    if mime_type == "image/png" and not body.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValidationAppError("Uploaded content does not match PNG file signature.")
+    if mime_type == "image/jpeg" and not body.startswith(b"\xff\xd8\xff"):
+        raise ValidationAppError("Uploaded content does not match JPEG file signature.")
+    if mime_type == "text/csv":
+        if b"\x00" in body:
+            raise ValidationAppError("CSV upload cannot contain binary NUL bytes.")
+        try:
+            body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValidationAppError("CSV upload must be valid UTF-8 text.") from exc
+        lead = body.lstrip().lower()
+        if any(lead.startswith(sig) for sig in _ACTIVE_HTML_PREFIXES):
+            raise ValidationAppError("CSV upload cannot contain active HTML/script headers.")
 
 
 @dataclass(frozen=True)
@@ -140,8 +166,10 @@ def store_uploaded_blob(
     declared_size = int(meta.get("declared_size", MAX_FILE_BYTES))
     if len(body) > declared_size:
         raise ValidationAppError("Uploaded content exceeds declared file size.")
-    if content_type and content_type.split(";", 1)[0].strip().lower() != meta["content_type"]:
+    normalized_ct = content_type.split(";", 1)[0].strip().lower() if content_type else ""
+    if normalized_ct != meta["content_type"]:
         raise ValidationAppError("Uploaded Content-Type does not match declared file type.")
+    _validate_blob_signature(str(meta["content_type"]), body)
 
     storage.write_blob(file_id, body)
     meta["sha256"] = hashlib.sha256(body).hexdigest()
@@ -160,13 +188,16 @@ async def complete_upload_session(caller: CallerIdentity, file_id: UUID) -> File
 
     meta["status"] = "VERIFIED"
     storage.write_meta(file_id, meta)
-    await get_connectors().shared_core.write_audit_event(
-        actor_user_id=caller.user_id,
-        action="file.upload.complete",
-        resource_type="SHARED_DOCUMENT",
-        resource_id=str(file_id),
-        correlation_id=get_correlation_id(),
-    )
+    try:
+        await get_connectors().shared_core.write_audit_event(
+            actor_user_id=caller.user_id,
+            action="file.upload.complete",
+            resource_type="SHARED_DOCUMENT",
+            resource_id=str(file_id),
+            correlation_id=get_correlation_id(),
+        )
+    except Exception:
+        logger.warning("SharedCore file completion audit failed for %s.", file_id, exc_info=True)
     return FileCompleteOut(fileId=file_id, status="VERIFIED", sha256=str(meta["sha256"]))
 
 
@@ -241,7 +272,8 @@ async def _check_export_job_document(
     ).scalar_one_or_none()
     if job is None:
         return False
-    if meta.get("company_id") != str(caller.company_id):
+    filter_cid = job.filters_json.get("company_id") if isinstance(job.filters_json, dict) else None
+    if (filter_cid is not None and str(filter_cid) != str(caller.company_id)) or meta.get("company_id") != str(caller.company_id):
         raise ForbiddenError("Cross-company document access is denied.")
     if job.job_status == "EXPIRED":
         raise ForbiddenError("Export job artifact has expired.")
@@ -322,9 +354,12 @@ async def authorize_and_issue_download_url(
         raise NotFoundError("Verified file")
 
     await _authorize_linked_document(session, caller, file_id, meta, purpose)
-    await get_connectors().shared_core.create_document_grant(
-        file_id, caller.user_id, purpose=purpose or "authorized-download"
-    )
+    try:
+        await get_connectors().shared_core.create_document_grant(
+            file_id, caller.user_id, purpose=purpose or "authorized-download"
+        )
+    except Exception:
+        logger.warning("SharedCore document grant dispatch failed for %s.", file_id, exc_info=True)
     token = sign_scoped_token(
         {"file_id": str(file_id), "user_id": str(caller.user_id)},
         scope="file-download",
@@ -351,8 +386,17 @@ def read_verified_blob(file_id: UUID, token: str) -> VerifiedFileContent:
     meta = storage.read_meta(file_id)
     if meta.get("status") != "VERIFIED" or not storage.blob_exists(file_id):
         raise NotFoundError("Verified file")
+    data = storage.read_blob(file_id)
+    expected_sha = str(meta.get("sha256") or "")
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if expected_sha and not hmac.compare_digest(actual_sha, expected_sha):
+        raise AppError(
+            "Stored file failed cryptographic integrity verification.",
+            code="CORRUPT_FILE_BLOB",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
     return VerifiedFileContent(
-        data=storage.read_blob(file_id),
+        data=data,
         content_type=str(meta["content_type"]),
         filename=str(meta["filename"]),
     )

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID, uuid4
 
+from app.connectors.mock_roles import mock_roles
 from app.connectors.protocols import (
     AccessRequestSubmission,
     BusMessageHandle,
@@ -13,6 +14,10 @@ from app.connectors.protocols import (
     ExpenseEmbedSession,
     NotificationMessage,
     PersonaDeltaPayload,
+    SharedOfficeRecord,
+    SharedOfficeRequest,
+    SharedOfficeStore,
+    SharedRoleRecord,
 )
 from app.connectors.service_bus import build_cloudevent_envelope
 from app.services.outbox import sanitize_event_payload
@@ -31,13 +36,15 @@ class MockConnectorState:
     published_events: list[dict[str, Any]] = field(default_factory=list)
     inbound_queue: list[dict[str, Any]] = field(default_factory=list)
     dead_lettered_events: list[dict[str, Any]] = field(default_factory=list)
+    shared_offices: dict[UUID, SharedOfficeRecord] = field(default_factory=dict)
 
 
 class MockSharedCoreAdapter:
-    """Offline stub for Shared Platform Core (Flows #24 and #26)."""
+    """Offline stub for Shared Platform Core (Flows #24, #26, and office master)."""
 
-    def __init__(self, state: MockConnectorState) -> None:
+    def __init__(self, state: MockConnectorState, office_store: SharedOfficeStore | None = None) -> None:
         self._state = state
+        self._office_store = office_store
 
     async def submit_access_request(self, req: AccessRequestSubmission) -> ConnectorReceipt:
         self._state.access_requests.append(req)
@@ -80,6 +87,48 @@ class MockSharedCoreAdapter:
             reference_id=audit_id,
             detail="Recorded in mock shared audit log.",
         )
+
+    async def list_roles(self) -> list[SharedRoleRecord]:
+        return mock_roles()
+
+    async def get_office(self, office_id: UUID) -> SharedOfficeRecord | None:
+        """Return the office on record, or None: an unknown office is never made up."""
+        if self._office_store is not None:
+            return await self._office_store.get_office(office_id)
+        return self._state.shared_offices.get(office_id)
+
+    async def list_offices(
+        self, *, organisation_id: UUID | None = None, active_only: bool = True
+    ) -> list[SharedOfficeRecord]:
+        if self._office_store is not None:
+            return await self._office_store.list_offices(
+                organisation_id=organisation_id, active_only=active_only
+            )
+        records = [
+            r
+            for r in self._state.shared_offices.values()
+            if (organisation_id is None or r.organisation_id == organisation_id)
+            and (not active_only or r.office_status == "ACTIVE")
+        ]
+        return sorted(records, key=lambda r: (r.office_code, str(r.office_id)))
+
+    async def request_office(self, req: SharedOfficeRequest) -> SharedOfficeRecord:
+        if self._office_store is not None:
+            return await self._office_store.request_office(req)
+        code = req.office_code.strip().upper()
+        for existing in self._state.shared_offices.values():
+            if existing.office_code == code and existing.organisation_id == req.organisation_id:
+                return existing
+        created = SharedOfficeRecord(
+            office_id=uuid4(),
+            organisation_id=req.organisation_id,
+            office_code=code,
+            office_name=req.office_name.strip(),
+            office_status="ACTIVE",
+            parent_office_id=req.parent_office_id,
+        )
+        self._state.shared_offices[created.office_id] = created
+        return created
 
 
 class MockCrmsAdapter:

@@ -12,8 +12,8 @@ from app.core.auth import DEFAULT_DEV_COMPANY_ID, CallerIdentity
 from app.core.config import get_settings
 from app.core.crypto import sign_scoped_token
 from app.core.errors import ForbiddenError
-from app.core.identity_hydration import hydrate_caller_from_db
-from app.models.h1_org import HrDepartments, HrDesignations, HrReportingLines
+from app.core.identity_hydration import hydrate_caller_from_db, load_approved_role_mappings
+from app.models.h1_org import HrBranches, HrDepartments, HrDesignations, HrReportingLines
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.pdp.catalogue import ROLE_POLICIES
 from app.pdp.rls import apply_caller_rls_context
@@ -145,8 +145,9 @@ async def _fetch_active_dev_personas(
             select(
                 HrEmployees,
                 HrEmployeeAssignments.branch_id,
-                HrDesignations.designation_code,
+                HrDesignations.designation_id,
                 HrDesignations.title,
+                HrBranches.is_head_office,
             )
             .join(
                 HrEmployeeAssignments,
@@ -155,6 +156,7 @@ async def _fetch_active_dev_personas(
                 & (HrEmployeeAssignments.valid_until.is_(None)),
             )
             .join(HrDesignations, HrDesignations.designation_id == HrEmployeeAssignments.designation_id)
+            .join(HrBranches, HrBranches.branch_id == HrEmployeeAssignments.branch_id)
             .where(
                 HrEmployees.company_id == company_id,
                 HrEmployees.employee_status == "ACTIVE",
@@ -165,20 +167,35 @@ async def _fetch_active_dev_personas(
             .offset(offset)
         )
     ).all()
-    return [
-        DevPersonaOption(
-            user_id=emp.user_id,
-            company_id=emp.company_id,
-            employee_id=emp.employee_id,
-            employee_number=emp.employee_number,
-            display_name=f"{emp.first_name} {emp.last_name or ''}".strip(),
-            designation_title=desig_title,
-            roles=[desig_code],
-            assigned_branch_ids=[branch_id],
+    personas: list[DevPersonaOption] = []
+    for emp, branch_id, desig_id, desig_title, is_head_office in rows:
+        assert emp.user_id is not None  # the query filters on it
+        personas.append(
+            DevPersonaOption(
+                user_id=emp.user_id,
+                company_id=emp.company_id,
+                employee_id=emp.employee_id,
+                employee_number=emp.employee_number,
+                display_name=f"{emp.first_name} {emp.last_name or ''}".strip(),
+                designation_title=desig_title,
+                roles=await _dev_persona_roles(session, company_id, desig_id, is_head_office),
+                assigned_branch_ids=[branch_id],
+            )
         )
-        for emp, branch_id, desig_code, desig_title in rows
-        if emp.user_id is not None
-    ]
+    return personas
+
+
+async def _dev_persona_roles(
+    session: AsyncSession, company_id: UUID, designation_id: UUID, is_head_office: bool
+) -> list[str]:
+    """Take the test sign-in's role from an approved mapping, never from the job title."""
+    overrides, _ = await load_approved_role_mappings(
+        session,
+        company_id=company_id,
+        designation_id=designation_id,
+        unit_types=("HEAD_OFFICE" if is_head_office else "BRANCH", "ANY"),
+    )
+    return [o.role_code for o in overrides] or ["EMPLOYEE"]
 
 
 async def list_dev_personas(

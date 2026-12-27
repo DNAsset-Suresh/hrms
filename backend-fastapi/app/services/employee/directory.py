@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import CallerIdentity
 from app.core.crypto import encrypt_field
 from app.core.errors import ForbiddenError, NotFoundError, ValidationAppError
-from app.models.h1_org import HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.pdp.catalogue import ROLE_POLICIES, SensitivityClass
 from app.pdp.engine import (
@@ -23,7 +22,9 @@ from app.pdp.engine import (
 from app.pdp.rls import apply_caller_rls_context
 from app.schemas.employees import AssignmentCreate, EmployeeCreate, EmployeeOptionOut, EmployeeOut
 from app.services.employee.validators import assert_unique_employee_identity, escape_like_pattern
-from app.services.organisation.entities import load_branch_in_company
+from app.services.organisation.departments import assert_unit_accepts_people
+from app.services.organisation.designations import assert_designation_assignable
+from app.services.organisation.shared_offices import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
 
@@ -148,19 +149,19 @@ def _build_employee_model(
 
 
 async def _assert_assignment_refs_in_company(
-    session: AsyncSession, company_id: UUID, branch_id: UUID, designation_id: UUID
+    session: AsyncSession,
+    company_id: UUID,
+    payload: EmployeeCreate | AssignmentCreate,
+    *,
+    employee_id: UUID | None = None,
 ) -> None:
-    await load_branch_in_company(session, branch_id, company_id)
-    designation = (
-        await session.execute(
-            select(HrDesignations.designation_id).where(
-                HrDesignations.designation_id == designation_id,
-                HrDesignations.company_id == company_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if designation is None:
-        raise NotFoundError("Designation")
+    await load_branch_in_company(session, payload.branch_id, company_id, require_active=True)
+    await assert_unit_accepts_people(
+        session, branch_id=payload.branch_id, department_id=payload.department_id, team_id=payload.team_id
+    )
+    await assert_designation_assignable(
+        session, company_id, payload.designation_id, held_by_employee_id=employee_id
+    )
 
 
 # @nist sc-13 "Encrypt date of birth at rest before persistence"
@@ -172,9 +173,7 @@ async def create_employee(
         raise ForbiddenError("Cannot create an employee in another company.")
 
     normalized_emp_no = payload.employee_number.strip().upper()
-    await _assert_assignment_refs_in_company(
-        session, payload.company_id, payload.branch_id, payload.designation_id
-    )
+    await _assert_assignment_refs_in_company(session, payload.company_id, payload)
     await assert_unique_employee_identity(
         session,
         company_id=payload.company_id,
@@ -245,9 +244,7 @@ async def create_assignment(
     emp, current_primary = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id, for_update=True
     )
-    await _assert_assignment_refs_in_company(
-        session, caller.company_id, payload.branch_id, payload.designation_id
-    )
+    await _assert_assignment_refs_in_company(session, caller.company_id, payload, employee_id=employee_id)
     if payload.is_primary and current_primary is not None:
         if payload.valid_from < current_primary.valid_from:
             raise ValidationAppError("New primary assignment valid_from cannot precede current assignment.")

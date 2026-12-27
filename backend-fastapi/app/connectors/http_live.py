@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -14,8 +14,12 @@ from app.connectors.protocols import (
     ExpenseEmbedSession,
     NotificationMessage,
     PersonaDeltaPayload,
+    SharedOfficeRecord,
+    SharedOfficeRequest,
+    SharedRoleRecord,
 )
 from app.core.errors import AppError
+from app.core.logging import get_correlation_id
 from app.services.outbox import sanitize_event_payload
 
 
@@ -30,18 +34,21 @@ class UpstreamUnavailableError(AppError):
         )
 
 
-async def _post_json(
+async def _request_json(
     *,
+    method: Literal["GET", "POST"],
     system_name: str,
     base_url: str,
     path: str,
-    body: dict[str, Any],
     correlation_id: str,
     timeout_seconds: float,
+    body: dict[str, Any] | None = None,
+    params: dict[str, str] | None = None,
     idempotency_key: str | None = None,
+    allow_404: bool = False,
     transport: httpx.AsyncBaseTransport | None = None,
-) -> dict[str, Any]:
-    """Send a standardized JSON POST to a peer APIM endpoint with correlation & error mapping."""
+) -> dict[str, Any] | list[Any] | None:
+    """Send a standardized HTTP JSON request to a peer APIM endpoint with safe error mapping."""
     cleaned_base = base_url.strip().rstrip("/")
     if not cleaned_base:
         raise UpstreamUnavailableError(system_name, "Base URL is not configured for INTEGRATION_MODE=live.")
@@ -57,13 +64,57 @@ async def _post_json(
         async with httpx.AsyncClient(
             base_url=cleaned_base, timeout=timeout_seconds, transport=transport
         ) as client:
-            resp = await client.post(path, json=body, headers=headers)
+            resp = await client.request(method, path, json=body, params=params, headers=headers)
+        if allow_404 and resp.status_code == status.HTTP_404_NOT_FOUND:
+            return None
         if resp.status_code >= 400:
             raise UpstreamUnavailableError(system_name, f"HTTP {resp.status_code} from {path}.")
-        data = resp.json() if resp.content else {}
-        return data if isinstance(data, dict) else {"raw": data}
+        if not resp.content:
+            return {}
+        data = resp.json()
+        return data if isinstance(data, (dict, list)) else {"raw": data}
     except httpx.HTTPError as exc:
         raise UpstreamUnavailableError(system_name, type(exc).__name__) from exc
+
+
+async def _post_json(
+    *,
+    system_name: str,
+    base_url: str,
+    path: str,
+    body: dict[str, Any],
+    correlation_id: str,
+    timeout_seconds: float,
+    idempotency_key: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Send a standardized JSON POST to a peer APIM endpoint."""
+    res = await _request_json(
+        method="POST",
+        system_name=system_name,
+        base_url=base_url,
+        path=path,
+        body=body,
+        correlation_id=correlation_id,
+        timeout_seconds=timeout_seconds,
+        idempotency_key=idempotency_key,
+        transport=transport,
+    )
+    return res if isinstance(res, dict) else {"raw": res}
+
+
+def _parse_shared_office(raw: dict[str, Any]) -> SharedOfficeRecord:
+    raw_status = str(raw.get("office_status") or raw.get("status") or "ACTIVE").upper()
+    office_status: Literal["ACTIVE", "INACTIVE"] = "ACTIVE" if raw_status == "ACTIVE" else "INACTIVE"
+    parent_raw = raw.get("parent_office_id")
+    return SharedOfficeRecord(
+        office_id=UUID(str(raw["office_id"])),
+        organisation_id=UUID(str(raw.get("organisation_id") or UUID(int=0))),
+        office_code=str(raw.get("office_code") or ""),
+        office_name=str(raw.get("office_name") or raw.get("name") or ""),
+        office_status=office_status,
+        parent_office_id=UUID(str(parent_raw)) if parent_raw else None,
+    )
 
 
 class HttpSharedCoreAdapter:
@@ -137,6 +188,74 @@ class HttpSharedCoreAdapter:
             target_system="shared_core",
             reference_id=str(data.get("audit_id") or correlation_id),
         )
+
+    async def list_roles(self) -> list[SharedRoleRecord]:
+        raw = await _request_json(
+            method="GET",
+            system_name="shared_core",
+            base_url=self._base_url,
+            path="/api/v1/roles",
+            correlation_id=get_correlation_id(),
+            timeout_seconds=self._timeout,
+            transport=self._transport,
+        )
+        items = raw.get("items", []) if isinstance(raw, dict) else raw
+        return [
+            SharedRoleRecord(role_id=UUID(str(r["role_id"])), role_code=str(r["role_code"]).upper())
+            for r in items or []
+        ]
+
+    async def get_office(self, office_id: UUID) -> SharedOfficeRecord | None:
+        raw = await _request_json(
+            method="GET",
+            system_name="shared_core",
+            base_url=self._base_url,
+            path=f"/api/v1/offices/{office_id}",
+            correlation_id=get_correlation_id(),
+            timeout_seconds=self._timeout,
+            allow_404=True,
+            transport=self._transport,
+        )
+        if not isinstance(raw, dict):
+            return None
+        return _parse_shared_office(raw)
+
+    async def list_offices(
+        self, *, organisation_id: UUID | None = None, active_only: bool = True
+    ) -> list[SharedOfficeRecord]:
+        params: dict[str, str] = {"active_only": str(active_only).lower()}
+        if organisation_id is not None:
+            params["organisation_id"] = str(organisation_id)
+        raw = await _request_json(
+            method="GET",
+            system_name="shared_core",
+            base_url=self._base_url,
+            path="/api/v1/offices",
+            params=params,
+            correlation_id=get_correlation_id(),
+            timeout_seconds=self._timeout,
+            transport=self._transport,
+        )
+        items = raw.get("items", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        return [_parse_shared_office(item) for item in items if isinstance(item, dict)]
+
+    async def request_office(self, req: SharedOfficeRequest) -> SharedOfficeRecord:
+        data = await _post_json(
+            system_name="shared_core",
+            base_url=self._base_url,
+            path="/api/v1/offices",
+            body={
+                "organisation_id": str(req.organisation_id),
+                "office_code": req.office_code,
+                "office_name": req.office_name,
+                "parent_office_id": str(req.parent_office_id) if req.parent_office_id else None,
+            },
+            correlation_id=req.correlation_id,
+            timeout_seconds=self._timeout,
+            idempotency_key=req.idempotency_key,
+            transport=self._transport,
+        )
+        return _parse_shared_office(data)
 
 
 class HttpCrmsAdapter:

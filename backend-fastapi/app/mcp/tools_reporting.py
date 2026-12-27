@@ -30,7 +30,7 @@ async def reporting_get_workforce_metrics(
     resource = ResourceContext(
         resource_type="PAYROLL_REPORT" if is_payroll_metric else "REPORTING_PROJECTION",
         company_id=caller.company_id,
-        sensitivity_class="RESTRICTED_PAYROLL" if is_payroll_metric else "INTERNAL",
+        sensitivity_class="RESTRICTED_PAYROLL" if is_payroll_metric else "PUBLIC_DIRECTORY",
         aggregation_level="consolidated",
     )
 
@@ -64,7 +64,7 @@ async def reporting_get_executive_summary(from_date: str, to_date: str) -> dict[
     resource = ResourceContext(
         resource_type="REPORTING_PROJECTION",
         company_id=caller.company_id,
-        sensitivity_class="INTERNAL",
+        sensitivity_class="PUBLIC_DIRECTORY",
         aggregation_level="consolidated",
     )
 

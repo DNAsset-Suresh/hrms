@@ -8,15 +8,19 @@ from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import ValidationAppError
 from app.core.logging import get_logger
 from app.db.session import apply_rls_context
-from app.models.h2_employees import HrEmployees
+from app.models.h1_org import HrBranches, HrDesignations
+from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h4_lifecycle import HrAccessProvisioningRequests, HrLifecycleEvents
 from app.models.h12_district import HrAccessGrants
 from app.models.outbox import HrInboxEvent
+from app.services.notifications import create_user_notification
+from app.services.organisation.shared_offices import enqueue_branch_event
 from app.services.outbox import enqueue_outbox_event
 
 InboundStatus = Literal["PROCESSED", "DUPLICATE", "IGNORED"]
@@ -54,7 +58,7 @@ async def _revoke_grants_and_emit(session: AsyncSession, emp: HrEmployees, now: 
     ).scalars().all()
     for grant in active_grants:
         grant.revoked_at = now
-    assert emp.separation_date is not None
+    sep_date = emp.separation_date or now.date()
     enqueue_outbox_event(
         session,
         aggregate_type="EMPLOYEE",
@@ -63,7 +67,7 @@ async def _revoke_grants_and_emit(session: AsyncSession, emp: HrEmployees, now: 
         payload={
             "employee_id": emp.employee_id,
             "user_id": emp.user_id,
-            "separation_date": emp.separation_date.isoformat(),
+            "separation_date": sep_date.isoformat(),
             "revoked_grants": len(active_grants),
             "trigger": "UserDisabled",
         },
@@ -134,6 +138,79 @@ async def _handle_access_request_decided(session: AsyncSession, payload: dict[st
     return "PROCESSED", f"Updated provisioning request {req.provisioning_request_id} -> {decision}"
 
 
+async def _notify_office_deactivation(session: AsyncSession, branch: HrBranches) -> int:
+    admin_users = (
+        await session.execute(
+            select(HrEmployees.user_id)
+            .join(
+                HrEmployeeAssignments,
+                (HrEmployeeAssignments.employee_id == HrEmployees.employee_id)
+                & (HrEmployeeAssignments.valid_until.is_(None)),
+            )
+            .join(HrDesignations, HrDesignations.designation_id == HrEmployeeAssignments.designation_id)
+            .where(
+                HrEmployees.company_id == branch.company_id,
+                HrEmployees.employee_status != "SEPARATED",
+                HrEmployees.user_id.is_not(None),
+                HrDesignations.designation_code.in_(("OVERALL_ADMIN", "HR_ADMIN")),
+            )
+        )
+    ).scalars().all()
+    sent = 0
+    for uid in dict.fromkeys(u for u in admin_users if u is not None):
+        created = await create_user_notification(
+            session,
+            company_id=branch.company_id,
+            recipient_user_id=uid,
+            notif_type="org_alert",
+            title=f"Shared office deactivated for {branch.branch_code}",
+            message=f"Branch {branch.branch_name} ({branch.branch_code}) moved to PLANNED because shared office {branch.office_id} was deactivated.",
+            related_entity="BRANCH",
+            related_id=str(branch.branch_id),
+            action_url="/settings",
+            deduplicate_unread=True,
+        )
+        if created is not None:
+            sent += 1
+    return sent
+
+
+async def _handle_office_deactivated(session: AsyncSession, payload: dict[str, Any]) -> tuple[InboundStatus, str]:
+    office_id = _parse_optional_uuid(payload.get("office_id"))
+    if office_id is None:
+        return "IGNORED", "Missing valid office_id in OfficeDeactivated payload"
+    branch = (
+        await session.execute(select(HrBranches).where(HrBranches.office_id == office_id).with_for_update())
+    ).scalar_one_or_none()
+    if branch is None:
+        return "IGNORED", "No HRMS branch mapped to deactivated office"
+    if branch.branch_status == "CLOSED":
+        return "IGNORED", f"Branch {branch.branch_id} is already CLOSED"
+
+    branch.branch_status = "PLANNED"
+    await session.flush()
+    enqueue_branch_event(session, branch, event_type="BranchChanged")
+    await apply_rls_context(session, company_id=branch.company_id, branch_ids=["*"], bypass_rls=False)
+    notified = await _notify_office_deactivation(session, branch)
+    return "PROCESSED", f"Branch {branch.branch_id} moved to PLANNED; notified {notified} admin(s)"
+
+
+async def _handle_office_updated(session: AsyncSession, payload: dict[str, Any]) -> tuple[InboundStatus, str]:
+    status_val = str(payload.get("office_status") or payload.get("status") or "").upper()
+    if status_val == "INACTIVE":
+        return await _handle_office_deactivated(session, payload)
+    office_id = _parse_optional_uuid(payload.get("office_id"))
+    if office_id is None:
+        return "IGNORED", "Missing valid office_id in OfficeUpdated payload"
+    branch = (
+        await session.execute(select(HrBranches).where(HrBranches.office_id == office_id).with_for_update())
+    ).scalar_one_or_none()
+    if branch is None:
+        return "IGNORED", "No HRMS branch mapped to updated office"
+    enqueue_branch_event(session, branch, event_type="BranchChanged")
+    return "PROCESSED", f"Synchronized BranchChanged for branch {branch.branch_id}"
+
+
 async def _dispatch_inbound_event(
     session: AsyncSession, event_type: str, message_id: str, payload: dict[str, Any], now: datetime
 ) -> tuple[InboundStatus, str]:
@@ -141,6 +218,10 @@ async def _dispatch_inbound_event(
         return await _handle_user_disabled(session, payload, now)
     if event_type == "AccessRequestDecided":
         return await _handle_access_request_decided(session, payload, now)
+    if event_type == "OfficeDeactivated":
+        return await _handle_office_deactivated(session, payload)
+    if event_type == "OfficeUpdated":
+        return await _handle_office_updated(session, payload)
     if event_type in ("ConsentGranted", "ConsentWithdrawn", "ExpenseApproved"):
         return "PROCESSED", f"Recorded {event_type} event in hr_inbox_events"
     logger.warning("Stored unrecognized inbound event_type '%s' (message_id=%s).", event_type, message_id)
@@ -167,15 +248,25 @@ async def process_inbound_event(
         return InboundProcessResult(message_id=message_id, event_type=event_type, status="DUPLICATE", detail="Already processed")
 
     now = datetime.now(UTC)
-    session.add(
-        HrInboxEvent(
+    try:
+        async with session.begin_nested():
+            session.add(
+                HrInboxEvent(
+                    message_id=message_id,
+                    source_system=source_system,
+                    event_type=event_type,
+                    correlation_id=correlation_id,
+                    payload=payload,
+                )
+            )
+            await session.flush()
+    except IntegrityError:
+        return InboundProcessResult(
             message_id=message_id,
-            source_system=source_system,
             event_type=event_type,
-            correlation_id=correlation_id,
-            payload=payload,
+            status="DUPLICATE",
+            detail="Already processed concurrently",
         )
-    )
     status_val, detail = await _dispatch_inbound_event(session, event_type, message_id, payload, now)
     await session.commit()
     return InboundProcessResult(message_id=message_id, event_type=event_type, status=status_val, detail=detail)

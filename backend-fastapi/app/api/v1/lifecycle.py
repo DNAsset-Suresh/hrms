@@ -47,7 +47,12 @@ async def list_lifecycle_events_route(
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(("employee.lifecycle.manage", "employee.view"), resource_type="LIFECYCLE_EVENT", sensitivity_class="CONFIDENTIAL")
+        require_any_pdp(
+            ("employee.lifecycle.manage", "employee.view"),
+            resource_type="LIFECYCLE_EVENT",
+            sensitivity_class="CONFIDENTIAL",
+            scope_from_caller=True,
+        )
     ),
 ) -> list[LifecycleEventOut]:
     return await lifecycle_service.list_lifecycle_events(
@@ -67,6 +72,7 @@ async def decide_lifecycle_step_route(
             ("employee.lifecycle.manage", "review.manage"),
             resource_type="LIFECYCLE_EVENT",
             sensitivity_class="CONFIDENTIAL",
+            scope_from_caller=True,
             domain="governance",
         )
     ),
@@ -130,9 +136,6 @@ async def get_separation_route(
     separation_id: UUID,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(("employee.lifecycle.manage", "employee.view"), resource_type="SEPARATION", sensitivity_class="CONFIDENTIAL")
-    ),
 ) -> SeparationOut:
     return await lifecycle_service.get_separation(session, caller, separation_id)
 

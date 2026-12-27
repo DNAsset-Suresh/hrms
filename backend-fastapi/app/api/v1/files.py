@@ -8,10 +8,17 @@ from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
+from app.core.errors import AppError
 from app.db.session import get_db
 from app.pdp.dependencies import require_any_pdp
 from app.pdp.engine import PdpDecisionResult
-from app.schemas.files import FileCompleteOut, FileDownloadOut, FileUploadUrlOut, FileUploadUrlRequest
+from app.schemas.files import (
+    MAX_FILE_BYTES,
+    FileCompleteOut,
+    FileDownloadOut,
+    FileUploadUrlOut,
+    FileUploadUrlRequest,
+)
 from app.services import files as file_service
 
 router = APIRouter(prefix="/files", tags=["files"])
@@ -51,6 +58,17 @@ async def put_file_content_route(
     content_type: str | None = Header(default=None, alias="Content-Type"),
 ) -> Response:
     """Store uploaded file bytes validated against signed X-Upload-Token and MIME/size limits."""
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            if int(raw_len) > MAX_FILE_BYTES:
+                raise AppError(
+                    f"Uploaded content exceeds {MAX_FILE_BYTES} byte limit.",
+                    code="PAYLOAD_TOO_LARGE",
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                )
+        except ValueError:
+            pass
     body = await request.body()
     file_service.store_uploaded_blob(file_id, x_upload_token, body, content_type)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -88,6 +106,7 @@ async def stream_file_content_route(
         media_type=verified.content_type,
         headers={
             "Content-Disposition": f'attachment; filename="{verified.filename}"',
+            "Content-Security-Policy": "sandbox",
             "X-Content-Type-Options": "nosniff",
         },
     )

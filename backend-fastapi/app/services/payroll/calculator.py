@@ -70,12 +70,17 @@ def compute_prorated_gross(
 
 
 async def load_run_and_period(
-    session: AsyncSession, company_id: UUID, payroll_run_id: UUID
+    session: AsyncSession,
+    company_id: UUID,
+    payroll_run_id: UUID,
+    *,
+    lock_run: bool = False,
 ) -> tuple[HrPayrollRuns, HrPayrollPeriods]:
     """Fetch a payroll run and verify its period belongs to caller's company."""
-    run = (
-        await session.execute(select(HrPayrollRuns).where(HrPayrollRuns.payroll_run_id == payroll_run_id))
-    ).scalar_one_or_none()
+    run_stmt = select(HrPayrollRuns).where(HrPayrollRuns.payroll_run_id == payroll_run_id)
+    if lock_run and isinstance(session, AsyncSession):
+        run_stmt = run_stmt.with_for_update()
+    run = (await session.execute(run_stmt)).scalar_one_or_none()
     if run is None:
         raise NotFoundError("Payroll run")
     period = (

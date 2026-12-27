@@ -37,9 +37,12 @@ async def org_list_branches() -> dict[str, Any]:
             "branches": [
                 {
                     "branch_id": str(b.branch_id),
+                    "company_id": str(b.company_id),
+                    "office_id": str(b.office_id),
                     "branch_code": b.branch_code,
                     "branch_name": b.branch_name,
                     "is_head_office": b.is_head_office,
+                    "reporting_pattern": b.reporting_pattern,
                     "branch_status": b.branch_status,
                 }
                 for b in branches

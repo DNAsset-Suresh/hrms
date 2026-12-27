@@ -6,7 +6,7 @@ import re
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 FilePurpose = Literal[
     "receipt",
@@ -26,6 +26,12 @@ ALLOWED_FILE_MIME_TYPES: frozenset[str] = frozenset({
     "image/png",
     "text/csv",
 })
+_ALLOWED_EXTENSIONS_BY_MIME: dict[str, frozenset[str]] = {
+    "application/pdf": frozenset({".pdf"}),
+    "image/jpeg": frozenset({".jpg", ".jpeg"}),
+    "image/png": frozenset({".png"}),
+    "text/csv": frozenset({".csv"}),
+}
 MAX_FILE_BYTES = 10 * 1024 * 1024
 _SAFE_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9._ -]{1,200}$")
 
@@ -51,6 +57,15 @@ class FileUploadUrlRequest(BaseModel):
         if normalized not in ALLOWED_FILE_MIME_TYPES:
             raise ValueError("Unsupported file content type.")
         return normalized
+
+    @model_validator(mode="after")
+    def validate_extension_matches_mime(self) -> FileUploadUrlRequest:
+        dot_idx = self.filename.rfind(".")
+        ext = self.filename[dot_idx:].lower() if dot_idx > 0 else ""
+        allowed_exts = _ALLOWED_EXTENSIONS_BY_MIME.get(self.contentType, frozenset())
+        if ext not in allowed_exts:
+            raise ValueError("File extension does not match declared contentType.")
+        return self
 
 
 class FileUploadUrlOut(BaseModel):

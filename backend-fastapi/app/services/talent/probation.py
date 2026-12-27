@@ -12,6 +12,7 @@ from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ValidationAppError
 from app.models.h2_employees import HrEmployees
 from app.models.h4_lifecycle import HrLifecycleEvents
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.talent import ProbationAlertOut, ProbationDecisionRequest
 from app.services.employee.directory import load_employee_and_primary_assignment
 
@@ -89,6 +90,7 @@ async def decide_probation(
     session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: ProbationDecisionRequest
 ) -> HrLifecycleEvents:
     """Confirm, extend, or initiate separation for a probationary employee in caller's company."""
+    await apply_caller_rls_context(session, caller)
     emp, _ = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id, for_update=True
     )

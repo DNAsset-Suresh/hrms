@@ -12,6 +12,7 @@ from app.core.auth import CallerIdentity
 from app.core.errors import NotFoundError
 from app.models.h1_org import HrBoardDocuments, HrBoardMeetings, HrBoardMembers
 from app.schemas.org import BoardDocumentCreate, BoardMeetingCreate, BoardMemberCreate
+from app.services.organisation.setup_scope import enforce_caller_company_scope
 from app.services.outbox import enqueue_outbox_event
 
 
@@ -19,6 +20,7 @@ async def create_board_member(
     session: AsyncSession, caller: CallerIdentity, payload: BoardMemberCreate
 ) -> HrBoardMembers:
     """Register a board director link for company governance."""
+    enforce_caller_company_scope(caller, payload.company_id)
     member = HrBoardMembers(
         company_id=payload.company_id,
         user_id=payload.user_id,
@@ -39,6 +41,7 @@ async def create_board_meeting(
     session: AsyncSession, caller: CallerIdentity, payload: BoardMeetingCreate
 ) -> HrBoardMeetings:
     """Create a board or committee meeting record."""
+    enforce_caller_company_scope(caller, payload.company_id)
     meeting = HrBoardMeetings(
         company_id=payload.company_id,
         meeting_date=payload.meeting_date,

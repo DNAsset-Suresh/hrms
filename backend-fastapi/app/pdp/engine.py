@@ -113,7 +113,8 @@ def resolve_effective_role_policy(base: RolePolicy, overrides: dict[str, RoleMap
         policy = replace(
             base,
             scope=scope,
-            allowed_classes=(allowed or base.allowed_classes) - denied,
+            # A mapping can take data classes away from a role, never add one (ADR-0027).
+            allowed_classes=(base.allowed_classes & allowed if ov.allowed_classes else base.allowed_classes) - denied,
             denied_classes=denied,
         )
     if base.role_code == "OVERALL_ADMIN":

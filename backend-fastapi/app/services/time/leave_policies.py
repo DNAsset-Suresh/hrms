@@ -20,7 +20,7 @@ from app.models.h6_leave import (
 )
 from app.schemas.time import LeaveAccrualRequest, LeavePolicyCreate, LeaveTypeCreate
 from app.services.employee.directory import load_employee_and_primary_assignment
-from app.services.organisation.entities import load_branch_in_company
+from app.services.organisation.shared_offices import load_branch_in_company
 
 DEFAULT_WEEKEND_WEEKDAYS = frozenset({5, 6})
 

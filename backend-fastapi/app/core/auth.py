@@ -113,7 +113,11 @@ def _identity_from_claims(claims: dict[str, Any]) -> CallerIdentity:
     raw_roles = claims.get("roles") or ()
     if isinstance(raw_roles, str):
         raw_roles = (raw_roles,)
+    elif not isinstance(raw_roles, (list, tuple)):
+        raise UnauthorizedError("Token roles claim has invalid type.")
     amr = claims.get("amr") or ()
+    if not isinstance(amr, (list, tuple)):
+        amr = ()
     mfa_claim = bool(claims.get("mfa_verified")) or ("mfa" in amr)
     return CallerIdentity(
         user_id=UUID(str(raw_user_id)),
@@ -169,6 +173,8 @@ def resolve_identity_from_headers(
     dev_cookie: str | None = None,
 ) -> CallerIdentity:
     """Resolve CallerIdentity from Authorization bearer JWT, dev header, or signed dev cookie."""
+    from app.core.security_guards import is_session_token_revoked
+
     settings = get_settings()
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization.split(" ", 1)[1].strip()
@@ -178,15 +184,19 @@ def resolve_identity_from_headers(
         if x_dev_identity:
             try:
                 claims = json.loads(x_dev_identity)
-            except (json.JSONDecodeError, TypeError) as exc:
+                if not isinstance(claims, dict):
+                    raise UnauthorizedError("Malformed X-Dev-Identity header.")
+                return _identity_from_claims(claims)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
                 raise UnauthorizedError("Malformed X-Dev-Identity header.") from exc
-            return _identity_from_claims(claims)
         if dev_cookie:
+            if is_session_token_revoked(dev_cookie):
+                raise UnauthorizedError("Development session has been revoked.")
             try:
                 cookie_claims = verify_scoped_token(dev_cookie, scope="dev-session")
-            except TokenVerificationError as exc:
+                return _identity_from_claims(cookie_claims)
+            except (TokenVerificationError, TypeError, ValueError) as exc:
                 raise UnauthorizedError(f"Invalid development session cookie: {exc}") from exc
-            return _identity_from_claims(cookie_claims)
 
     raise UnauthorizedError("Missing authentication credentials.")
 

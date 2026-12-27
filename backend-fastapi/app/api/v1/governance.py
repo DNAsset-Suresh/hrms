@@ -7,12 +7,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.registry import ConnectorBundle, get_connectors
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.db.session import get_db
 from app.pdp.dependencies import require_any_pdp, require_pdp
 from app.pdp.engine import PdpChannel, PdpDecisionResult, PdpVerdict
 from app.schemas.ai_assistant import AiInteractionOut
 from app.schemas.governance import (
+    AccessRoleOut,
     AiInteractionRecordRequest,
     AiPdpEvaluateOut,
     AiPdpEvaluateRequest,
@@ -111,6 +113,7 @@ async def create_role_mapping_route(
     response: Response,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
     _pdp: PdpDecisionResult = Depends(
         require_pdp(
             "role.mapping.manage",
@@ -120,8 +123,8 @@ async def create_role_mapping_route(
         )
     ),
 ) -> RoleMappingOut:
-    """Create a pending or dual-approved designation-to-role mapping revision."""
-    created = await governance_service.create_role_mapping(session, caller, payload)
+    """Propose a designation-to-role mapping; a second person has to approve it."""
+    created = await governance_service.create_role_mapping(session, caller, payload, connectors.shared_core)
     response.headers["Location"] = f"/api/v1/governance/role-mappings/{created.role_mapping_id}"
     return created
 
@@ -142,6 +145,40 @@ async def approve_role_mapping_route(
 ) -> RoleMappingOut:
     """Approve a pending role mapping revision (enforcing approver != creator SoD)."""
     return await governance_service.approve_role_mapping(session, caller, role_mapping_id)
+
+
+@router.post("/role-mappings/{role_mapping_id}/reject", response_model=RoleMappingOut)
+async def reject_role_mapping_route(
+    role_mapping_id: UUID,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_pdp(
+            "role.mapping.manage",
+            resource_type="ROLE_MAPPING",
+            sensitivity_class="INTERNAL",
+            domain="governance",
+        )
+    ),
+) -> RoleMappingOut:
+    """Turn down or withdraw a pending role mapping."""
+    return await governance_service.reject_role_mapping(session, caller, role_mapping_id)
+
+
+@router.get("/access-roles", response_model=list[AccessRoleOut])
+async def list_access_roles_route(
+    connectors: ConnectorBundle = Depends(get_connectors),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("role.mapping.manage", "policy.test.run", "security.audit.view"),
+            resource_type="ROLE_MAPPING",
+            sensitivity_class="INTERNAL",
+            domain="governance",
+        )
+    ),
+) -> list[AccessRoleOut]:
+    """List the access roles a mapping can point to."""
+    return await governance_service.list_access_roles(connectors.shared_core)
 
 
 @router.get("/role-mappings", response_model=list[RoleMappingOut])

@@ -6,16 +6,19 @@ from __future__ import annotations
 # @nist ia-5 "Cryptographic verification of CSRF tokens bound to active session"
 # @nist sc-8 "Transport security headers (HSTS, nosniff, frame denial, HTTPS JWKS)"
 # @nist sc-13 "Startup validation of cryptographic field encryption key"
+import hashlib
 import hmac
+import threading
+import time
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
-from app.core.auth import DEV_SESSION_COOKIE_NAME
 from app.core.config import Settings
 from app.core.crypto import TokenVerificationError, validate_field_encryption_key, verify_scoped_token
 from app.core.logging import get_correlation_id
 
+_DEV_SESSION_COOKIE_NAME = "hrms_dev_session"
 _DEV_ENVIRONMENTS = frozenset({"development", "test"})
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _CSRF_EXEMPT_PATHS = frozenset({
@@ -24,6 +27,50 @@ _CSRF_EXEMPT_PATHS = frozenset({
     "/api/v1/auth/login",
 })
 _COOKIE_MAX_AGE_SECONDS = 43200
+_MAX_REVOKED_CACHE = 4096
+_REVOKED_LOCK = threading.Lock()
+_REVOKED_SESSIONS: dict[str, float] = {}
+
+
+def _token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def revoke_session_token(token: str | None, *, ttl_seconds: int = _COOKIE_MAX_AGE_SECONDS) -> None:
+    """Record a logged-out session cookie digest until its expiry to block replay."""
+    if not token:
+        return
+    now = time.time()
+    digest = _token_digest(token)
+    with _REVOKED_LOCK:
+        expired = [k for k, exp in _REVOKED_SESSIONS.items() if exp <= now]
+        for k in expired:
+            _REVOKED_SESSIONS.pop(k, None)
+        if len(_REVOKED_SESSIONS) >= _MAX_REVOKED_CACHE:
+            _REVOKED_SESSIONS.clear()
+        _REVOKED_SESSIONS[digest] = now + max(ttl_seconds, 1)
+
+
+def is_session_token_revoked(token: str | None) -> bool:
+    """Return True when a presented session token digest has been revoked."""
+    if not token:
+        return False
+    now = time.time()
+    digest = _token_digest(token)
+    with _REVOKED_LOCK:
+        exp = _REVOKED_SESSIONS.get(digest)
+        if exp is None:
+            return False
+        if exp <= now:
+            _REVOKED_SESSIONS.pop(digest, None)
+            return False
+        return True
+
+
+def clear_revoked_sessions() -> None:
+    """Clear in-memory revoked session digests (for isolated tests)."""
+    with _REVOKED_LOCK:
+        _REVOKED_SESSIONS.clear()
 
 
 def validate_production_security(settings: Settings, *, require_oidc: bool | None = None) -> None:
@@ -94,8 +141,10 @@ def validate_cookie_csrf_request(request: Request, settings: Settings) -> JSONRe
     if settings.app_env in _DEV_ENVIRONMENTS and request.headers.get("X-Dev-Identity"):
         return None
 
-    dev_cookie = request.cookies.get(DEV_SESSION_COOKIE_NAME)
+    dev_cookie = request.cookies.get(_DEV_SESSION_COOKIE_NAME)
     if not dev_cookie or settings.app_env not in _DEV_ENVIRONMENTS:
+        return None
+    if is_session_token_revoked(dev_cookie):
         return None
 
     try:
@@ -118,4 +167,39 @@ def validate_cookie_csrf_request(request: Request, settings: Settings) -> JSONRe
         return _csrf_error_response()
     if int(csrf_claims.get("exp", 0)) - int(cookie_claims.get("exp", 0)) > _COOKIE_MAX_AGE_SECONDS:
         return _csrf_error_response()
+    return None
+
+
+def _payload_too_large_response(max_bytes: int) -> JSONResponse:
+    return JSONResponse(
+        status_code=413,
+        content={
+            "error": {
+                "code": "PAYLOAD_TOO_LARGE",
+                "message": f"Request payload exceeds {max_bytes} byte limit.",
+                "correlation_id": get_correlation_id(),
+            }
+        },
+    )
+
+
+async def validate_request_body_size(request: Request, settings: Settings) -> JSONResponse | None:
+    """Reject oversized non-binary JSON payloads before ASGI body buffering exhausts memory."""
+    if request.method.upper() not in _MUTATING_METHODS:
+        return None
+    path = request.url.path
+    if not path.startswith("/api/") or (path.startswith("/api/v1/files/") and path.endswith("/content")):
+        return None
+
+    limit = max(settings.max_request_body_bytes, 128)
+    raw_len = request.headers.get("content-length")
+    if raw_len is not None:
+        try:
+            if int(raw_len) > limit:
+                return _payload_too_large_response(limit)
+        except ValueError:
+            pass
+    body = await request.body()
+    if len(body) > limit:
+        return _payload_too_large_response(limit)
     return None

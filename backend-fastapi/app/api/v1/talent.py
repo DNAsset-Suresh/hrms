@@ -98,13 +98,14 @@ async def list_candidates_route(
     search: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("recruitment.manage", "onboarding.manage"), resource_type="CANDIDATE", sensitivity_class="CONFIDENTIAL")
     ),
 ) -> list[CandidateOut]:
     return await talent_service.list_candidates(
-        session, source=source, search=search, limit=limit, offset=offset
+        session, caller, source=source, search=search, limit=limit, offset=offset
     )  # type: ignore[return-value]
 
 

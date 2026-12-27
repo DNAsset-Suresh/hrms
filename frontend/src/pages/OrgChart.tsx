@@ -102,6 +102,14 @@ export function OrgChart() {
                 { h: 'Code', k: 'branch_code' },
                 { h: 'Branch Name', k: 'branch_name' },
                 {
+                  h: 'Shared Office ID',
+                  f: (r) => (
+                    <span className="mono sm" title={r.office_id}>
+                      {r.office_id.slice(0, 8)}...
+                    </span>
+                  ),
+                },
+                {
                   h: 'Type',
                   f: (r) => <Pill kind={r.is_head_office ? 'good' : 'info'}>{r.is_head_office ? 'Head Office' : 'Branch'}</Pill>,
                 },

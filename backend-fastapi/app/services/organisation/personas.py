@@ -17,7 +17,12 @@ from app.core.logging import get_correlation_id, get_logger
 from app.models.h1_org import HrBoardMembers
 from app.models.h2_employees import HrEmployees
 from app.models.h12_district import HrAccessGrants, HrBranchDistricts, HrPersonaCatalogue
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.districts import AccessGrantOut, PersonaGrantCreate
+from app.services.employee.directory import (
+    enforce_employee_access,
+    load_employee_and_primary_assignment,
+)
 from app.services.outbox import enqueue_outbox_event
 
 logger = get_logger(__name__)
@@ -252,16 +257,20 @@ async def _grant_employee_persona(
 ) -> AccessGrantOut:
     if payload.employee_id is None:
         raise ValidationAppError("Specify employee_id or board_member_id.")
-    emp = (
-        await session.execute(
-            select(HrEmployees).where(
-                HrEmployees.employee_id == payload.employee_id,
-                HrEmployees.company_id == caller.company_id,
-            )
+    await apply_caller_rls_context(session, caller)
+    emp, assignment = await load_employee_and_primary_assignment(
+        session, payload.employee_id, company_id=caller.company_id
+    )
+    if "OVERALL_ADMIN" not in caller.roles:
+        await enforce_employee_access(
+            session,
+            caller=caller,
+            emp=emp,
+            assignment=assignment,
+            action="employee.view",
+            sensitivity_class="INTERNAL",
+            resource_type="CRMS_ACCESS_GRANT",
         )
-    ).scalar_one_or_none()
-    if emp is None:
-        raise NotFoundError("Employee")
 
     grant = HrAccessGrants(
         employee_id=payload.employee_id,

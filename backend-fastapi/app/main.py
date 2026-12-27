@@ -8,13 +8,14 @@ from typing import Any
 
 from fastapi import FastAPI, Request, Response
 
-from app.core.config import ServiceName, get_settings
+from app.core.config import ServiceName, Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import set_correlation_id
 from app.core.security_guards import (
     apply_security_headers,
     validate_cookie_csrf_request,
     validate_production_security,
+    validate_request_body_size,
 )
 from app.mcp.server import create_mcp_asgi_app, mcp
 from app.services.service_registry import (
@@ -22,6 +23,20 @@ from app.services.service_registry import (
     resolve_service_names,
     should_mount_mcp,
 )
+
+
+def _register_security_middleware(app: FastAPI, settings: Settings) -> None:
+    @app.middleware("http")
+    async def correlation_and_security_headers(request: Request, call_next) -> Response:
+        corr_id = set_correlation_id(request.headers.get("X-Correlation-ID"))
+        size_failure = await validate_request_body_size(request, settings)
+        if size_failure is not None:
+            apply_security_headers(size_failure, corr_id, settings)
+            return size_failure
+        csrf_failure = validate_cookie_csrf_request(request, settings)
+        response: Response = csrf_failure if csrf_failure is not None else await call_next(request)
+        apply_security_headers(response, corr_id, settings)
+        return response
 
 
 def create_app(service_name: ServiceName | None = None) -> FastAPI:
@@ -47,13 +62,7 @@ def create_app(service_name: ServiceName | None = None) -> FastAPI:
         lifespan=_lifespan,
     )
 
-    @app.middleware("http")
-    async def correlation_and_security_headers(request: Request, call_next) -> Response:
-        corr_id = set_correlation_id(request.headers.get("X-Correlation-ID"))
-        csrf_failure = validate_cookie_csrf_request(request, settings)
-        response: Response = csrf_failure if csrf_failure is not None else await call_next(request)
-        apply_security_headers(response, corr_id, settings)
-        return response
+    _register_security_middleware(app, settings)
 
     register_exception_handlers(app)
 

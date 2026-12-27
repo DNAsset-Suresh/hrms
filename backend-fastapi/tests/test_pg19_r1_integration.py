@@ -204,10 +204,16 @@ async def _create_org_and_employee_via_api(
 ) -> tuple[UUID, UUID, UUID]:
     admin_hdrs = _dev_headers(user_id=uuid4(), company_id=company_id, roles=["OVERALL_ADMIN"])
     hr_hdrs = _dev_headers(user_id=hr_user, company_id=company_id, roles=["HR_ADMIN"], mfa_verified=True)
-    b1_res = await client.post("/api/v1/org/branches", json={"company_id": str(company_id), "office_id": str(uuid4()), "branch_code": f"B1{uuid4().hex[:5]}", "branch_name": "Branch 1", "is_head_office": True, "reporting_pattern": "HEAD_OFFICE"}, headers=admin_hdrs)
+    company = (await client.get(f"/api/v1/org/companies/{company_id}", headers=admin_hdrs)).json()
+    offices = []
+    for code in ("OFF-1", "OFF-2"):
+        office = await client.post("/api/v1/org/shared-offices", json={"organisation_id": company["organisation_id"], "office_code": code, "office_name": code}, headers=admin_hdrs)
+        assert office.status_code == 201, office.text
+        offices.append(office.json()["office_id"])
+    b1_res = await client.post("/api/v1/org/branches", json={"company_id": str(company_id), "office_id": offices[0], "branch_code": f"B1{uuid4().hex[:5]}", "branch_name": "Branch 1", "is_head_office": True, "reporting_pattern": "HEAD_OFFICE"}, headers=admin_hdrs)
     assert b1_res.status_code == 201
     b1 = b1_res.json()["branch_id"]
-    b2_res = await client.post("/api/v1/org/branches", json={"company_id": str(company_id), "office_id": str(uuid4()), "branch_code": f"B2{uuid4().hex[:5]}", "branch_name": "Branch 2", "is_head_office": False, "reporting_pattern": "SMALL_BRANCH"}, headers=admin_hdrs)
+    b2_res = await client.post("/api/v1/org/branches", json={"company_id": str(company_id), "office_id": offices[1], "branch_code": f"B2{uuid4().hex[:5]}", "branch_name": "Branch 2", "is_head_office": False, "reporting_pattern": "SMALL_BRANCH"}, headers=admin_hdrs)
     assert b2_res.status_code == 201
     b2 = b2_res.json()["branch_id"]
     d1_res = await client.post("/api/v1/org/departments", json={"company_id": str(company_id), "branch_id": b1, "department_code": f"D1{uuid4().hex[:4]}", "department_name": "Ops", "valid_from": "2027-01-01"}, headers=admin_hdrs)

@@ -305,6 +305,7 @@ async def list_my_payslips_route(
 @router.post("/fms-events")
 async def ingest_fms_event_route(
     payload: FmsEventIngestRequest,
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -314,7 +315,7 @@ async def ingest_fms_event_route(
         )
     ),
 ) -> dict[str, str]:
-    return await payroll_service.ingest_fms_event(session, payload)
+    return await payroll_service.ingest_fms_event(session, payload, caller=caller)
 
 
 @router.get("/fms-projections", response_model=list[FmsBoundaryEmployeeProjectionOut])
@@ -327,6 +328,7 @@ async def get_fms_boundary_projections_route(
             ("branch.accounts.view", "payroll.view"),
             resource_type="FMS_PROJECTION",
             sensitivity_class="INTERNAL",
+            scope_from_caller=True,
         )
     ),
 ) -> list[FmsBoundaryEmployeeProjectionOut]:

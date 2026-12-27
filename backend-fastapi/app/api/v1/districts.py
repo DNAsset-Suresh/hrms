@@ -78,9 +78,6 @@ async def upsert_worker_location_route(
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     connectors: ConnectorBundle = Depends(get_connectors),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(("employee.lifecycle.manage", "employee.view"), resource_type="WORKER_LOCATION")
-    ),
 ) -> WorkerLocationOut:
     loc = await dist_service.upsert_worker_base_location(
         session, caller, employee_id, payload, connectors=connectors
@@ -135,6 +132,7 @@ async def list_available_field_officers_route(
 async def list_franchises_route(
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -145,7 +143,9 @@ async def list_franchises_route(
         )
     ),
 ) -> list[FranchiseDetailOut]:
-    return await dist_service.list_franchises(session, limit=limit, offset=offset)
+    return await dist_service.list_franchises(
+        session, company_id=caller.company_id, limit=limit, offset=offset
+    )
 
 
 @router.post("/franchises", response_model=FranchiseOut, status_code=status.HTTP_201_CREATED)
@@ -168,6 +168,7 @@ async def create_franchise_route(
 async def update_franchise_status_route(
     franchise_id: UUID,
     payload: FranchiseStatusUpdateRequest,
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -177,7 +178,9 @@ async def update_franchise_status_route(
         )
     ),
 ) -> FranchiseOut:
-    return await dist_service.update_franchise_status(session, franchise_id, payload.status)  # type: ignore[return-value]
+    return await dist_service.update_franchise_status(
+        session, franchise_id, payload.status, company_id=caller.company_id
+    )  # type: ignore[return-value]
 
 
 @router.get("/franchises/{franchise_id}/staff", response_model=list[CrmsFieldOfficerOut])
@@ -220,6 +223,7 @@ async def create_franchise_agreement_route(
 async def activate_franchise_agreement_route(
     agreement_id: UUID,
     payload: FranchiseAgreementActivateRequest,
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -230,13 +234,17 @@ async def activate_franchise_agreement_route(
     ),
 ) -> FranchiseAgreementOut:
     return await dist_service.activate_franchise_agreement(
-        session, agreement_id, agreement_document_id=payload.agreement_document_id
+        session,
+        agreement_id,
+        agreement_document_id=payload.agreement_document_id,
+        company_id=caller.company_id,
     )  # type: ignore[return-value]
 
 
 @router.post("/franchises/agreements/{agreement_id}/end", response_model=FranchiseAgreementOut)
 async def end_franchise_agreement_route(
     agreement_id: UUID,
+    caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
@@ -246,7 +254,9 @@ async def end_franchise_agreement_route(
         )
     ),
 ) -> FranchiseAgreementOut:
-    return await dist_service.end_franchise_agreement(session, agreement_id)  # type: ignore[return-value]
+    return await dist_service.end_franchise_agreement(
+        session, agreement_id, company_id=caller.company_id
+    )  # type: ignore[return-value]
 
 
 @router.post("/franchises/territories", response_model=FranchiseTerritoryOut, status_code=status.HTTP_201_CREATED)

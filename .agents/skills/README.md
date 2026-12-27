@@ -10,3 +10,4 @@ This folder contains Antigravity auto-discovered workspace skills (`.agents/skil
 | 3. API & PDP Governance | [sdlc-api-and-pdp](./sdlc-api-and-pdp/SKILL.md) | Build FastAPI routes, Pydantic schemas, transactional outbox events, and 6-step PDP + SoD enforcement. |
 | 4. MCP Server Bundling | [sdlc-mcp-tools](./sdlc-mcp-tools/SKILL.md) | Expose FastAPI domain capabilities as `FastMCP` tools gated by `channel='AI'` PDP and PII redaction. |
 | 5. Testing & Release Gates | [sdlc-test-and-release](./sdlc-test-and-release/SKILL.md) | Run unit/API/MCP tests, the 20-cell `hrms-fsd §4.4` policy matrix, frontend checks, and `R1`/`R2`/`R3` exit gates. |
+| 6. Enterprise API & Resilience Audit | [api-resilience-audit](./api-resilience-audit/SKILL.md) | End-to-end endpoint inventory, 23-role RBAC/ABAC matrix, contract/DB validation, failure injection, recovery testing, and 16-section audit deliverable. |

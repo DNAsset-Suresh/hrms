@@ -27,7 +27,7 @@ const MANAGER_TIER_ROLES: ReadonlySet<string> = new Set([
   'ASSOCIATE_LEGAL_OFFICER',
 ]);
 
-const FULL_ACCESS_HR_ROLES: ReadonlySet<string> = new Set(['OVERALL_ADMIN', 'HR_ADMIN']);
+const FULL_ACCESS_HR_ROLES: ReadonlySet<string> = new Set(['HR_ADMIN']);
 
 const PERMISSION_TO_MODULES: readonly (readonly [string, PermissionModule])[] = [
   ['employee.', 'employees'],

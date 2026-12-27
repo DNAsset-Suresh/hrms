@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
@@ -10,13 +11,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError
-from app.models.h1_org import HrBranches, HrDesignations, HrPositions
+from app.models.h1_org import HrBranches, HrDepartments, HrPositions
 from app.models.h2_employees import HrEmployees
 from app.models.h3_talent import HrApprovals, HrRequisitions
 from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
 from app.pdp.rls import apply_caller_rls_context
 from app.schemas.talent import ApprovalDecideRequest, RequisitionCreate
-from app.services.organisation import assert_position_open_for_requisition, load_branch_in_company
+from app.services.organisation import (
+    assert_position_open_for_requisition,
+    assert_unit_accepts_people,
+    load_branch_in_company,
+)
+from app.services.organisation.designations import assert_designation_assignable
 
 
 def build_requisition_approval_steps(reason: str) -> list[tuple[int, str]]:
@@ -54,31 +60,43 @@ async def load_requisition_in_company(
     return req
 
 
-async def _validate_requisition_inputs(
-    session: AsyncSession, caller: CallerIdentity, payload: RequisitionCreate, ref_code: str
+async def _validate_requisition_refs(
+    session: AsyncSession, company_id: UUID, payload: RequisitionCreate
 ) -> None:
-    await load_branch_in_company(session, payload.branch_id, caller.company_id)
+    if payload.department_id is not None:
+        dept = (
+            await session.execute(
+                select(HrDepartments.department_id).where(
+                    HrDepartments.department_id == payload.department_id,
+                    HrDepartments.company_id == company_id,
+                    HrDepartments.branch_id == payload.branch_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if dept is None:
+            raise NotFoundError("Department")
+        await assert_unit_accepts_people(
+            session, branch_id=payload.branch_id, department_id=payload.department_id, team_id=None
+        )
     hiring_mgr = (
         await session.execute(
             select(HrEmployees.employee_id).where(
                 HrEmployees.employee_id == payload.hiring_manager_employee_id,
-                HrEmployees.company_id == caller.company_id,
+                HrEmployees.company_id == company_id,
             )
         )
     ).scalar_one_or_none()
     if hiring_mgr is None:
         raise NotFoundError("Hiring manager")
     if payload.proposed_designation_id is not None:
-        desig = (
-            await session.execute(
-                select(HrDesignations.designation_id).where(
-                    HrDesignations.designation_id == payload.proposed_designation_id,
-                    HrDesignations.company_id == caller.company_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if desig is None:
-            raise NotFoundError("Designation")
+        await assert_designation_assignable(session, company_id, payload.proposed_designation_id)
+
+
+async def _validate_requisition_inputs(
+    session: AsyncSession, caller: CallerIdentity, payload: RequisitionCreate, ref_code: str
+) -> None:
+    await load_branch_in_company(session, payload.branch_id, caller.company_id)
+    await _validate_requisition_refs(session, caller.company_id, payload)
     dup = (
         await session.execute(
             select(HrRequisitions.requisition_id).where(HrRequisitions.requisition_reference == ref_code)
@@ -86,7 +104,6 @@ async def _validate_requisition_inputs(
     ).scalar_one_or_none()
     if dup is not None:
         raise ConflictError("Requisition reference already exists.")
-
     if payload.position_id is not None:
         pos = (
             await session.execute(
@@ -105,6 +122,7 @@ async def create_requisition(
     session: AsyncSession, caller: CallerIdentity, payload: RequisitionCreate
 ) -> HrRequisitions:
     """Create a hiring requisition and seed sequential approval steps."""
+    await apply_caller_rls_context(session, caller)
     ref_code = payload.requisition_reference.strip().upper()
     await _validate_requisition_inputs(session, caller, payload, ref_code)
 
@@ -139,18 +157,38 @@ async def create_requisition(
     return req
 
 
+def apply_requisition_abac_scope(stmt: Any, caller: CallerIdentity) -> Any:
+    """Enforce fail-closed branch/department ABAC filtering on requisition-backed reads."""
+    roles = set(caller.roles)
+    if roles & {"HR_ADMIN", "COO", "CEO", "OVERALL_ADMIN", "FINANCIAL_ADMIN", "CFO"}:
+        return stmt
+    if "DEPARTMENT_HEAD" in roles or "DEPARTMENT_MANAGER" in roles:
+        return stmt.where(
+            HrRequisitions.department_id.in_(caller.department_subtree_ids)
+            if caller.department_subtree_ids
+            else False
+        )
+    if "BRANCH_MANAGER" in roles or "BRANCH_SUPERVISOR" in roles:
+        return stmt.where(
+            HrRequisitions.branch_id.in_(caller.assigned_branch_ids)
+            if caller.assigned_branch_ids
+            else False
+        )
+    return stmt.where(False)
+
+
 async def list_requisitions(
     session: AsyncSession, caller: CallerIdentity, *, limit: int = 100, offset: int = 0
 ) -> list[HrRequisitions]:
     """List requisitions in caller's company and branch ABAC scope with bounded pagination."""
+    await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrRequisitions)
         .join(HrBranches, HrBranches.branch_id == HrRequisitions.branch_id)
         .where(HrBranches.company_id == caller.company_id)
         .order_by(HrRequisitions.created_at.desc())
     )
-    if "BRANCH_MANAGER" in caller.roles and caller.assigned_branch_ids and "HR_ADMIN" not in caller.roles:
-        stmt = stmt.where(HrRequisitions.branch_id.in_(caller.assigned_branch_ids))
+    stmt = apply_requisition_abac_scope(stmt, caller)
     return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
 
 

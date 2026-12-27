@@ -19,6 +19,7 @@ from app.models.h7_payroll import (
     HrSalaryStructures,
     HrStatutoryRules,
 )
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.payroll import (
     EmployeeSalaryAssignRequest,
     PayrollPeriodCreate,
@@ -33,6 +34,8 @@ async def create_salary_component(
     session: AsyncSession, caller: CallerIdentity, payload: SalaryComponentCreate
 ) -> HrSalaryComponents:
     """Create a company salary component ensuring unique uppercase code."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     dup = (
         await session.execute(
             select(HrSalaryComponents.component_id).where(
@@ -60,10 +63,52 @@ async def create_salary_component(
     return comp
 
 
+async def _ensure_company_components(
+    session: AsyncSession, company_id: UUID, component_ids: list[UUID]
+) -> None:
+    requested = set(component_ids)
+    if not requested:
+        return
+    found = set(
+        (
+            await session.execute(
+                select(HrSalaryComponents.component_id).where(
+                    HrSalaryComponents.company_id == company_id,
+                    HrSalaryComponents.component_id.in_(requested),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if found != requested:
+        raise NotFoundError("Salary component")
+
+
+async def _ensure_company_structure(
+    session: AsyncSession, company_id: UUID, salary_structure_id: UUID
+) -> None:
+    found = (
+        await session.execute(
+            select(HrSalaryStructures.salary_structure_id).where(
+                HrSalaryStructures.salary_structure_id == salary_structure_id,
+                HrSalaryStructures.company_id == company_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if found is None:
+        raise NotFoundError("Salary structure")
+
+
 async def create_salary_structure(
     session: AsyncSession, caller: CallerIdentity, payload: SalaryStructureCreate
 ) -> HrSalaryStructures:
-    """Create an effective-dated salary structure and its component links."""
+    """Create an effective-dated salary structure and its company-owned component links."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
+    await _ensure_company_components(
+        session, caller.company_id, [item.component_id for item in payload.components]
+    )
     structure = HrSalaryStructures(
         company_id=caller.company_id,
         structure_name=payload.structure_name,
@@ -89,44 +134,52 @@ async def create_salary_structure(
 
 
 async def _ensure_company_employee(session: AsyncSession, company_id: UUID, employee_id: UUID) -> None:
-    emp_id = (
-        await session.execute(
-            select(HrEmployees.employee_id).where(
-                HrEmployees.employee_id == employee_id,
-                HrEmployees.company_id == company_id,
-            )
-        )
-    ).scalar_one_or_none()
+    stmt = select(HrEmployees.employee_id).where(
+        HrEmployees.employee_id == employee_id,
+        HrEmployees.company_id == company_id,
+    )
+    if isinstance(session, AsyncSession):
+        stmt = stmt.with_for_update()
+    emp_id = (await session.execute(stmt)).scalar_one_or_none()
     if emp_id is None:
         raise NotFoundError("Employee")
 
 
 async def _close_prior_active_salary(session: AsyncSession, payload: EmployeeSalaryAssignRequest) -> None:
-    prior = (
-        await session.execute(
-            select(HrEmployeeSalaries).where(
-                HrEmployeeSalaries.employee_id == payload.employee_id,
-                HrEmployeeSalaries.valid_until.is_(None),
+    priors = (
+        (
+            await session.execute(
+                select(HrEmployeeSalaries).where(
+                    HrEmployeeSalaries.employee_id == payload.employee_id,
+                    HrEmployeeSalaries.valid_until.is_(None),
+                )
             )
         )
-    ).scalar_one_or_none()
-    if prior is None:
+        .scalars()
+        .all()
+    )
+    if not priors:
         return
     close_date = payload.valid_from - timedelta(days=1)
-    prior.valid_until = close_date if close_date >= prior.valid_from else payload.valid_from
+    for prior in priors:
+        prior.valid_until = close_date if close_date >= prior.valid_from else payload.valid_from
+    await session.flush()
 
 
-# @nist ac-3 "Maker-checker SoD on employee salary assignment"
+# @nist ac-3 "Maker-checker SoD and company-scoped entity ownership on employee salary assignment"
 async def assign_employee_salary(
     session: AsyncSession, caller: CallerIdentity, payload: EmployeeSalaryAssignRequest
 ) -> HrEmployeeSalaries:
     """Assign effective-dated compensation with SoD and non-negative validation (HR-FSD-023)."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     if payload.approved_by_user_id == caller.user_id:
         raise ForbiddenError(
             "Segregation of duties: creator cannot self-approve employee salary assignment.",
             code="SOD_VIOLATION",
         )
     await _ensure_company_employee(session, caller.company_id, payload.employee_id)
+    await _ensure_company_structure(session, caller.company_id, payload.salary_structure_id)
     await _close_prior_active_salary(session, payload)
 
     salary = HrEmployeeSalaries(
@@ -162,6 +215,8 @@ async def create_statutory_rule(
     session: AsyncSession, caller: CallerIdentity, payload: StatutoryRuleCreate
 ) -> HrStatutoryRules:
     """Register a state-aware statutory rule revision."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     rule = HrStatutoryRules(
         company_id=caller.company_id,
         scheme_code=payload.scheme_code,
@@ -182,6 +237,8 @@ async def create_payroll_period(
     session: AsyncSession, caller: CallerIdentity, payload: PayrollPeriodCreate
 ) -> HrPayrollPeriods:
     """Open a new company payroll period."""
+    if isinstance(session, AsyncSession):
+        await apply_caller_rls_context(session, caller)
     period = HrPayrollPeriods(
         company_id=caller.company_id,
         period_start=payload.period_start,

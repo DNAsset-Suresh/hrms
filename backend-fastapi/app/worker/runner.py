@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.connectors.protocols import BusMessageHandle, EventBusPort
@@ -92,14 +93,15 @@ async def relay_pending_outbox_events(
     batch_size: int = 50,
 ) -> OutboxRelaySummary:
     """Publish PENDING outbox events through EventBusPort, sanitizing payloads defensively."""
-    rows = (
-        await session.execute(
-            select(HrOutboxEvent)
-            .where(HrOutboxEvent.publish_status == "PENDING")
-            .order_by(HrOutboxEvent.created_at.asc())
-            .limit(batch_size)
-        )
-    ).scalars().all()
+    stmt = (
+        select(HrOutboxEvent)
+        .where(HrOutboxEvent.publish_status == "PENDING")
+        .order_by(HrOutboxEvent.created_at.asc())
+        .limit(batch_size)
+    )
+    if isinstance(session, AsyncSession):
+        stmt = stmt.with_for_update(skip_locked=True)
+    rows = (await session.execute(stmt)).scalars().all()
 
     published = 0
     failed = 0
@@ -131,14 +133,19 @@ async def _handle_inbound_bus_message(session: AsyncSession, handle: BusMessageH
         )
         await handle.complete_fn()
         return res.status
-    except (ValidationAppError, ValueError, KeyError) as exc:
+    except (AppError, ValidationAppError, ValueError, KeyError, SQLAlchemyError) as exc:
+        if isinstance(session, AsyncSession):
+            await session.rollback()
         reason = redact_text(str(exc))[:MAX_LAST_ERROR_LENGTH]
         logger.warning(
             "Dead-lettering invalid inbound event topic=%s reason=%s",
             handle.topic,
             reason,
         )
-        await handle.dead_letter_fn(reason)
+        try:
+            await handle.dead_letter_fn(reason)
+        except Exception:
+            logger.warning("Dead-letter callback failed for topic=%s", handle.topic, exc_info=True)
         return "DEAD_LETTERED"
 
 

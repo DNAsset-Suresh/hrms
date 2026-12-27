@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import exists, false, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
@@ -16,6 +16,7 @@ from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h3_talent import HrApprovals
 from app.models.h4_lifecycle import HrLifecycleEvents
 from app.models.h7_payroll import HrPayrollPeriods
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.lifecycle import (
     LifecycleApprovalRequest,
     LifecycleEventCreate,
@@ -74,6 +75,8 @@ def build_mover_access_delta(
     branch_changed = to_values.get("branch_id") is not None and to_values.get("branch_id") != from_values.get("branch_id")
     designation_changed = to_values.get("designation_id") is not None and to_values.get("designation_id") != from_values.get("designation_id")
     department_changed = to_values.get("department_id") is not None and to_values.get("department_id") != from_values.get("department_id")
+    # A branch move ends the old department even when no new one is named.
+    department_changed = department_changed or (branch_changed and from_values.get("department_id") is not None)
 
     if not (roles_add or roles_remove or branch_changed or designation_changed or department_changed):
         return None, None
@@ -211,6 +214,7 @@ async def create_lifecycle_event(
     session: AsyncSession, caller: CallerIdentity, payload: LifecycleEventCreate
 ) -> LifecycleEventOut:
     """Create a pending effective-dated mover lifecycle event with SoD approvals."""
+    await apply_caller_rls_context(session, caller)
     emp = await load_employee_in_company(session, payload.employee_id, caller.company_id)
     if emp.employee_status == "SEPARATED":
         raise ConflictError("Cannot create lifecycle event for a SEPARATED employee.")
@@ -253,7 +257,6 @@ async def create_lifecycle_event(
                 created_by_user_id=caller.user_id,
             )
         )
-
     await session.commit()
     await session.refresh(event)
     return to_lifecycle_event_out(event, arrears_required=arrears)
@@ -316,9 +319,12 @@ async def decide_lifecycle_step(
     payload: LifecycleApprovalRequest,
 ) -> LifecycleEventOut:
     """Decide one approval step for a lifecycle event with strict SoD."""
+    await apply_caller_rls_context(session, caller)
     event = await load_event_in_company(
         session, lifecycle_event_id, caller.company_id, for_update=True
     )
+    if event.event_status != "PENDING_APPROVAL":
+        raise ConflictError("Only PENDING_APPROVAL lifecycle events can be decided.")
 
     step = await _load_and_authorize_step(session, caller, event, step_no)
     step.decision = payload.decision
@@ -347,6 +353,39 @@ async def decide_lifecycle_step(
     return to_lifecycle_event_out(event)
 
 
+# @nist ac-3 "Enforce fail-closed branch and department ABAC on lifecycle queries"
+def apply_lifecycle_employee_abac(stmt: Any, caller: CallerIdentity) -> Any:
+    """Restrict employee-backed lifecycle rows by caller company/branch/department ABAC."""
+    roles = set(caller.roles)
+    if roles & {"HR_ADMIN", "COO", "CEO", "OVERALL_ADMIN"}:
+        return stmt
+    if roles & {"DEPARTMENT_HEAD", "DEPARTMENT_MANAGER", "BRANCH_DEPT_MANAGER"}:
+        clause = (
+            HrEmployeeAssignments.department_id.in_(caller.department_subtree_ids)
+            if caller.department_subtree_ids
+            else false()
+        )
+    elif roles & {"TEAM_LEAD", "BRANCH_TEAM_LEAD"}:
+        clause = HrEmployeeAssignments.team_id.in_(caller.team_ids) if caller.team_ids else false()
+    elif roles & {"BRANCH_MANAGER", "BRANCH_SUPERVISOR", "ASSOCIATE_FINANCE_OFFICER", "ASSOCIATE_LEGAL_OFFICER"}:
+        clause = HrEmployeeAssignments.branch_id.in_(caller.assigned_branch_ids) if caller.assigned_branch_ids else false()
+    elif caller.employee_id is not None:
+        return stmt.where(HrEmployees.employee_id == caller.employee_id)
+    else:
+        return stmt.where(false())
+
+    return stmt.where(
+        exists(
+            select(HrEmployeeAssignments.assignment_id).where(
+                HrEmployeeAssignments.employee_id == HrEmployees.employee_id,
+                HrEmployeeAssignments.is_primary.is_(True),
+                HrEmployeeAssignments.valid_until.is_(None),
+                clause,
+            )
+        )
+    )
+
+
 async def list_lifecycle_events(
     session: AsyncSession,
     caller: CallerIdentity,
@@ -355,7 +394,8 @@ async def list_lifecycle_events(
     limit: int = 100,
     offset: int = 0,
 ) -> list[LifecycleEventOut]:
-    """List lifecycle events within the caller's company and branch ABAC scope."""
+    """List lifecycle events within the caller's company and fail-closed ABAC scope."""
+    await apply_caller_rls_context(session, caller)
     stmt = (
         select(HrLifecycleEvents)
         .join(HrEmployees, HrEmployees.employee_id == HrLifecycleEvents.employee_id)
@@ -365,13 +405,6 @@ async def list_lifecycle_events(
     if employee_id is not None:
         stmt = stmt.where(HrLifecycleEvents.employee_id == employee_id)
 
-    if "HR_ADMIN" not in caller.roles and "COO" not in caller.roles and caller.assigned_branch_ids:
-        stmt = stmt.join(
-            HrEmployeeAssignments,
-            (HrEmployeeAssignments.employee_id == HrEmployees.employee_id)
-            & (HrEmployeeAssignments.is_primary.is_(True))
-            & (HrEmployeeAssignments.valid_until.is_(None)),
-        ).where(HrEmployeeAssignments.branch_id.in_(caller.assigned_branch_ids))
-
+    stmt = apply_lifecycle_employee_abac(stmt, caller)
     rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
     return [to_lifecycle_event_out(row) for row in rows]

@@ -104,6 +104,12 @@ class StatutoryRuleCreate(BaseModel):
     valid_until: date | None = None
     reviewed_by: str = Field(min_length=2, max_length=160)
 
+    @model_validator(mode="after")
+    def _validate_dates(self) -> StatutoryRuleCreate:
+        if self.valid_until is not None and self.valid_until < self.valid_from:
+            raise ValueError("valid_until cannot precede valid_from.")
+        return self
+
 
 class StatutoryRuleOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)

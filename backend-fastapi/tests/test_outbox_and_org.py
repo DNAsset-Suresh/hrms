@@ -13,6 +13,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from app.api.v1.board import router as board_router
 from app.api.v1.org import router as org_router
+from app.api.v1.org_departments import router as org_departments_router
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.core.errors import ConflictError, NotFoundError, ValidationAppError, register_exception_handlers
 from app.db.session import get_db
@@ -193,6 +194,7 @@ def test_org_and_board_list_routes_reject_out_of_bounds_pagination() -> None:
     register_exception_handlers(app)
     app.include_router(org_router, prefix="/api/v1")
     app.include_router(board_router, prefix="/api/v1")
+    app.include_router(org_departments_router, prefix="/api/v1")
 
     caller = CallerIdentity(
         user_id=uuid4(),

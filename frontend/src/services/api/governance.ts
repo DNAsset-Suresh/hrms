@@ -69,14 +69,17 @@ export interface RoleMappingOut {
   readonly designation_code: string;
   readonly unit_type: string;
   readonly shared_role_id: string;
+  readonly role_code: string | null;
   readonly scope_code: string;
   readonly allowed_classes: readonly string[];
   readonly denied_classes: readonly string[];
   readonly version_no: number;
-  readonly approved_by_user_id: string;
+  readonly mapping_status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'CLOSED';
+  readonly proposed_by_user_id: string;
+  readonly approved_by_user_id: string | null;
   readonly is_approved: boolean;
   readonly created_by_user_id: string | null;
-  readonly valid_from: string;
+  readonly valid_from: string | null;
   readonly valid_until: string | null;
 }
 
@@ -88,7 +91,11 @@ export interface RoleMappingCreate {
   readonly allowed_classes: readonly SensitivityClass[];
   readonly denied_classes?: readonly SensitivityClass[];
   readonly valid_from?: string | null;
-  readonly approved_by_user_id?: string | null;
+}
+
+export interface AccessRoleOut {
+  readonly shared_role_id: string;
+  readonly role_code: string;
 }
 
 export interface RecertificationOut {
@@ -229,6 +236,9 @@ export const createRoleMapping = (payload: RoleMappingCreate): Promise<RoleMappi
 
 export const approveRoleMapping = (roleMappingId: string): Promise<RoleMappingOut> =>
   post<RoleMappingOut>(`/governance/role-mappings/${roleMappingId}/approve`);
+
+export const rejectRoleMapping = (roleMappingId: string): Promise<RoleMappingOut> =>
+  post<RoleMappingOut>(`/governance/role-mappings/${roleMappingId}/reject`);
 
 export const listRecertifications = (params?: {
   campaign_code?: string;

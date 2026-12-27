@@ -33,6 +33,7 @@ logger = get_logger(__name__)
 
 _CURRENCY_PATTERN = re.compile(r"(?:₹|INR\s?)\s?[\d,]+(?:\.\d{1,2})?", re.IGNORECASE)
 _BANK_ACCOUNT_PATTERN = re.compile(r"\b\d{9,18}\b")
+_EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 HIGH_IMPACT_UI_GUIDANCE: dict[str, str] = {
     "payroll.finalize": "Use HR-SCR-11 (Payroll) with Financial Administrator or CFO + step-up MFA.",
@@ -62,12 +63,13 @@ def bind_mcp_caller(caller: CallerIdentity, *, session_ref: str = "mcp-stateless
 
 
 def redact_ai_text(text: str) -> str:
-    """Redact statutory IDs, bank account numbers, and salary amounts from AI prompts/summaries."""
+    """Redact statutory IDs, emails, bank account numbers, and salary amounts from AI prompts/summaries."""
     if not text:
         return text
     step1 = redact_text(text)
     step2 = _CURRENCY_PATTERN.sub("[REDACTED_AMOUNT]", step1)
-    return _BANK_ACCOUNT_PATTERN.sub("[REDACTED_NUMBER]", step2)
+    step3 = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", step2)
+    return _BANK_ACCOUNT_PATTERN.sub("[REDACTED_NUMBER]", step3)
 
 
 def parse_mcp_uuid(raw: str, field: str) -> UUID:

@@ -29,6 +29,9 @@ async def list_checklist_templates(
     company_desigs = select(HrDesignations.designation_id).where(
         HrDesignations.company_id == caller.company_id
     )
+    company_users = select(HrEmployees.user_id).where(
+        HrEmployees.company_id == caller.company_id, HrEmployees.user_id.is_not(None)
+    )
     stmt = (
         select(HrChecklistTemplates)
         .where(
@@ -38,6 +41,11 @@ async def list_checklist_templates(
                 and_(
                     HrChecklistTemplates.branch_id.is_(None),
                     HrChecklistTemplates.designation_id.is_(None),
+                    or_(
+                        HrChecklistTemplates.created_by_user_id.is_(None),
+                        HrChecklistTemplates.created_by_user_id == caller.user_id,
+                        HrChecklistTemplates.created_by_user_id.in_(company_users),
+                    ),
                 ),
             )
         )

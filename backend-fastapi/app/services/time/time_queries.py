@@ -32,7 +32,7 @@ from app.models.h6_leave import (
 from app.pdp.rls import apply_caller_rls_context
 from app.schemas.time import LeaveBalanceSummaryOut
 from app.services.employee.directory import load_employee_and_primary_assignment
-from app.services.organisation.entities import load_branch_in_company
+from app.services.organisation.shared_offices import load_branch_in_company
 
 
 def _join_primary_assignment(stmt: Any) -> Any:
@@ -76,6 +76,22 @@ async def list_shifts(
     return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
 
 
+def _assert_shift_query_scope(
+    caller: CallerIdentity, branch_id: UUID | None, employee_id: UUID | None
+) -> None:
+    roles = set(caller.roles)
+    if roles & {"HR_ADMIN", "COO", "CEO"}:
+        return
+    if roles & {"BRANCH_MANAGER", "BRANCH_SUPERVISOR", "DEPARTMENT_HEAD", "DEPARTMENT_MANAGER"}:
+        if branch_id is not None and branch_id not in caller.assigned_branch_ids:
+            raise ForbiddenError("Cannot view shift assignments outside assigned branch scope.", code="OUT_OF_SCOPE")
+        return
+    if branch_id is not None:
+        raise ForbiddenError("Cannot query branch shift assignments.", code="OUT_OF_SCOPE")
+    if employee_id is not None and employee_id != caller.employee_id:
+        raise ForbiddenError("You can only view your own shift assignments.", code="OUT_OF_SCOPE")
+
+
 async def list_shift_assignments(
     session: AsyncSession,
     caller: CallerIdentity,
@@ -85,24 +101,28 @@ async def list_shift_assignments(
     limit: int = 100,
     offset: int = 0,
 ) -> list[HrShiftAssignments]:
+    await apply_caller_rls_context(session, caller)
+    _assert_shift_query_scope(caller, branch_id, employee_id)
     stmt = (
         select(HrShiftAssignments)
         .join(HrShifts, HrShifts.shift_id == HrShiftAssignments.shift_id)
         .where(HrShifts.company_id == caller.company_id)
         .order_by(HrShiftAssignments.valid_from.desc())
     )
+    if "HR_ADMIN" not in caller.roles and "COO" not in caller.roles and "CEO" not in caller.roles:
+        if employee_id is not None and employee_id != caller.employee_id:
+            _, assignment = await load_employee_and_primary_assignment(session, employee_id, company_id=caller.company_id)
+            _assert_can_view_employee_balances(caller, assignment)
+        elif "BRANCH_MANAGER" in caller.roles and caller.assigned_branch_ids:
+            stmt = stmt.where((HrShiftAssignments.branch_id.in_(caller.assigned_branch_ids)) | (HrShiftAssignments.employee_id == caller.employee_id))
+        elif caller.employee_id is not None:
+            stmt = stmt.where(HrShiftAssignments.employee_id == caller.employee_id)
+        else:
+            stmt = stmt.where(false())
     if branch_id is not None:
         stmt = stmt.where(HrShiftAssignments.branch_id == branch_id)
     if employee_id is not None:
         stmt = stmt.where(HrShiftAssignments.employee_id == employee_id)
-    elif "HR_ADMIN" not in caller.roles and "COO" not in caller.roles and caller.employee_id is not None:
-        if "BRANCH_MANAGER" in caller.roles and caller.assigned_branch_ids:
-            stmt = stmt.where(
-                (HrShiftAssignments.branch_id.in_(caller.assigned_branch_ids))
-                | (HrShiftAssignments.employee_id == caller.employee_id)
-            )
-        else:
-            stmt = stmt.where(HrShiftAssignments.employee_id == caller.employee_id)
     return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
 
 

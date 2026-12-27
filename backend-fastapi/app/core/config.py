@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     jwks_cache_ttl_seconds: int = 300
     jwks_refresh_cooldown_seconds: float = 5.0
     require_oidc_in_prod: bool = False
+    max_request_body_bytes: int = 1_048_576
 
     shared_core_base_url: str = ""
     crms_base_url: str = ""

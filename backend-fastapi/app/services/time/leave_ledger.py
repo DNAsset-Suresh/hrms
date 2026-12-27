@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
@@ -36,6 +36,7 @@ from app.services.time.leave_policies import (
     compute_working_days,
     load_leave_request_in_company,
 )
+from app.services.time.time_queries import _assert_can_view_employee_balances
 
 MAX_NON_HR_LEAVE_DAYS = Decimal("3.00")
 
@@ -67,12 +68,20 @@ async def _resolve_requested_days_and_lop(
 
     days_requested = Decimal("0.50") if payload.half_day_session else Decimal(len(working))
     balance = await compute_ledger_balance(session, caller.employee_id, payload.leave_type_id)  # type: ignore[arg-type]
+    pending_stmt = select(func.coalesce(func.sum(HrLeaveRequests.days_requested), Decimal("0.00"))).where(
+        HrLeaveRequests.employee_id == caller.employee_id,
+        HrLeaveRequests.leave_type_id == payload.leave_type_id,
+        HrLeaveRequests.request_status.in_(["PENDING", "RECOMMENDED"]),
+        HrLeaveRequests.is_loss_of_pay.is_(False),
+    )
+    reserved_pending = Decimal(str((await session.execute(pending_stmt)).scalar_one()))
+    available = balance - reserved_pending
     if not leave_type.is_paid:
         return days_requested, True
-    if balance < days_requested:
+    if available < days_requested:
         if not payload.confirm_loss_of_pay:
             raise ValidationAppError(
-                f"Insufficient leave balance ({balance} available, {days_requested} requested); confirm loss of pay."
+                f"Insufficient leave balance ({available} available, {days_requested} requested); confirm loss of pay."
             )
         return days_requested, True
     return days_requested, False
@@ -101,6 +110,7 @@ async def apply_leave(
     """Apply for leave, locking employee row to prevent overlapping/balance races."""
     if caller.employee_id is None:
         raise ForbiddenError("Employee profile required to apply for leave.")
+    await apply_caller_rls_context(session, caller)
     await load_employee_and_primary_assignment(
         session, caller.employee_id, company_id=caller.company_id, for_update=True
     )
@@ -137,7 +147,18 @@ async def apply_leave(
     return req
 
 
-# @nist ac-6 "Enforce SoD: employees cannot recommend their own leave request"
+async def _assert_leave_actor_abac(
+    session: AsyncSession, caller: CallerIdentity, employee_id: UUID
+) -> None:
+    if not isinstance(session, AsyncSession) or "HR_ADMIN" in caller.roles:
+        return
+    _, assignment = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id
+    )
+    _assert_can_view_employee_balances(caller, assignment)
+
+
+# @nist ac-6 "Enforce SoD & branch/dept ABAC on leave recommendation"
 async def recommend_leave(
     session: AsyncSession,
     caller: CallerIdentity,
@@ -145,6 +166,7 @@ async def recommend_leave(
     payload: LeaveRecommendRequest,
 ) -> HrLeaveRequests:
     """Record first-level leave recommendation inside caller's company."""
+    await apply_caller_rls_context(session, caller)
     req = await load_leave_request_in_company(
         session, leave_request_id, caller.company_id, for_update=True
     )
@@ -152,6 +174,7 @@ async def recommend_leave(
         raise ForbiddenError("Segregation of duties: cannot recommend own leave.", code="SOD_VIOLATION")
     if req.request_status != "PENDING":
         raise ConflictError("Only PENDING leave requests can be recommended.")
+    await _assert_leave_actor_abac(session, caller, req.employee_id)
 
     req.request_status = "RECOMMENDED" if payload.decision == "RECOMMENDED" else "REJECTED"
     session.add(
@@ -201,7 +224,7 @@ def _record_approved_leave_effects(
     )
 
 
-# @nist ac-6 "Enforce SoD and >3 days HR Admin approval threshold on leave decisions"
+# @nist ac-6 "Enforce SoD, ABAC scope, balance lock & >3 days HR Admin threshold on leave decisions"
 async def decide_leave(
     session: AsyncSession,
     caller: CallerIdentity,
@@ -209,6 +232,7 @@ async def decide_leave(
     payload: LeaveDecideRequest,
 ) -> HrLeaveRequests:
     """Finalise leave request, debit append-only ledger if paid, and emit LeaveApproved."""
+    await apply_caller_rls_context(session, caller)
     req = await load_leave_request_in_company(
         session, leave_request_id, caller.company_id, for_update=True
     )
@@ -221,6 +245,11 @@ async def decide_leave(
             "Leave requests exceeding 3 days require HR Admin approval.",
             code="MISSING_PERMISSION",
         )
+    await _assert_leave_actor_abac(session, caller, req.employee_id)
+    if isinstance(session, AsyncSession) and payload.decision == "APPROVED" and not req.is_loss_of_pay:
+        await load_employee_and_primary_assignment(session, req.employee_id, company_id=caller.company_id, for_update=True)
+        if await compute_ledger_balance(session, req.employee_id, req.leave_type_id) < req.days_requested:
+            raise ConflictError("Insufficient leave balance remaining to approve paid leave request.")
 
     req.request_status = payload.decision
     session.add(
@@ -244,6 +273,7 @@ async def cancel_leave(
     session: AsyncSession, caller: CallerIdentity, leave_request_id: UUID
 ) -> HrLeaveRequests:
     """Cancel a leave request and credit append-only reversal if previously approved."""
+    await apply_caller_rls_context(session, caller)
     req = await load_leave_request_in_company(
         session, leave_request_id, caller.company_id, for_update=True
     )
@@ -284,6 +314,7 @@ async def attach_leave_document(
     session: AsyncSession, caller: CallerIdentity, leave_request_id: UUID, payload: LeaveDocumentCreate
 ) -> HrLeaveDocuments:
     """Attach supporting/medical leave document to a company-scoped leave request."""
+    await apply_caller_rls_context(session, caller)
     req = await load_leave_request_in_company(session, leave_request_id, caller.company_id)
     if req.employee_id != caller.employee_id and "HR_ADMIN" not in caller.roles:
         raise ForbiddenError("Cannot attach documents to another employee's leave request.")

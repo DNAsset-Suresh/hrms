@@ -1,77 +1,85 @@
-"""Submodule B3.1 — Companies, branches, departments, and teams (Module H1)."""
+"""Submodule B3.1 — Companies and branches (Module H1)."""
 
 from __future__ import annotations
 
 from datetime import date
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import ConnectorBundle
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, NotFoundError, ValidationAppError
-from app.models.h1_org import HrBranches, HrCompanies, HrDepartments, HrTeams
+from app.db.session import apply_rls_context
+from app.models.h1_org import HrBranches, HrCompanies
 from app.models.h2_employees import HrEmployeeAssignments
-from app.schemas.org import BranchCreate, CompanyCreate, DepartmentCreate, TeamCreate
+from app.schemas.org import BranchCreate, CompanyCreate
+from app.services.organisation.setup_scope import (
+    load_branch_for_setup,
+    resolve_setup_company,
+)
+from app.services.organisation.shared_offices import (
+    enqueue_branch_event,
+    map_org_integrity_error,
+    validate_company_holiday_calendar,
+    validate_shared_office_for_branch,
+)
 from app.services.outbox import enqueue_outbox_event
 
-MAX_DEPARTMENT_DEPTH = 6
 
-
-def validate_department_tree_link(
-    parent_map: dict[UUID, UUID | None],
-    *,
-    branch_map: dict[UUID, UUID],
-    branch_id: UUID,
-    parent_department_id: UUID | None,
-    self_department_id: UUID | None = None,
-) -> int:
-    """Validate parent branch consistency, cycle freedom, and depth <= 6 (HR-FR-002)."""
-    if parent_department_id is None:
-        return 1
-    if parent_department_id not in branch_map:
-        raise NotFoundError("Parent department")
-    if branch_map[parent_department_id] != branch_id:
-        raise ValidationAppError("Parent department must belong to the same branch.")
-
-    depth = 1
-    visited: set[UUID] = {self_department_id} if self_department_id is not None else set()
-    cursor: UUID | None = parent_department_id
-    while cursor is not None:
-        if cursor in visited:
-            raise ValidationAppError("Department hierarchy cannot contain cycles.")
-        visited.add(cursor)
-        depth += 1
-        if depth > MAX_DEPARTMENT_DEPTH:
-            raise ValidationAppError(f"Department tree depth cannot exceed {MAX_DEPARTMENT_DEPTH}.")
-        cursor = parent_map.get(cursor)
-    return depth
-
-
-async def load_branch_in_company(
+async def _flush_initial_head_office(
     session: AsyncSession,
-    branch_id: UUID,
-    company_id: UUID,
-    *,
-    for_update: bool = False,
-) -> HrBranches:
-    """Fetch a branch verifying company tenant ownership, optionally locking the row."""
-    stmt = select(HrBranches).where(
-        HrBranches.branch_id == branch_id,
-        HrBranches.company_id == company_id,
+    caller_user_id: UUID,
+    company: HrCompanies,
+    payload: CompanyCreate,
+) -> None:
+    if payload.head_office is None:
+        return
+    ho = payload.head_office
+    ho_branch = HrBranches(
+        company_id=company.company_id,
+        office_id=ho.office_id,
+        branch_code=ho.branch_code.strip().upper(),
+        branch_name=ho.branch_name.strip(),
+        is_head_office=True,
+        reporting_pattern="HEAD_OFFICE",
+        opened_on=ho.opened_on,
+        branch_status="ACTIVE",
+        created_by_user_id=caller_user_id,
     )
-    if for_update:
-        stmt = stmt.with_for_update()
-    branch = (await session.execute(stmt)).scalar_one_or_none()
-    if branch is None:
-        raise NotFoundError("Branch")
-    return branch
+    session.add(ho_branch)
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise map_org_integrity_error(exc) from None
+    enqueue_branch_event(session, ho_branch, event_type="BranchCreated")
 
 
-async def create_company(
-    session: AsyncSession, caller: CallerIdentity, payload: CompanyCreate
-) -> HrCompanies:
-    """Create a legal company mapped to a shared platform organisation ID."""
+async def _commit_org_changes(session: AsyncSession) -> None:
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise map_org_integrity_error(exc) from None
+
+
+async def _validate_company_create(
+    session: AsyncSession, payload: CompanyCreate, connectors: ConnectorBundle | None
+) -> None:
+    if payload.head_office is not None:
+        if payload.head_office.holiday_calendar_id is not None:
+            raise ValidationAppError(
+                "Cannot reference an existing holiday calendar when creating a new company.",
+                code="INVALID_HOLIDAY_CALENDAR",
+            )
+        await validate_shared_office_for_branch(
+            connectors,
+            office_id=payload.head_office.office_id,
+            expected_organisation_id=payload.organisation_id,
+        )
     code = payload.company_code.upper()
     existing = (
         await session.execute(
@@ -82,33 +90,61 @@ async def create_company(
         )
     ).scalar_one_or_none()
     if existing is not None:
-        raise ConflictError("Company code or shared organisation_id already exists.")
+        raise ConflictError("Company code or shared organisation_id already exists.", code="COMPANY_CONFLICT")
 
+
+async def create_company(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    payload: CompanyCreate,
+    *,
+    connectors: ConnectorBundle | None = None,
+) -> HrCompanies:
+    """Create a legal company, optionally provisioning its initial Head Office atomically."""
+    await _validate_company_create(session, payload, connectors)
     company = HrCompanies(
         organisation_id=payload.organisation_id,
-        company_code=code,
+        company_code=payload.company_code.upper(),
         legal_name=payload.legal_name,
         payroll_currency=payload.payroll_currency.upper(),
-        company_status="ACTIVE",
+        company_status="ACTIVE" if payload.head_office is not None else "PLANNED",
         created_by_user_id=caller.user_id,
     )
     session.add(company)
-    await session.commit()
+    await session.flush()
+    enqueue_outbox_event(
+        session,
+        aggregate_type="COMPANY",
+        aggregate_id=company.company_id,
+        event_type="CompanyCreated",
+        payload={
+            "company_id": company.company_id,
+            "organisation_id": company.organisation_id,
+            "company_code": company.company_code,
+            "company_status": company.company_status,
+        },
+    )
+    await _flush_initial_head_office(session, caller.user_id, company, payload)
+    await _commit_org_changes(session)
     await session.refresh(company)
     return company
 
 
 async def list_companies(
-    session: AsyncSession, *, limit: int = 100, offset: int = 0
+    session: AsyncSession,
+    *,
+    company_id: UUID | None = None,
+    first_company_id: UUID | None = None,
+    limit: int = 100,
+    offset: int = 0,
 ) -> list[HrCompanies]:
-    """List legal companies with deterministic ordering and pagination bounds."""
-    stmt = (
-        select(HrCompanies)
-        .order_by(HrCompanies.company_code.asc())
-        .limit(limit)
-        .offset(offset)
+    """List one company or all of them, with `first_company_id` leading the page."""
+    stmt = select(HrCompanies).order_by(
+        (HrCompanies.company_id == first_company_id).desc(), HrCompanies.company_code.asc()
     )
-    return list((await session.execute(stmt)).scalars().all())
+    if company_id is not None:
+        stmt = stmt.where(HrCompanies.company_id == company_id)
+    return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
 
 
 async def _assert_branch_uniqueness(session: AsyncSession, payload: BranchCreate) -> None:
@@ -122,24 +158,28 @@ async def _assert_branch_uniqueness(session: AsyncSession, payload: BranchCreate
             )
         ).scalar_one_or_none()
         if existing_ho is not None:
-            raise ConflictError("Company already has a Head Office branch.")
+            raise ConflictError("Company already has a Head Office branch.", code="HEAD_OFFICE_ALREADY_EXISTS")
 
-    duplicate = (
+    dup_office = (
         await session.execute(
-            select(HrBranches.branch_id).where(
-                (HrBranches.office_id == payload.office_id)
-                | (HrBranches.branch_code == payload.branch_code.upper())
-            )
+            select(HrBranches.branch_id).where(HrBranches.office_id == payload.office_id)
         )
     ).scalar_one_or_none()
-    if duplicate is not None:
-        raise ConflictError("Branch code or shared office_id is already mapped.")
+    if dup_office is not None:
+        raise ConflictError("Shared office_id is already mapped to an HRMS branch.", code="OFFICE_ALREADY_MAPPED")
+
+    dup_code = (
+        await session.execute(
+            select(HrBranches.branch_id).where(HrBranches.branch_code == payload.branch_code.upper())
+        )
+    ).scalar_one_or_none()
+    if dup_code is not None:
+        raise ConflictError("Branch code already exists.", code="BRANCH_CODE_EXISTS")
 
 
-async def create_branch(
-    session: AsyncSession, caller: CallerIdentity, payload: BranchCreate
+async def _insert_branch_locked(
+    session: AsyncSession, caller: CallerIdentity, company: HrCompanies, payload: BranchCreate
 ) -> HrBranches:
-    """Create a branch mapped to shared office_id and enqueue BranchCreated outbox event."""
     await _assert_branch_uniqueness(session, payload)
     branch = HrBranches(
         company_id=payload.company_id,
@@ -148,182 +188,115 @@ async def create_branch(
         branch_name=payload.branch_name,
         is_head_office=payload.is_head_office,
         reporting_pattern=payload.reporting_pattern,
+        holiday_calendar_id=payload.holiday_calendar_id,
         opened_on=payload.opened_on,
-        branch_status="ACTIVE",
+        branch_status=payload.branch_status,
         created_by_user_id=caller.user_id,
     )
     session.add(branch)
-    await session.flush()
-    enqueue_outbox_event(
-        session,
-        aggregate_type="BRANCH",
-        aggregate_id=branch.branch_id,
-        event_type="BranchCreated",
-        payload={
-            "branch_id": branch.branch_id,
-            "company_id": branch.company_id,
-            "office_id": branch.office_id,
-            "branch_code": branch.branch_code,
-            "branch_status": branch.branch_status,
-        },
-    )
-    await session.commit()
+    if payload.is_head_office and company.company_status == "PLANNED":
+        company.company_status = "ACTIVE"
+    try:
+        await session.flush()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise map_org_integrity_error(exc) from None
+    enqueue_branch_event(session, branch, event_type="BranchCreated")
+    await _commit_org_changes(session)
     await session.refresh(branch)
     return branch
+
+
+async def create_branch(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    payload: BranchCreate,
+    *,
+    connectors: ConnectorBundle | None = None,
+) -> HrBranches:
+    """Create a branch mapped to active shared office_id and enqueue BranchCreated outbox event."""
+    resolve_setup_company(caller, payload.company_id)
+    company_org = (
+        await session.execute(
+            select(HrCompanies.organisation_id).where(HrCompanies.company_id == payload.company_id)
+        )
+    ).scalar_one_or_none()
+    if company_org is None:
+        raise NotFoundError("Company")
+
+    await validate_shared_office_for_branch(
+        connectors, office_id=payload.office_id, expected_organisation_id=company_org
+    )
+    await validate_company_holiday_calendar(session, payload.company_id, payload.holiday_calendar_id)
+
+    company = (
+        await session.execute(
+            select(HrCompanies).where(HrCompanies.company_id == payload.company_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if company is None:
+        raise NotFoundError("Company")
+    return await _insert_branch_locked(session, caller, company, payload)
 
 
 async def close_branch(
     session: AsyncSession, caller: CallerIdentity, branch_id: UUID, closed_on: date
 ) -> HrBranches:
-    """Close a branch in the caller's company after verifying no active employees remain."""
-    branch = await load_branch_in_company(session, branch_id, caller.company_id, for_update=True)
+    """Close a non-Head-Office branch after verifying no active employees remain."""
+    branch = await load_branch_for_setup(session, caller, branch_id, for_update=True)
+    if branch.is_head_office:
+        raise ConflictError(
+            "Active Head Office branch cannot be closed.",
+            code="HEAD_OFFICE_CLOSURE_FORBIDDEN",
+        )
+    if branch.opened_on is not None and closed_on < branch.opened_on:
+        raise ValidationAppError("closed_on cannot precede branch opened_on date.")
+
+    # Assignments are row-secured by company, so look them up as the branch's company.
+    await apply_rls_context(session, company_id=branch.company_id, branch_ids=["*"])
     active_assignment = (
         await session.execute(
             select(HrEmployeeAssignments.assignment_id)
             .where(
                 HrEmployeeAssignments.branch_id == branch_id,
-                HrEmployeeAssignments.valid_until.is_(None),
+                or_(
+                    HrEmployeeAssignments.valid_until.is_(None),
+                    HrEmployeeAssignments.valid_until >= date.today(),
+                ),
             )
             .limit(1)
         )
     ).scalar_one_or_none()
     if active_assignment is not None:
-        raise ConflictError("Cannot close a branch that still has active assigned employees.")
+        raise ConflictError(
+            "Cannot close a branch that still has active assigned employees.",
+            code="BRANCH_HAS_ACTIVE_EMPLOYEES",
+        )
 
     branch.branch_status = "CLOSED"
     branch.closed_on = closed_on
-    enqueue_outbox_event(
-        session,
-        aggregate_type="BRANCH",
-        aggregate_id=branch.branch_id,
-        event_type="BranchChanged",
-        payload={
-            "branch_id": branch.branch_id,
-            "company_id": branch.company_id,
-            "branch_status": branch.branch_status,
-            "closed_on": closed_on.isoformat(),
-        },
-    )
+    enqueue_branch_event(session, branch, event_type="BranchChanged")
     await session.commit()
     await session.refresh(branch)
     return branch
 
 
 async def list_branches(
-    session: AsyncSession, company_id: UUID, *, limit: int = 100, offset: int = 0
-) -> list[HrBranches]:
-    """List company branches with deterministic ordering and pagination bounds."""
-    stmt = (
-        select(HrBranches)
-        .where(HrBranches.company_id == company_id)
-        .order_by(HrBranches.branch_code.asc())
-        .limit(limit)
-        .offset(offset)
-    )
-    return list((await session.execute(stmt)).scalars().all())
-
-
-async def create_department(
-    session: AsyncSession, caller: CallerIdentity, payload: DepartmentCreate
-) -> HrDepartments:
-    """Create a branch department enforcing parent tree depth <= 6 and cycle freedom."""
-    await load_branch_in_company(session, payload.branch_id, payload.company_id)
-    branch_depts = (
-        await session.execute(
-            select(HrDepartments).where(HrDepartments.company_id == payload.company_id)
-        )
-    ).scalars().all()
-    validate_department_tree_link(
-        {d.department_id: d.parent_department_id for d in branch_depts},
-        branch_map={d.department_id: d.branch_id for d in branch_depts},
-        branch_id=payload.branch_id,
-        parent_department_id=payload.parent_department_id,
-    )
-    code = payload.department_code.upper()
-    if any(d.branch_id == payload.branch_id and d.department_code == code for d in branch_depts):
-        raise ConflictError("Department code already exists in this branch.")
-
-    dept = HrDepartments(
-        company_id=payload.company_id,
-        branch_id=payload.branch_id,
-        parent_department_id=payload.parent_department_id,
-        department_code=code,
-        department_name=payload.department_name,
-        valid_from=payload.valid_from,
-        created_by_user_id=caller.user_id,
-    )
-    session.add(dept)
-    await session.flush()
-    enqueue_outbox_event(
-        session,
-        aggregate_type="DEPARTMENT",
-        aggregate_id=dept.department_id,
-        event_type="DepartmentChanged",
-        payload={"department_id": dept.department_id, "branch_id": dept.branch_id},
-    )
-    await session.commit()
-    await session.refresh(dept)
-    return dept
-
-
-async def list_departments(
     session: AsyncSession,
-    branch_id: UUID | None = None,
-    *,
-    company_id: UUID | None = None,
-    limit: int = 100,
-    offset: int = 0,
-) -> list[HrDepartments]:
-    """List departments scoped by company/branch with deterministic pagination."""
-    stmt = select(HrDepartments).order_by(HrDepartments.department_code.asc())
-    if company_id is not None:
-        stmt = stmt.where(HrDepartments.company_id == company_id)
-    if branch_id is not None:
-        stmt = stmt.where(HrDepartments.branch_id == branch_id)
-    return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
-
-
-async def create_team(session: AsyncSession, caller: CallerIdentity, payload: TeamCreate) -> HrTeams:
-    """Create a team under a department owned by the caller's company."""
-    dept = (
-        await session.execute(
-            select(HrDepartments.department_id).where(
-                HrDepartments.department_id == payload.department_id,
-                HrDepartments.company_id == caller.company_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if dept is None:
-        raise NotFoundError("Department")
-
-    team = HrTeams(
-        department_id=payload.department_id,
-        team_name=payload.team_name,
-        lead_position_id=payload.lead_position_id,
-        is_active=True,
-        created_by_user_id=caller.user_id,
-    )
-    session.add(team)
-    await session.commit()
-    await session.refresh(team)
-    return team
-
-
-async def list_teams(
-    session: AsyncSession,
-    *,
     company_id: UUID,
-    department_id: UUID | None = None,
+    *,
+    branch_status: str | None = None,
+    allowed_branch_ids: tuple[UUID, ...] | None = None,
     limit: int = 100,
     offset: int = 0,
-) -> list[HrTeams]:
-    """List teams scoped to caller company with optional department filter."""
-    stmt = (
-        select(HrTeams)
-        .join(HrDepartments, HrDepartments.department_id == HrTeams.department_id)
-        .where(HrDepartments.company_id == company_id)
-        .order_by(HrTeams.team_name.asc())
-    )
-    if department_id is not None:
-        stmt = stmt.where(HrTeams.department_id == department_id)
+) -> list[HrBranches]:
+    """List company branches with deterministic ordering, ABAC filtering, and pagination."""
+    stmt = select(HrBranches).where(HrBranches.company_id == company_id)
+    if branch_status is not None:
+        stmt = stmt.where(HrBranches.branch_status == branch_status)
+    if allowed_branch_ids is not None:
+        if not allowed_branch_ids:
+            return []
+        stmt = stmt.where(HrBranches.branch_id.in_(allowed_branch_ids))
+    stmt = stmt.order_by(HrBranches.is_head_office.desc(), HrBranches.branch_code.asc())
     return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())

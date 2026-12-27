@@ -232,15 +232,13 @@ export function Approvals() {
                     >
                       Approve
                     </button>
-                    {r.kind !== 'role_mapping' && (
-                      <button
-                        type="button"
-                        className="btn sm"
-                        onClick={() => setDialog({ action: 'REJECT', item: r })}
-                      >
-                        Reject
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => setDialog({ action: 'REJECT', item: r })}
+                    >
+                      Reject
+                    </button>
                   </div>
                 ) : null,
             },

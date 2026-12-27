@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import DEV_SESSION_COOKIE_NAME, CallerIdentity, get_caller_identity
 from app.core.config import get_settings
+from app.core.security_guards import revoke_session_token
 from app.db.session import get_db
 from app.schemas.auth import AuthMeOut, DevPersonaOption, DevSessionCreateRequest, LogoutOut
 from app.services.auth_session import (
@@ -59,7 +60,8 @@ async def create_dev_session_route(
 
 
 @router.post("/logout", response_model=LogoutOut)
-async def logout_route(response: Response) -> LogoutOut:
-    """Clear any active development session cookie."""
+async def logout_route(request: Request, response: Response) -> LogoutOut:
+    """Revoke any active development session cookie server-side and clear browser cookie."""
+    revoke_session_token(request.cookies.get(DEV_SESSION_COOKIE_NAME), ttl_seconds=SESSION_TTL_SECONDS)
     response.delete_cookie(key=DEV_SESSION_COOKIE_NAME, path="/")
     return LogoutOut(logged_out=True)

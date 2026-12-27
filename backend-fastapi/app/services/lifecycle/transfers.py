@@ -11,11 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.connectors.protocols import ConnectorBundle
 from app.core.auth import CallerIdentity
-from app.core.errors import ConflictError, ValidationAppError
-from app.models.h1_org import HrReportingLines
-from app.models.h2_employees import HrEmployeeAssignments
+from app.core.errors import ConflictError, NotFoundError, ValidationAppError
+from app.models.h1_org import HrBranches, HrDepartments, HrReportingLines
+from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h4_lifecycle import HrAccessProvisioningRequests, HrLifecycleEvents
 from app.models.h12_district import HrAccessGrants
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.lifecycle import LifecycleEventOut
 from app.services.lifecycle.connectors import (
     MoverDispatchRequest,
@@ -28,6 +29,8 @@ from app.services.lifecycle.events import (
     snapshot_current_assignment_and_manager,
     to_lifecycle_event_out,
 )
+from app.services.organisation.departments import assert_unit_accepts_people
+from app.services.organisation.designations import assert_designation_assignable
 from app.services.outbox import enqueue_outbox_event
 
 _ASSIGNMENT_CHANGE_KEYS = frozenset({
@@ -55,6 +58,38 @@ def _resolve_opt_uuid(
     return current_value
 
 
+def _resolve_position(
+    current: HrEmployeeAssignments | None,
+    to_values: dict[str, Any],
+    new_branch: UUID,
+    new_department: UUID | None,
+) -> UUID | None:
+    """A position belongs to a branch and department, so it is not carried out of them."""
+    same_unit = current is not None and (current.branch_id, current.department_id) == (new_branch, new_department)
+    return _resolve_opt_uuid(to_values, "position_id", current.position_id if current and same_unit else None)
+
+
+async def _resolve_unit(
+    session: AsyncSession,
+    current: HrEmployeeAssignments | None,
+    to_values: dict[str, Any],
+    new_branch: UUID,
+) -> tuple[UUID | None, UUID | None]:
+    """Keep the department and team only while the unit above them is unchanged, then check them."""
+    old_branch = current.branch_id if current else None
+    old_department = current.department_id if current else None
+    old_team = current.team_id if current else None
+    moved = new_branch != old_branch
+    department_id = _resolve_opt_uuid(to_values, "department_id", None if moved else old_department)
+    team_kept = not moved and department_id == old_department
+    team_id = _resolve_opt_uuid(to_values, "team_id", old_team if team_kept else None)
+    if moved or department_id != old_department or team_id != old_team:
+        await assert_unit_accepts_people(
+            session, branch_id=new_branch, department_id=department_id, team_id=team_id
+        )
+    return department_id, team_id
+
+
 async def _apply_assignment_change(
     session: AsyncSession,
     *,
@@ -77,14 +112,15 @@ async def _apply_assignment_change(
     if new_branch is None or new_desig is None:
         raise ValidationAppError("Lifecycle assignment change requires branch_id and designation_id.")
 
+    department_id, team_id = await _resolve_unit(session, current_assignment, to_values, new_branch)
     session.add(
         HrEmployeeAssignments(
             employee_id=event.employee_id,
             branch_id=new_branch,
-            department_id=_resolve_opt_uuid(to_values, "department_id", current_assignment.department_id if current_assignment else None),
-            team_id=_resolve_opt_uuid(to_values, "team_id", current_assignment.team_id if current_assignment else None),
+            department_id=department_id,
+            team_id=team_id,
             designation_id=new_desig,
-            position_id=_resolve_opt_uuid(to_values, "position_id", current_assignment.position_id if current_assignment else None),
+            position_id=_resolve_position(current_assignment, to_values, new_branch, department_id),
             grade_id=_resolve_opt_uuid(to_values, "grade_id", current_assignment.grade_id if current_assignment else None),
             is_primary=True,
             valid_from=event.effective_date,
@@ -325,6 +361,39 @@ async def _execute_mover_mutations(
     return prov_id, rotated_grants, arrears, to_val
 
 
+async def _validate_mover_target_refs(
+    session: AsyncSession, company_id: UUID, to_val: dict[str, Any], *, employee_id: UUID
+) -> None:
+    if to_val.get("branch_id") is not None:
+        bid = _parse_uuid(to_val["branch_id"], field="branch_id")
+        branch_status = (
+            await session.execute(
+                select(HrBranches.branch_status).where(
+                    HrBranches.branch_id == bid,
+                    HrBranches.company_id == company_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if branch_status is None:
+            raise NotFoundError("Branch")
+        if branch_status != "ACTIVE":
+            raise ConflictError(
+                "Branch is not active for employee assignments.",
+                code="BRANCH_NOT_ACTIVE",
+            )
+    if to_val.get("designation_id") is not None:
+        did = _parse_uuid(to_val["designation_id"], field="designation_id")
+        await assert_designation_assignable(session, company_id, did, held_by_employee_id=employee_id)
+    if to_val.get("department_id") is not None:
+        dep_id = _parse_uuid(to_val["department_id"], field="department_id")
+        if (await session.execute(select(HrDepartments.department_id).where(HrDepartments.department_id == dep_id, HrDepartments.company_id == company_id))).scalar_one_or_none() is None:
+            raise NotFoundError("Department")
+    if to_val.get("manager_employee_id") is not None:
+        mid = _parse_uuid(to_val["manager_employee_id"], field="manager_employee_id")
+        if (await session.execute(select(HrEmployees.employee_id).where(HrEmployees.employee_id == mid, HrEmployees.company_id == company_id))).scalar_one_or_none() is None:
+            raise NotFoundError("Manager employee")
+
+
 async def apply_lifecycle_event(
     session: AsyncSession,
     caller: CallerIdentity,
@@ -333,9 +402,16 @@ async def apply_lifecycle_event(
     connectors: ConnectorBundle | None = None,
 ) -> LifecycleEventOut:
     """Apply an approved lifecycle event, update effective-dated rows, and raise MOVER access."""
+    await apply_caller_rls_context(session, caller)
     event = await load_event_in_company(session, lifecycle_event_id, caller.company_id, for_update=True)
     if event.event_status != "APPROVED":
         raise ConflictError("Only APPROVED lifecycle events can be applied.")
+    await _validate_mover_target_refs(
+        session,
+        caller.company_id,
+        event.to_values if isinstance(event.to_values, dict) else {},
+        employee_id=event.employee_id,
+    )
 
     now = datetime.now(UTC)
     prov_id, rotated_grants, arrears, to_val = await _execute_mover_mutations(

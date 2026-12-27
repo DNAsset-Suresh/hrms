@@ -11,6 +11,13 @@ from app.core.logging import get_correlation_id
 from app.models.outbox import HrOutboxEvent
 
 _FORBIDDEN_EVENT_KEYS = frozenset({
+    "password",
+    "secret",
+    "token",
+    "authorization",
+    "ifsc",
+    "ifsc_code",
+    "account_token",
     "annual_ctc",
     "salary",
     "gross_pay",
@@ -27,6 +34,7 @@ _FORBIDDEN_EVENT_KEYS = frozenset({
     "bank_account",
     "account_number",
     "medical",
+    "medical_notes",
     "diagnosis",
     "medical_certificate",
 })

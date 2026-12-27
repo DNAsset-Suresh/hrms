@@ -27,7 +27,7 @@ export function Compensation() {
   const { t } = useI18n();
   const toast = useToast();
   const queryClient = useQueryClient();
-  const canConfigure = me.user.role === 'hr' || me.user.permissions.includes('payroll.configure');
+  const canConfigure = me.user.permissions.includes('payroll.configure');
   const canReadPayroll = me.user.permissions.includes('payroll.configure') || me.user.permissions.includes('payroll.view');
 
   const [tab, setTab] = useState<CompTab>('calculator');

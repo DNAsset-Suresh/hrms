@@ -207,7 +207,7 @@ async def test_pg19_auth_me_hydrates_scopes_role_mappings_and_separated_lockout(
             s.add(HrDepartments(department_id=dept_parent, company_id=cid, branch_id=branch_id, department_code="OPS", department_name="Operations", valid_from=date(2027, 1, 1)))
             await s.flush()
             s.add(HrDepartments(department_id=dept_child, company_id=cid, branch_id=branch_id, parent_department_id=dept_parent, department_code="OPS-FLD", department_name="Field Ops", valid_from=date(2027, 1, 1)))
-            s.add(HrRoleMappings(designation_id=desig_id, unit_type="ANY", shared_role_id=uuid4(), scope_code="BRANCH", allowed_classes=["PUBLIC_DIRECTORY", "INTERNAL"], denied_classes=["RESTRICTED_LEGAL"], version_no=1, approved_by_user_id=uuid4(), valid_from=date(2026, 1, 1)))
+            s.add(HrRoleMappings(designation_id=desig_id, unit_type="ANY", shared_role_id=uuid4(), role_code="BRANCH_MANAGER", mapping_status="APPROVED", proposed_by_user_id=uuid4(), scope_code="BRANCH", allowed_classes=["PUBLIC_DIRECTORY", "INTERNAL"], denied_classes=["RESTRICTED_LEGAL"], version_no=1, approved_by_user_id=uuid4(), valid_from=date(2026, 1, 1)))
 
             await apply_rls_context(s, company_id=cid, branch_ids=["*"])
             s.add_all([

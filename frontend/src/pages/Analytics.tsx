@@ -20,7 +20,7 @@ import {
   type ReportingSliceOut,
 } from '../services/api/insights';
 import type { BranchOut, DepartmentOut } from '../services/api/org';
-import { fdate } from '../services/format';
+import { fdate, sanitizeCsvCell } from '../services/format';
 
 function sliceValue(slice: ReportingSliceOut): number {
   const raw = slice.metric_value ?? slice.value ?? slice.group_size ?? 0;
@@ -45,7 +45,7 @@ function exportBreakdownCsv(
   byBranch: readonly (readonly [string, number])[],
   byDept: readonly (readonly [string, number])[],
 ): void {
-  const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const esc = (v: unknown) => `"${sanitizeCsvCell(v).replace(/"/g, '""')}"`;
   const lines = [
     ['Section', 'Scope', 'Headcount'].map(esc).join(','),
     ...byBranch.map(([k, v]) => ['By Branch', k, v].map(esc).join(',')),

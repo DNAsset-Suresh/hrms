@@ -17,8 +17,6 @@ from app.models.h1_org import HrBranches, HrDepartments, HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h10_governance import HrRoleMappings
 
-PENDING_APPROVAL_USER_ID = UUID("00000000-0000-0000-0000-000000000000")
-
 
 def _collect_department_subtree(
     dept_rows: list[tuple[UUID, UUID | None]], roots: set[UUID]
@@ -45,21 +43,30 @@ def _collect_department_subtree(
     return tuple(ordered)
 
 
+def _roles_under_several_titles(mappings: Sequence[HrRoleMappings]) -> set[str]:
+    titles: dict[str, set[UUID]] = {}
+    for mapping in mappings:
+        if mapping.role_code is not None:
+            titles.setdefault(mapping.role_code, set()).add(mapping.designation_id)
+    return {role for role, ids in titles.items() if len(ids) > 1}
+
+
 async def load_approved_role_mappings(
     session: AsyncSession,
     *,
     company_id: UUID,
     designation_id: UUID | None = None,
     unit_types: tuple[str, ...] = ("BRANCH", "HEAD_OFFICE", "ANY"),
+    held_roles: tuple[str, ...] | None = None,
 ) -> tuple[tuple[RoleMappingOverride, ...], tuple[str, ...]]:
     """Load latest active approved HrRoleMappings as immutable RoleMappingOverride entries."""
     now = datetime.now(UTC)
     stmt = (
-        select(HrRoleMappings, HrDesignations.designation_code)
+        select(HrRoleMappings)
         .join(HrDesignations, HrDesignations.designation_id == HrRoleMappings.designation_id)
         .where(
             HrDesignations.company_id == company_id,
-            HrRoleMappings.approved_by_user_id != PENDING_APPROVAL_USER_ID,
+            HrRoleMappings.mapping_status == "APPROVED",
             HrRoleMappings.valid_from <= now,
             or_(HrRoleMappings.valid_until.is_(None), HrRoleMappings.valid_until > now),
             HrRoleMappings.unit_type.in_(unit_types),
@@ -68,20 +75,27 @@ async def load_approved_role_mappings(
     )
     if designation_id is not None:
         stmt = stmt.where(HrRoleMappings.designation_id == designation_id)
-    rows = (await session.execute(stmt)).all()
+    mappings = (await session.execute(stmt)).scalars().all()
+    if held_roles is not None:
+        mappings = [m for m in mappings if m.role_code is None or m.role_code in held_roles]
+    # Without a title (policy tester), never mix the rules of two titles for one role.
+    mixed = _roles_under_several_titles(mappings) if designation_id is None and held_roles is not None else set()
     overrides_by_role: dict[str, RoleMappingOverride] = {}
     denies: set[str] = set()
-    for mapping, desig_code in rows:
-        role_code = str(desig_code).upper()
-        if role_code in overrides_by_role:
+    # A mapping for this kind of unit wins over a general (ANY) one, then the newest version.
+    for mapping in sorted(mappings, key=lambda m: m.unit_type == "ANY"):
+        if mapping.role_code in mixed:
             continue
-        allowed = tuple(str(x) for x in (mapping.allowed_classes or []))
+        # A mapping only restricts or re-scopes a role; it never gives the caller one.
         denied = tuple(str(x) for x in (mapping.denied_classes or []))
         denies.update(denied)
+        role_code = mapping.role_code
+        if role_code is None or role_code in overrides_by_role:
+            continue
         overrides_by_role[role_code] = RoleMappingOverride(
             role_code=role_code,
             scope_code=str(mapping.scope_code),
-            allowed_classes=allowed,
+            allowed_classes=tuple(str(x) for x in (mapping.allowed_classes or [])),
             denied_classes=denied,
             version_no=mapping.version_no,
         )
@@ -132,7 +146,8 @@ async def _hydrate_active_employee(
     unit_types = await _resolve_assignment_unit_types(session, assignments)
     overrides, db_denies = (
         await load_approved_role_mappings(
-            session, company_id=base.company_id, designation_id=primary_desig, unit_types=unit_types
+            session, company_id=base.company_id, designation_id=primary_desig, unit_types=unit_types,
+            held_roles=base.roles,
         )
         if primary_desig is not None
         else ((), ())

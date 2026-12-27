@@ -25,6 +25,7 @@ from app.models.h3_talent import (
     HrRequisitions,
 )
 from app.models.h4_lifecycle import HrAccessProvisioningRequests, HrLifecycleEvents
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.talent import (
     ChecklistItemCompleteRequest,
     ChecklistTemplateCreate,
@@ -32,7 +33,8 @@ from app.schemas.talent import (
 )
 from app.services.employee.directory import load_employee_and_primary_assignment
 from app.services.employee.validators import assert_unique_employee_identity
-from app.services.organisation import load_branch_in_company
+from app.services.organisation import assert_unit_accepts_people, load_branch_in_company
+from app.services.organisation.designations import assert_designation_assignable
 from app.services.outbox import enqueue_outbox_event
 
 logger = get_logger(__name__)
@@ -207,7 +209,8 @@ async def create_prejoining_from_offer(
     )
     session.add(emp)
     await session.flush()
-
+    await assert_unit_accepts_people(session, branch_id=requisition.branch_id, department_id=requisition.department_id, team_id=None)
+    await assert_designation_assignable(session, caller.company_id, offer.designation_id)
     session.add(
         HrEmployeeAssignments(
             employee_id=emp.employee_id,
@@ -264,6 +267,7 @@ async def complete_checklist_item(
     payload: ChecklistItemCompleteRequest,
 ) -> HrChecklistItems:
     """Complete a company-scoped checklist item after verifying evidence rules."""
+    await apply_caller_rls_context(session, caller)
     item, checklist = await _load_checklist_item_in_company(session, caller, item_id)
     if item.item_status != "OPEN":
         raise ConflictError("Checklist item has already been finalised.")
@@ -412,6 +416,7 @@ async def activate_joiner(
     connectors: ConnectorBundle | None = None,
 ) -> HrAccessProvisioningRequests:
     """Activate PRE_JOINING employee in caller's company and emit JOINER provisioning request."""
+    await apply_caller_rls_context(session, caller)
     emp, _ = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id, for_update=True
     )
