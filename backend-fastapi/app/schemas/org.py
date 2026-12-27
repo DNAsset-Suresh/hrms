@@ -289,8 +289,14 @@ class PositionCreate(BaseModel):
     team_id: UUID | None = None
     grade_id: UUID | None = None
     reports_to_position_id: UUID | None = None
-    position_status: PositionStatus = "VACANT"
+    # FILLED and CLOSED are never typed in: the system and the close action set them (ADR-0029).
+    position_status: Literal["VACANT", "FROZEN"] = "VACANT"
     valid_from: date
+
+
+class PositionUpdate(BaseModel):
+    grade_id: UUID | None = None
+    reports_to_position_id: UUID | None = None
 
 
 class PositionOut(BaseModel):
@@ -308,6 +314,7 @@ class PositionOut(BaseModel):
     position_status: str
     valid_from: date
     valid_until: date | None
+    reserved: bool = False
 
 
 class ReportingLineCreate(BaseModel):

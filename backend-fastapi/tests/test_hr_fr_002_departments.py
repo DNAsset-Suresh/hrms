@@ -355,7 +355,7 @@ async def test_closing_a_vacant_position_frees_the_department(env: Env) -> None:
     department = await _new_dept(env)
     position = await _new_position(env, department)
     url = f"{_ORG}/positions/{position}/close"
-    assert (await env.client.post(url, headers=_headers(env.company))).status_code == 403
+    assert (await env.client.post(url, headers=_headers(env.company, "EMPLOYEE"))).status_code == 403
     closed = await env.client.post(url, headers=_headers(env.company, "OVERALL_ADMIN"))
     assert closed.status_code == 200, closed.text
     assert closed.json()["position_status"] == "CLOSED"

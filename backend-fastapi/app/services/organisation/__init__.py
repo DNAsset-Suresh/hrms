@@ -63,16 +63,21 @@ from app.services.organisation.personas import (
 )
 from app.services.organisation.positions import (
     assert_position_open_for_requisition,
-    close_position,
     close_reporting_line,
     create_grade,
-    create_position,
     create_reporting_line,
     export_org_chart,
     get_org_chart,
     list_grades,
-    list_positions,
     validate_solid_reporting_cycle,
+)
+from app.services.organisation.seat_positions import (
+    close_position,
+    create_position,
+    freeze_position,
+    list_positions,
+    unfreeze_position,
+    update_position,
 )
 from app.services.organisation.setup_scope import (
     can_set_up_any_company,
@@ -124,6 +129,7 @@ __all__ = [
     "end_franchise_agreement",
     "enforce_caller_company_scope",
     "export_org_chart",
+    "freeze_position",
     "get_branch",
     "get_company",
     "get_company_structure",
@@ -153,11 +159,13 @@ __all__ = [
     "request_shared_office",
     "resolve_setup_company",
     "revoke_crms_persona",
+    "unfreeze_position",
     "update_branch",
     "update_company",
     "update_department",
     "update_designation",
     "update_franchise_status",
+    "update_position",
     "update_team",
     "upsert_worker_base_location",
     "validate_department_tree_link",

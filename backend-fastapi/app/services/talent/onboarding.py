@@ -35,6 +35,8 @@ from app.services.employee.directory import load_employee_and_primary_assignment
 from app.services.employee.validators import assert_unique_employee_identity
 from app.services.organisation import assert_unit_accepts_people, load_branch_in_company
 from app.services.organisation.designations import assert_designation_assignable
+from app.services.organisation.seat_hiring import claim_offer_seat
+from app.services.organisation.seats import sync_seats
 from app.services.outbox import enqueue_outbox_event
 
 logger = get_logger(__name__)
@@ -199,10 +201,7 @@ async def create_prejoining_from_offer(
     """Create PRE_JOINING employee, initial assignment, and onboarding checklist on ACCEPTED offer."""
     normalized_emp_no = employee_number.strip().upper()
     await assert_unique_employee_identity(
-        session,
-        company_id=caller.company_id,
-        employee_number=normalized_emp_no,
-        user_id=user_id,
+        session, company_id=caller.company_id, employee_number=normalized_emp_no, user_id=user_id
     )
     emp = _build_prejoining_employee(
         caller, offer, candidate, normalized_emp_no, user_id, employment_type, probation_months
@@ -211,11 +210,13 @@ async def create_prejoining_from_offer(
     await session.flush()
     await assert_unit_accepts_people(session, branch_id=requisition.branch_id, department_id=requisition.department_id, team_id=None)
     await assert_designation_assignable(session, caller.company_id, offer.designation_id)
+    department_id, team_id = await claim_offer_seat(session, caller.company_id, offer, requisition, emp)
     session.add(
         HrEmployeeAssignments(
             employee_id=emp.employee_id,
             branch_id=requisition.branch_id,
-            department_id=requisition.department_id,
+            department_id=department_id,
+            team_id=team_id,
             designation_id=offer.designation_id,
             position_id=requisition.position_id,
             grade_id=offer.grade_id,
@@ -224,6 +225,7 @@ async def create_prejoining_from_offer(
             created_by_user_id=caller.user_id,
         )
     )
+    await sync_seats(session, [requisition.position_id])
     checklist_id = await instantiate_checklist_from_template(
         session,
         employee_id=emp.employee_id,
@@ -417,7 +419,7 @@ async def activate_joiner(
 ) -> HrAccessProvisioningRequests:
     """Activate PRE_JOINING employee in caller's company and emit JOINER provisioning request."""
     await apply_caller_rls_context(session, caller)
-    emp, _ = await load_employee_and_primary_assignment(
+    emp, assignment = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id, for_update=True
     )
     if emp.employee_status != "PRE_JOINING":
@@ -432,6 +434,7 @@ async def activate_joiner(
     emp.user_id = payload.user_id
     emp.employee_status = "ACTIVE"
     prov = await _create_joiner_events(session, caller, emp, payload, now)
+    await sync_seats(session, [assignment.position_id if assignment else None])
     await session.commit()
     await session.refresh(prov)
     await _dispatch_joiner_connectors(

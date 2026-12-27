@@ -1,5 +1,6 @@
 """Employee Master, Sensitive PII Encryption, Bank Tokens & Self-Service package (Module H2)."""
 
+from app.services.employee.assignments import end_assignment
 from app.services.employee.directory import (
     create_assignment,
     create_employee,
@@ -37,6 +38,7 @@ __all__ = [
     "create_assignment",
     "create_employee",
     "decide_change_request",
+    "end_assignment",
     "enforce_emergency_contact_limit",
     "enforce_employee_access",
     "get_employee_profile",

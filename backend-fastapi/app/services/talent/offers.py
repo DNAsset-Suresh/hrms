@@ -32,6 +32,7 @@ from app.schemas.talent import (
 )
 from app.services.organisation import assert_unit_accepts_people
 from app.services.organisation.designations import assert_designation_assignable
+from app.services.organisation.seat_hiring import assert_seat_offerable
 from app.services.talent.offer_queries import serialize_offer_for_caller
 from app.services.talent.onboarding import create_prejoining_from_offer
 from app.services.talent.requisitions import load_requisition_in_company
@@ -218,7 +219,7 @@ async def _validate_offer_creation(
         raise ConflictError("Application already has an active or accepted offer.")
     unit = (
         await session.execute(
-            select(HrRequisitions.branch_id, HrRequisitions.department_id).where(
+            select(HrRequisitions.branch_id, HrRequisitions.department_id, HrRequisitions.position_id).where(
                 HrRequisitions.requisition_id == app_row.requisition_id
             )
         )
@@ -226,6 +227,7 @@ async def _validate_offer_creation(
     await assert_unit_accepts_people(
         session, branch_id=unit.branch_id, department_id=unit.department_id, team_id=None
     )
+    await assert_seat_offerable(session, caller.company_id, unit.position_id, payload.designation_id)
     return app_row
 
 

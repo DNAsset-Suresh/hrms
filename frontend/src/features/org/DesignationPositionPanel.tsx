@@ -5,19 +5,17 @@ import { useAction, useDialog, useGet } from '../../hooks/data';
 import { ApiError } from '../../services/api';
 import {
   createDesignation,
-  createPosition,
   type BranchOut,
   type CompanyOut,
   type DesignationOut,
   type GradeOut,
-  type PositionOut,
   type RoleCategory,
 } from '../../services/api/org';
-import { ClosePositionButton } from './ClosePositionButton';
 import { DesignationActions } from './DesignationActions';
+import { PositionsPanel } from './PositionsPanel';
 import { RoleCategorySelect } from './RoleCategorySelect';
 
-type RoleDialog = 'designation' | 'position';
+type RoleDialog = 'designation';
 
 export function DesignationPositionPanel() {
   const companiesQuery = useGet<CompanyOut[]>('/org/companies');
@@ -26,10 +24,10 @@ export function DesignationPositionPanel() {
   const companyFilter = chosenCompanyId ? `&company_id=${encodeURIComponent(chosenCompanyId)}` : '';
   const designationsQuery = useGet<DesignationOut[]>(`/org/designations?limit=200${companyFilter}`);
   const permissions = useOptionalMe()?.user.permissions;
-  // HR Admin manages job titles only; grades and positions stay with configuration (ADR-0027).
+  // Grades stay with configuration; HR Admin manages job titles and positions (ADR-0027, ADR-0028).
   const canConfigure = !permissions || permissions.includes('org.configure');
+  const canManagePositions = !permissions || permissions.includes('org.position.manage');
   const gradesQuery = useGet<GradeOut[]>('/org/grades');
-  const positionsQuery = useGet<PositionOut[]>('/org/positions');
   const runAction = useAction();
   const [dialog, openDialog, closeDialog] = useDialog<RoleDialog>();
 
@@ -37,18 +35,11 @@ export function DesignationPositionPanel() {
   const [desigTitle, setDesigTitle] = useState('');
   const [roleCategory, setRoleCategory] = useState<RoleCategory>('BRANCH_WORKFORCE');
 
-  const [posCode, setPosCode] = useState('');
-  const [posDesigId, setPosDesigId] = useState('');
-  const [posBranchId, setPosBranchId] = useState('');
-  const [posValidFrom, setPosValidFrom] = useState('2026-01-01');
   const [errorMessage, setErrorMessage] = useState('');
   const [busy, setBusy] = useState(false);
 
   const companies = companiesQuery.data ?? [];
   const companyId = chosenCompanyId || companies[0]?.company_id || branchesQuery.data?.[0]?.company_id || '';
-  const resolvedDesigId = posDesigId || designationsQuery.data?.find((d) => d.is_active)?.designation_id || '';
-  const resolvedBranchId = posBranchId || branchesQuery.data?.[0]?.branch_id || '';
-
   const handleCreateDesignation = async (e: FormEvent) => {
     e.preventDefault();
     if (!companyId) {
@@ -73,35 +64,6 @@ export function DesignationPositionPanel() {
       closeDialog();
     } catch (err: unknown) {
       setErrorMessage(err instanceof ApiError ? err.message : 'Could not create designation.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCreatePosition = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!companyId || !resolvedDesigId || !resolvedBranchId) {
-      setErrorMessage('Select valid branch and designation.');
-      return;
-    }
-    setErrorMessage('');
-    setBusy(true);
-    try {
-      await runAction(
-        () =>
-          createPosition({
-            company_id: companyId,
-            position_code: posCode.trim(),
-            designation_id: resolvedDesigId,
-            branch_id: resolvedBranchId,
-            valid_from: posValidFrom,
-          }),
-        'Position created',
-      );
-      setPosCode('');
-      closeDialog();
-    } catch (err: unknown) {
-      setErrorMessage(err instanceof ApiError ? err.message : 'Could not create position.');
     } finally {
       setBusy(false);
     }
@@ -154,7 +116,6 @@ export function DesignationPositionPanel() {
       </Card>
 
       {canConfigure && (
-      <>
       <Card title="Salary Grades">
         <Async q={gradesQuery}>
           {(rows) => (
@@ -172,44 +133,9 @@ export function DesignationPositionPanel() {
           )}
         </Async>
       </Card>
-
-      <Card
-        title="Headcount Positions"
-        actions={
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => {
-              setErrorMessage('');
-              openDialog('position');
-            }}
-          >
-            Add position
-          </button>
-        }
-      >
-        <Async q={positionsQuery}>
-          {(rows) => (
-            <Table<PositionOut>
-              rows={rows}
-              keyOf={(r) => r.position_id}
-              empty="No positions configured."
-              cols={[
-                { h: 'Code', k: 'position_code' },
-                { h: 'Status', f: (r) => <Pill>{r.position_status}</Pill> },
-                { h: 'Valid From', k: 'valid_from' },
-                {
-                  h: 'Actions',
-                  f: (r) => (r.position_status !== 'CLOSED' ? <ClosePositionButton position={r} /> : null),
-                },
-              ]}
-            />
-          )}
-        </Async>
-      </Card>
-
-      </>
       )}
+
+      {canManagePositions && <PositionsPanel companyId={companyId} />}
 
       {dialog === 'designation' && (
         <Modal title="Add designation" onClose={closeDialog}>
@@ -232,41 +158,6 @@ export function DesignationPositionPanel() {
         </Modal>
       )}
 
-      {dialog === 'position' && (
-        <Modal title="Add headcount position" onClose={closeDialog}>
-          <form className="grid-form" onSubmit={(e) => void handleCreatePosition(e)}>
-            <div className="fld">
-              <label htmlFor="org-pos-code">Position code</label>
-              <input id="org-pos-code" required value={posCode} onChange={(e) => setPosCode(e.target.value)} />
-            </div>
-            <div className="fld">
-              <label htmlFor="org-pos-valid">Valid from</label>
-              <input id="org-pos-valid" type="date" required value={posValidFrom} onChange={(e) => setPosValidFrom(e.target.value)} />
-            </div>
-            <div className="fld">
-              <label htmlFor="org-pos-desig">Designation</label>
-              <select id="org-pos-desig" value={resolvedDesigId} onChange={(e) => setPosDesigId(e.target.value)}>
-                {(designationsQuery.data ?? []).filter((d) => d.is_active).map((d) => (
-                  <option key={d.designation_id} value={d.designation_id}>{d.title}</option>
-                ))}
-              </select>
-            </div>
-            <div className="fld">
-              <label htmlFor="org-pos-branch">Branch</label>
-              <select id="org-pos-branch" value={resolvedBranchId} onChange={(e) => setPosBranchId(e.target.value)}>
-                {(branchesQuery.data ?? []).map((b) => (
-                  <option key={b.branch_id} value={b.branch_id}>{b.branch_name}</option>
-                ))}
-              </select>
-            </div>
-            {errorMessage && <div className="form-err full" role="alert">{errorMessage}</div>}
-            <div className="dlg-actions full">
-              <button type="button" className="btn ghost" onClick={closeDialog}>Cancel</button>
-              <button type="submit" className="btn primary" disabled={busy}>Create position</button>
-            </div>
-          </form>
-        </Modal>
-      )}
     </div>
   );
 }

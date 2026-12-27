@@ -99,7 +99,7 @@ const STRICT_PERMISSION_ROUTES: Readonly<Record<string, readonly string[]>> = {
 };
 
 const ROUTE_PERMISSIONS_ANY: Readonly<Record<string, readonly string[]>> = {
-  '/settings': ['org.configure', 'org.department.manage', 'org.designation.manage', 'user.administer'],
+  '/settings': ['org.configure', 'org.department.manage', 'org.designation.manage', 'org.position.manage', 'user.administer'],
   '/governance': ['policy.test.run', 'role.mapping.manage', 'security.audit.view'],
   '/crms-access': ['user.administer', 'role.mapping.manage'],
   '/audit': ['policy.test.run', 'security.audit.view', 'org.performance.view', 'hr.dashboard.view'],

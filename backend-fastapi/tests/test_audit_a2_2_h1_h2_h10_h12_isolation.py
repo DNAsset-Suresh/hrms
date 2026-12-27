@@ -318,10 +318,13 @@ async def test_h1_cross_tenant_org_read_and_write_isolation() -> None:
             refused = await client.post("/api/v1/org/departments", json=foreign, headers=hr_a)
             assert refused.status_code == 403, refused.text
 
+            # ADR-0028: positions follow the same rule; HR_ADMIN stays inside its own company
+            foreign_seat = {"company_id": str(env["comp_b"]), "position_code": f"POS{uuid4().hex[:6]}", "designation_id": str(env["desig_b"]), "branch_id": str(env["br_b1"]), "valid_from": "2027-01-01"}
+            assert (await client.post("/api/v1/org/positions", json=foreign_seat, headers=hr_a)).status_code == 403
+
             # Cross-tenant POST mutations targeting comp_b must be blocked with 403
             bad_writes = [
                 ("/api/v1/org/grades", {"company_id": str(env["comp_b"]), "grade_code": "HACKG", "band_min": "1000", "band_max": "2000", "currency_code": "INR"}),
-                ("/api/v1/org/positions", {"company_id": str(env["comp_b"]), "position_code": f"POS{uuid4().hex[:6]}", "designation_id": str(env["desig_b"]), "branch_id": str(env["br_b1"]), "position_status": "VACANT", "valid_from": "2027-01-01"}),
                 ("/api/v1/board/members", {"company_id": str(env["comp_b"]), "user_id": str(uuid4()), "board_role": "INDEPENDENT_DIRECTOR", "committees": ["AUDIT"], "term_start": "2027-01-01"}),
                 ("/api/v1/board/meetings", {"company_id": str(env["comp_b"]), "meeting_date": "2027-02-01", "meeting_type": "BOARD"}),
             ]

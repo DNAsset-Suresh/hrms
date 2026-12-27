@@ -17,6 +17,7 @@ from app.schemas.org import (
     PositionCreate,
     PositionOut,
     PositionStatus,
+    PositionUpdate,
     ReportingLineCloseRequest,
     ReportingLineCreate,
     ReportingLineOut,
@@ -68,16 +69,52 @@ async def list_grades_route(
     )
 
 
+_MANAGE_POSITIONS = "org.position.manage"
+
+
+def _position_guard() -> PdpDecisionResult:
+    return Depends(require_pdp(_MANAGE_POSITIONS, resource_type="POSITION", domain="config"))
+
+
 @router.post("/positions", response_model=PositionOut, status_code=status.HTTP_201_CREATED)
 async def create_position_route(
     payload: PositionCreate,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(
-        require_any_pdp(("org.configure", "employee.lifecycle.manage"), resource_type="POSITION", domain="config")
-    ),
+    _pdp: PdpDecisionResult = _position_guard(),
 ) -> PositionOut:
-    return await org_service.create_position(session, caller, payload)  # type: ignore[return-value]
+    return await org_service.create_position(session, caller, payload)
+
+
+@router.patch("/positions/{position_id}", response_model=PositionOut)
+async def update_position_route(
+    position_id: UUID,
+    payload: PositionUpdate,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = _position_guard(),
+) -> PositionOut:
+    return await org_service.update_position(session, caller, position_id, payload)
+
+
+@router.post("/positions/{position_id}/freeze", response_model=PositionOut)
+async def freeze_position_route(
+    position_id: UUID,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = _position_guard(),
+) -> PositionOut:
+    return await org_service.freeze_position(session, caller, position_id)
+
+
+@router.post("/positions/{position_id}/unfreeze", response_model=PositionOut)
+async def unfreeze_position_route(
+    position_id: UUID,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = _position_guard(),
+) -> PositionOut:
+    return await org_service.unfreeze_position(session, caller, position_id)
 
 
 @router.post("/positions/{position_id}/close", response_model=PositionOut)
@@ -85,13 +122,14 @@ async def close_position_route(
     position_id: UUID,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
-    _pdp: PdpDecisionResult = Depends(require_pdp("org.configure", resource_type="POSITION", domain="config")),
+    _pdp: PdpDecisionResult = _position_guard(),
 ) -> PositionOut:
-    return await org_service.close_position(session, caller, position_id)  # type: ignore[return-value]
+    return await org_service.close_position(session, caller, position_id)
 
 
 @router.get("/positions", response_model=list[PositionOut])
 async def list_positions_route(
+    company_id: UUID | None = None,
     branch_id: UUID | None = None,
     department_id: UUID | None = None,
     position_status: PositionStatus | None = None,
@@ -101,7 +139,7 @@ async def list_positions_route(
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(
-            ("org.configure", "employee.directory.view", "employee.view", "recruitment.manage"),
+            (_MANAGE_POSITIONS, "org.configure", "employee.directory.view", "employee.view", "recruitment.manage"),
             resource_type="POSITION",
             sensitivity_class="PUBLIC_DIRECTORY",
             domain="config",
@@ -110,13 +148,14 @@ async def list_positions_route(
 ) -> list[PositionOut]:
     return await org_service.list_positions(
         session,
-        company_id=caller.company_id,
+        caller,
+        company_id=company_id,
         branch_id=branch_id,
         department_id=department_id,
         position_status=position_status,
         limit=limit,
         offset=offset,
-    )  # type: ignore[return-value]
+    )
 
 
 @router.post("/reporting-lines", response_model=ReportingLineOut, status_code=status.HTTP_201_CREATED)

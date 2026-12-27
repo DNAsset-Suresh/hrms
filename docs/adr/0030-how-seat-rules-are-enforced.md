@@ -11,7 +11,7 @@ People enter and leave seats by several routes: new employee, assignment, lifecy
 
 ## Decision
 
-Every route uses `app/services/organisation/seats.py`, which locks the position row, checks it, and stores the new status. Migration `0008` adds a partial unique index allowing one open-ended assignment per position, plus a check on the four status values. The worker refreshes stored statuses once per Indian calendar day, for future-dated starts and last days.
+Every route uses `app/services/organisation/seats.py`, which locks the position row, checks it, and stores the new status. Migration `0008` adds a partial unique index allowing one open-ended assignment per position, plus a check on the four status values. The worker refreshes stored statuses once per Indian calendar day, for future-dated starts and last days. Seats are locked in ID order when a move touches two, and the daily pass locks and saves one seat at a time, so they cannot deadlock. Reporting-position changes are serialised per company.
 
 ## Alternatives Considered
 

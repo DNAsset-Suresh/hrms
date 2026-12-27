@@ -31,6 +31,7 @@ from app.services.lifecycle.events import (
 )
 from app.services.organisation.departments import assert_unit_accepts_people
 from app.services.organisation.designations import assert_designation_assignable
+from app.services.organisation.seats import SeatClaim, resolve_move_seat, sync_seats
 from app.services.outbox import enqueue_outbox_event
 
 _ASSIGNMENT_CHANGE_KEYS = frozenset({
@@ -56,17 +57,6 @@ def _resolve_opt_uuid(
     if to_values.get(field) is not None:
         return _parse_uuid(to_values[field], field=field)
     return current_value
-
-
-def _resolve_position(
-    current: HrEmployeeAssignments | None,
-    to_values: dict[str, Any],
-    new_branch: UUID,
-    new_department: UUID | None,
-) -> UUID | None:
-    """A position belongs to a branch and department, so it is not carried out of them."""
-    same_unit = current is not None and (current.branch_id, current.department_id) == (new_branch, new_department)
-    return _resolve_opt_uuid(to_values, "position_id", current.position_id if current and same_unit else None)
 
 
 async def _resolve_unit(
@@ -113,6 +103,12 @@ async def _apply_assignment_change(
         raise ValidationAppError("Lifecycle assignment change requires branch_id and designation_id.")
 
     department_id, team_id = await _resolve_unit(session, current_assignment, to_values, new_branch)
+    claim = SeatClaim(
+        _resolve_opt_uuid(to_values, "position_id", None), new_branch, new_desig, event.effective_date,
+        department_id, team_id, None, event.employee_id,
+        current_assignment.assignment_id if current_assignment else None,
+    )
+    position_id, department_id, team_id = await resolve_move_seat(session, current_assignment, claim)
     session.add(
         HrEmployeeAssignments(
             employee_id=event.employee_id,
@@ -120,7 +116,7 @@ async def _apply_assignment_change(
             department_id=department_id,
             team_id=team_id,
             designation_id=new_desig,
-            position_id=_resolve_position(current_assignment, to_values, new_branch, department_id),
+            position_id=position_id,
             grade_id=_resolve_opt_uuid(to_values, "grade_id", current_assignment.grade_id if current_assignment else None),
             is_primary=True,
             valid_from=event.effective_date,
@@ -128,6 +124,7 @@ async def _apply_assignment_change(
             created_by_user_id=caller_user_id,
         )
     )
+    await sync_seats(session, [position_id, current_assignment.position_id if current_assignment else None])
     return True
 
 

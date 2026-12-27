@@ -42,6 +42,7 @@ from app.services.lifecycle.events import (
     compute_leaver_sla_status,
     load_employee_in_company,
 )
+from app.services.organisation.seats import sync_seats
 from app.services.outbox import enqueue_outbox_event
 from app.services.talent import instantiate_checklist_from_template
 
@@ -190,7 +191,7 @@ async def _assert_clearance_complete(
 
 async def _close_active_work_history(
     session: AsyncSession, emp_id: UUID, last_working_day: date
-) -> UUID | None:
+) -> tuple[UUID | None, list[UUID | None]]:
     assignments = (
         await session.execute(
             select(HrEmployeeAssignments).where(
@@ -213,7 +214,7 @@ async def _close_active_work_history(
     ).scalars().all()
     for line in lines:
         line.valid_until = max(last_working_day, line.valid_from)
-    return primary_branch_id
+    return primary_branch_id, [a.position_id for a in assignments]
 
 
 # @nist ac-2 "Revoke CRMS personas on employee separation"
@@ -349,11 +350,12 @@ async def execute_leaver_exit(
     exit_time = payload.exit_time or separation.exit_time or now
     sla_within_1h = compute_leaver_sla_status(exit_time=exit_time, revoked_at=now)
     separation.exit_time = exit_time
-    primary_branch_id = await _close_active_work_history(session, emp.employee_id, separation.last_working_day)
+    primary_branch_id, seat_ids = await _close_active_work_history(session, emp.employee_id, separation.last_working_day)
     prov_id, revoked_grants = await _revoke_grants_and_emit_leaver(
         session, caller_user_id=caller.user_id, separation=separation, emp_id=emp.employee_id, primary_branch_id=primary_branch_id, exit_time=exit_time, sla_within_1h=sla_within_1h, now=now
     )
     await _finalise_separation_records(session, separation, emp, now)
+    await sync_seats(session, seat_ids)  # after the employee is SEPARATED, so the seat reads vacant
     await session.commit()
     await session.refresh(separation)
     await dispatch_leaver_connectors(

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
@@ -125,6 +126,26 @@ async def apply_rls_context(
     session.info[_RLS_INFO_KEY] = rls_ctx
     if session.in_transaction():
         await session.execute(text(_RLS_SET_SQL), rls_ctx)
+
+
+@asynccontextmanager
+async def company_wide_rls(session: AsyncSession, company_id: UUID) -> AsyncIterator[None]:
+    """Read every branch of one company for a rule check, then restore the caller's scope."""
+    real = isinstance(session, AsyncSession)
+    previous = session.info.get(_RLS_INFO_KEY) if real else None
+    await apply_rls_context(session, company_id=company_id, branch_ids=["*"])
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        if real and previous is None:
+            session.info.pop(_RLS_INFO_KEY, None)
+        elif previous is not None:
+            session.info[_RLS_INFO_KEY] = previous
+            # A failed statement has aborted the transaction; do not hide its error.
+            if not failed and session.in_transaction():
+                await session.execute(text(_RLS_SET_SQL), previous)
 
 
 async def ping_database(session: AsyncSession) -> None:

@@ -11,7 +11,7 @@ Position status was typed in at creation and never updated by hiring, transfers 
 
 ## Decision
 
-People only freeze, unfreeze or close; the system sets `VACANT` and `FILLED`. A seat is `FILLED` when a joined, not-separated employee holds it today. A promised but unstarted holder leaves it `VACANT` and **reserved**, so nobody else can take it. Only a vacant, unreserved seat can be frozen or recruited against, and a requisition for an existing seat is for one person.
+People only freeze, unfreeze or close; the system sets `VACANT` and `FILLED`. A seat is `FILLED` when a joined, not-separated employee holds it today. A promised but unstarted holder leaves it `VACANT` and **reserved**, so nobody else can take it. Only a vacant, unreserved seat can be frozen or recruited against, and a requisition for an existing seat is for one person. Nobody can take a seat before its start date, take it for dates when someone else held it, or take it after leaving the company. An offer for a seat must be for the seat's designation.
 
 ## Alternatives Considered
 
