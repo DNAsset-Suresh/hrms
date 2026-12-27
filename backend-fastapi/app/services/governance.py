@@ -2,27 +2,60 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError
+from app.core.identity_hydration import load_approved_role_mappings
+from app.models.h1_org import HrBranches
 from app.models.h2_employees import HrEmployees
 from app.models.h4_lifecycle import HrAccessProvisioningRequests
-from app.models.h10_governance import HrAccessRecertifications
-from app.pdp.catalogue import ROLE_POLICIES, SENSITIVITY_CLASSES
+from app.models.h10_governance import (
+    HrAccessRecertifications,
+    HrAiInteractions,
+    HrPolicyDecisions,
+    HrRestrictedAccessLog,
+)
+from app.pdp.catalogue import HIGH_IMPACT_ACTIONS, ROLE_POLICIES, SENSITIVITY_CLASSES
 from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
 from app.schemas.governance import (
+    AiInteractionRecordRequest,
+    AiPdpEvaluateOut,
+    AiPdpEvaluateRequest,
     PolicyTestRequest,
     PolicyTestResponse,
+    RecertificationCreate,
     RecertificationDecisionRequest,
     RecertificationDecisionResponse,
     RolePolicySummaryOut,
     SensitivityClassOut,
 )
+from app.services.governance_mappings import (
+    approve_role_mapping,
+    create_role_mapping,
+    list_role_mappings,
+)
+
+__all__ = [
+    "approve_role_mapping",
+    "create_recertification",
+    "create_role_mapping",
+    "decide_recertification",
+    "evaluate_ai_pdp_for_proxy",
+    "list_policy_decisions",
+    "list_recertifications",
+    "list_restricted_access_logs",
+    "list_role_mappings",
+    "list_role_policies",
+    "list_sensitivity_classes",
+    "record_ai_interaction_for_proxy",
+    "run_policy_test",
+]
 
 
 def list_sensitivity_classes() -> list[SensitivityClassOut]:
@@ -86,6 +119,14 @@ async def run_policy_test(
 ) -> PolicyTestResponse:
     """Simulate a (subject, action, resource) decision without mutating business data (HR-FR-046)."""
     simulated_caller, simulated_resource = _build_simulated_contexts(payload)
+    if isinstance(session, AsyncSession):
+        overrides, db_denies = await load_approved_role_mappings(session, company_id=payload.company_id)
+        matching_ov = tuple(o for o in overrides if o.role_code in simulated_caller.roles)
+        if matching_ov:
+            merged_denies = tuple(sorted(set(simulated_caller.explicit_denies) | set(db_denies)))
+            simulated_caller = replace(
+                simulated_caller, role_mapping_overrides=matching_ov, explicit_denies=merged_denies
+            )
     audit_channel = payload.channel if payload.channel in {"TEST", "AI"} else "TEST"
     result = evaluate_policy(
         simulated_caller,
@@ -173,6 +214,7 @@ async def decide_recertification(
                 created_by_user_id=caller.user_id,
             )
         )
+        await session.flush()
         rec.provisioning_request_id = provisioning_id
 
     await session.commit()
@@ -182,3 +224,194 @@ async def decide_recertification(
         decided_at=now,
         provisioning_request_id=provisioning_id,
     )
+
+
+async def create_recertification(
+    session: AsyncSession, caller: CallerIdentity, payload: RecertificationCreate
+) -> HrAccessRecertifications:
+    """Create a pending quarterly recertification item enforcing reviewer != subject SoD."""
+    emp = (
+        await session.execute(
+            select(HrEmployees).where(
+                HrEmployees.employee_id == payload.subject_employee_id,
+                HrEmployees.company_id == caller.company_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if emp is None:
+        raise NotFoundError("Subject employee")
+    if emp.user_id is not None and emp.user_id == payload.reviewer_user_id:
+        raise ForbiddenError(
+            "Segregation of duties: subject employee cannot be assigned as reviewer.",
+            code="SOD_VIOLATION",
+        )
+
+    rec = HrAccessRecertifications(
+        campaign_code=payload.campaign_code.strip().upper(),
+        subject_employee_id=payload.subject_employee_id,
+        shared_role_id=payload.shared_role_id,
+        reviewer_user_id=payload.reviewer_user_id,
+        decision="PENDING",
+        created_by_user_id=caller.user_id,
+    )
+    session.add(rec)
+    await session.commit()
+    await session.refresh(rec)
+    return rec
+
+
+async def list_recertifications(
+    session: AsyncSession,
+    *,
+    company_id: UUID,
+    campaign_code: str | None = None,
+    decision: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[HrAccessRecertifications]:
+    """List access recertification review items scoped to caller company."""
+    stmt = (
+        select(HrAccessRecertifications)
+        .join(HrEmployees, HrEmployees.employee_id == HrAccessRecertifications.subject_employee_id)
+        .where(HrEmployees.company_id == company_id)
+        .order_by(HrAccessRecertifications.created_at.desc())
+    )
+    if campaign_code is not None:
+        stmt = stmt.where(HrAccessRecertifications.campaign_code == campaign_code.strip().upper())
+    if decision is not None:
+        stmt = stmt.where(HrAccessRecertifications.decision == decision.upper())
+    return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
+
+
+async def list_policy_decisions(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    *,
+    channel: str | None = None,
+    decision: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[HrPolicyDecisions]:
+    """List company-scoped policy decision logs ordered newest first."""
+    company_user_ids = select(HrEmployees.user_id).where(
+        HrEmployees.company_id == caller.company_id, HrEmployees.user_id.is_not(None)
+    )
+    company_branch_ids = select(HrBranches.branch_id).where(HrBranches.company_id == caller.company_id)
+    stmt = (
+        select(HrPolicyDecisions)
+        .where(
+            or_(
+                HrPolicyDecisions.subject_user_id.in_(company_user_ids),
+                HrPolicyDecisions.resource_branch_id.in_(company_branch_ids),
+                HrPolicyDecisions.subject_user_id == caller.user_id,
+            )
+        )
+        .order_by(HrPolicyDecisions.decided_at.desc())
+    )
+    if channel is not None:
+        stmt = stmt.where(HrPolicyDecisions.channel == channel.upper())
+    if decision is not None:
+        stmt = stmt.where(HrPolicyDecisions.decision == decision.upper())
+    return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
+
+
+async def list_restricted_access_logs(
+    session: AsyncSession,
+    *,
+    company_id: UUID,
+    employee_id: UUID | None = None,
+    record_type: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[HrRestrictedAccessLog]:
+    """List company-scoped restricted record read audit logs ordered newest first."""
+    stmt = (
+        select(HrRestrictedAccessLog)
+        .join(HrEmployees, HrEmployees.employee_id == HrRestrictedAccessLog.employee_id)
+        .where(HrEmployees.company_id == company_id)
+        .order_by(HrRestrictedAccessLog.accessed_at.desc())
+    )
+    if employee_id is not None:
+        stmt = stmt.where(HrRestrictedAccessLog.employee_id == employee_id)
+    if record_type is not None:
+        stmt = stmt.where(HrRestrictedAccessLog.record_type == record_type.upper())
+    return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
+
+
+async def evaluate_ai_pdp_for_proxy(
+    session: AsyncSession, caller: CallerIdentity, payload: AiPdpEvaluateRequest
+) -> AiPdpEvaluateOut:
+    """Evaluate AI-channel PDP for DB-less ai_assistant and persist hr_policy_decisions."""
+    from app.mcp.guardrails import HIGH_IMPACT_UI_GUIDANCE
+
+    resource = ResourceContext(
+        resource_type=payload.resource_type,
+        company_id=caller.company_id,
+        sensitivity_class=payload.sensitivity_class,
+        resource_id=payload.resource_id,
+        branch_id=payload.branch_id,
+        owner_employee_id=payload.owner_employee_id,
+        aggregation_level=payload.aggregation_level,
+        domain=payload.domain,
+    )
+    winning_action = payload.actions[0]
+    verdict = evaluate_policy(caller, resource, winning_action, channel="AI", purpose=payload.purpose)
+    if verdict.decision != "ALLOW" and not payload.high_impact:
+        for candidate in payload.actions[1:]:
+            alt = evaluate_policy(caller, resource, candidate, channel="AI", purpose=payload.purpose)
+            if alt.decision == "ALLOW":
+                winning_action, verdict = candidate, alt
+                break
+
+    await record_policy_decision(
+        session, caller=caller, resource=resource, action=winning_action, channel="AI", purpose=payload.purpose, result=verdict
+    )
+    await session.commit()
+    allowed = verdict.decision == "ALLOW" and not payload.high_impact and winning_action not in HIGH_IMPACT_ACTIONS
+    return AiPdpEvaluateOut(
+        decision_id=str(verdict.decision_id),
+        decision="ALLOW" if allowed else "DENY",
+        reason_code="HIGH_IMPACT_ACTION" if payload.high_impact else verdict.reason_code,
+        allowed=allowed,
+        message=verdict.detail,
+        guidance=HIGH_IMPACT_UI_GUIDANCE.get(winning_action) if not allowed else None,
+    )
+
+
+async def record_ai_interaction_for_proxy(
+    session: AsyncSession, caller: CallerIdentity, payload: AiInteractionRecordRequest
+) -> HrAiInteractions:
+    """Persist redacted AI interaction and AiInteractionLogged outbox for DB-less ai_assistant."""
+    from app.mcp.guardrails import redact_ai_text
+    from app.services.outbox import enqueue_outbox_event
+
+    decision_list = {"decision_ids": [payload.decision_id]} if payload.decision_id else {"decision_ids": []}
+    row = HrAiInteractions(
+        user_id=caller.user_id,
+        session_ref=payload.session_ref,
+        prompt_redacted=redact_ai_text(payload.prompt_summary)[:2000],
+        resolved_action=payload.resolved_action,
+        resolved_resources=payload.resolved_resources,
+        decision=payload.decision,
+        reason_code=payload.reason_code,
+        decision_ids=decision_list,
+        response_summary=redact_ai_text(payload.response_summary)[:1000] if payload.response_summary else None,
+    )
+    session.add(row)
+    await session.flush()
+    enqueue_outbox_event(
+        session,
+        aggregate_type="AI_INTERACTION",
+        aggregate_id=row.interaction_id,
+        event_type="AiInteractionLogged",
+        payload={
+            "decision_id": payload.decision_id or str(row.interaction_id),
+            "user_id": str(caller.user_id),
+            "decision": payload.decision,
+            "reason_code": payload.reason_code,
+            "resolved_action": payload.resolved_action,
+        },
+    )
+    await session.commit()
+    await session.refresh(row)
+    return row

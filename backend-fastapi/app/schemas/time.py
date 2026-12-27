@@ -14,6 +14,8 @@ DayStatus = Literal["PRESENT", "ABSENT", "HALF_DAY", "LEAVE", "HOLIDAY", "WEEK_O
 ExceptionType = Literal["ABSENT", "LATE", "EARLY_EXIT", "MISSING_PUNCH"]
 ExceptionReviewStatus = Literal["OPEN", "ACCEPTED", "REJECTED", "AUTO_CLOSED"]
 RequestDecision = Literal["APPROVED", "REJECTED"]
+RegularisationStatus = Literal["PENDING", "APPROVED", "REJECTED"]
+LeaveRequestStatus = Literal["PENDING", "RECOMMENDED", "APPROVED", "REJECTED", "CANCELLED"]
 AccrualFrequency = Literal["MONTHLY", "QUARTERLY", "YEARLY"]
 HalfDaySession = Literal["FIRST", "SECOND"]
 RecommendDecision = Literal["RECOMMENDED", "NOT_RECOMMENDED"]
@@ -77,10 +79,29 @@ class HolidayCalendarCreate(BaseModel):
     calendar_year: int = Field(ge=2020, le=2100)
 
 
+class HolidayCalendarOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    holiday_calendar_id: UUID
+    company_id: UUID
+    calendar_name: str
+    calendar_year: int
+
+
 class HolidayCreate(BaseModel):
     holiday_date: date
     holiday_name: str = Field(min_length=2, max_length=120)
     is_optional: bool = False
+
+
+class HolidayOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    holiday_id: UUID
+    holiday_calendar_id: UUID
+    holiday_date: date
+    holiday_name: str
+    is_optional: bool
 
 
 class AttendancePeriodCreate(BaseModel):
@@ -301,6 +322,14 @@ class LeaveRequestOut(BaseModel):
 class LeaveBalanceOut(BaseModel):
     employee_id: UUID
     leave_type_id: UUID
+    balance_days: Decimal
+
+
+class LeaveBalanceSummaryOut(BaseModel):
+    employee_id: UUID
+    leave_type_id: UUID
+    leave_code: str
+    leave_name: str
     balance_days: Decimal
 
 

@@ -13,6 +13,8 @@ from app.core.errors import ConflictError, ForbiddenError, NotFoundError
 from app.models.h1_org import HrBranches, HrDesignations, HrPositions
 from app.models.h2_employees import HrEmployees
 from app.models.h3_talent import HrApprovals, HrRequisitions
+from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.talent import ApprovalDecideRequest, RequisitionCreate
 from app.services.organisation import assert_position_open_for_requisition, load_branch_in_company
 
@@ -201,15 +203,48 @@ async def _apply_req_step_outcome(
         return
     remaining = (
         await session.execute(
-            select(HrApprovals.approval_id).where(
+            select(HrApprovals.approval_id)
+            .where(
                 HrApprovals.subject_type == "REQUISITION",
                 HrApprovals.subject_id == req.requisition_id,
                 HrApprovals.decision != "APPROVED",
             )
+            .limit(1)
         )
     ).scalar_one_or_none()
     if remaining is None:
         req.requisition_status = "OPEN"
+
+
+async def authorize_requisition_pdp(
+    session: AsyncSession, caller: CallerIdentity, requisition_id: UUID
+) -> HrRequisitions:
+    """Enforce resource-scoped PDP (branch + department subtree) on requisition approval."""
+    req = await load_requisition_in_company(session, requisition_id, caller.company_id, for_update=True)
+    res = ResourceContext(
+        resource_type="REQUISITION",
+        company_id=caller.company_id,
+        sensitivity_class="INTERNAL",
+        resource_id=req.requisition_id,
+        branch_id=req.branch_id,
+        department_id=req.department_id,
+    )
+    actions = ("recruitment.manage", "payroll.configure", "employee.view")
+    winning_action, result = actions[0], evaluate_policy(caller, res, actions[0], channel="API")
+    if result.decision != "ALLOW":
+        for cand_action in actions[1:]:
+            cand_res = evaluate_policy(caller, res, cand_action, channel="API")
+            if cand_res.decision == "ALLOW":
+                winning_action, result = cand_action, cand_res
+                break
+    await record_policy_decision(
+        session, caller=caller, resource=res, action=winning_action, channel="API", purpose=None, result=result
+    )
+    if result.decision != "ALLOW":
+        await session.commit()
+        raise ForbiddenError(result.detail, code=result.reason_code)
+    await apply_caller_rls_context(session, caller)
+    return req
 
 
 # @nist ac-6 "Enforce strict SoD and sequential approval order on hiring requisitions"
@@ -230,12 +265,14 @@ async def decide_requisition_step(
 
     prior_pending = (
         await session.execute(
-            select(HrApprovals.approval_id).where(
+            select(HrApprovals.approval_id)
+            .where(
                 HrApprovals.subject_type == "REQUISITION",
                 HrApprovals.subject_id == requisition_id,
                 HrApprovals.step_no < step_no,
                 HrApprovals.decision != "APPROVED",
             )
+            .limit(1)
         )
     ).scalar_one_or_none()
     if prior_pending is not None:
@@ -245,6 +282,7 @@ async def decide_requisition_step(
     step.reason = payload.reason
     step.approver_user_id = caller.user_id
     step.decided_at = datetime.now(UTC)
+    await session.flush()
     await _apply_req_step_outcome(session, req, payload.decision)
 
     await session.commit()

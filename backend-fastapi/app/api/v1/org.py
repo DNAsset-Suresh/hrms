@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
@@ -26,6 +27,7 @@ from app.schemas.org import (
     OrgChartResponse,
     PositionCreate,
     PositionOut,
+    PositionStatus,
     ReportingLineCloseRequest,
     ReportingLineCreate,
     ReportingLineOut,
@@ -157,6 +159,27 @@ async def create_team_route(
     return await org_service.create_team(session, caller, payload)  # type: ignore[return-value]
 
 
+@router.get("/teams", response_model=list[TeamOut])
+async def list_teams_route(
+    department_id: UUID | None = None,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("org.configure", "employee.directory.view", "employee.view", "team.view"),
+            resource_type="TEAM",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            domain="config",
+        )
+    ),
+) -> list[TeamOut]:
+    return await org_service.list_teams(
+        session, company_id=caller.company_id, department_id=department_id, limit=limit, offset=offset
+    )  # type: ignore[return-value]
+
+
 @router.post("/designations", response_model=DesignationOut, status_code=status.HTTP_201_CREATED)
 async def create_designation_route(
     payload: DesignationCreate,
@@ -243,6 +266,35 @@ async def create_position_route(
     return await org_service.create_position(session, caller, payload)  # type: ignore[return-value]
 
 
+@router.get("/positions", response_model=list[PositionOut])
+async def list_positions_route(
+    branch_id: UUID | None = None,
+    department_id: UUID | None = None,
+    position_status: PositionStatus | None = None,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("org.configure", "employee.directory.view", "employee.view", "recruitment.manage"),
+            resource_type="POSITION",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            domain="config",
+        )
+    ),
+) -> list[PositionOut]:
+    return await org_service.list_positions(
+        session,
+        company_id=caller.company_id,
+        branch_id=branch_id,
+        department_id=department_id,
+        position_status=position_status,
+        limit=limit,
+        offset=offset,
+    )  # type: ignore[return-value]
+
+
 @router.post("/reporting-lines", response_model=ReportingLineOut, status_code=status.HTTP_201_CREATED)
 async def create_reporting_line_route(
     payload: ReportingLineCreate,
@@ -282,3 +334,31 @@ async def get_org_chart_route(
     ),
 ) -> OrgChartResponse:
     return await org_service.get_org_chart(session, caller)
+
+
+@router.get("/chart/export")
+async def export_org_chart_route(
+    export_format: Literal["json", "csv", "svg"] = Query(default="json", alias="format"),
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(
+            ("employee.directory.view", "employee.view", "org.performance.view", "org.configure"),
+            resource_type="ORG_CHART",
+            sensitivity_class="PUBLIC_DIRECTORY",
+            aggregation_level="consolidated",
+        )
+    ),
+) -> Response:
+    """Download ABAC-filtered org chart as JSON, formula-safe CSV, or SVG."""
+    content, media_type, filename = await org_service.export_org_chart(
+        session, caller, export_format=export_format
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

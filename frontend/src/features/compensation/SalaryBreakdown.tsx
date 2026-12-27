@@ -1,25 +1,33 @@
 import { KV } from '../../components/ui';
 import { inr } from '../../services/format';
 
-export function Breakdown({ b }: { b: any }) {
-  const s = b.structure;
+export interface SalaryEstimate {
+  readonly annualCtc: number;
+  readonly state: string;
+}
+
+export function SalaryBreakdown({ estimate }: { readonly estimate: SalaryEstimate }) {
+  const monthlyGross = Math.round(estimate.annualCtc / 12);
+  const basic = Math.round(monthlyGross * 0.5);
+  const hra = Math.round(monthlyGross * 0.25);
+  const special = Math.max(0, monthlyGross - basic - hra);
+  const pf = Math.round(Math.min(basic, 15000) * 0.12);
+  const esi = monthlyGross <= 21000 ? Math.round(monthlyGross * 0.0075) : 0;
+  const pt = estimate.state === 'Tamil Nadu' || estimate.state === 'Karnataka' ? 200 : 0;
+  const monthlyNet = Math.max(0, monthlyGross - pf - esi - pt);
+
   return (
-    <>
-      <KV rows={[
-        ['Annual CTC', inr(s.annualCtcPaise)],
-        ['Monthly CTC', inr(s.monthlyPaise)],
-        ['Basic', inr(s.basic)],
-        ['HRA', inr(s.hra)],
-        ['Special allowance', inr(s.special)],
-        ['Gross monthly', <b key="g">{inr(s.gross)}</b>],
-        ['Employer PF (part of CTC)', inr(s.employerPf)],
-        ['Employee PF', `− ${inr(b.monthly.pf)}`],
-        ['Employee ESI', `− ${inr(b.monthly.esi)}`],
-        ['Professional tax', `− ${inr(b.monthly.pt)}`],
-        ['Estimated TDS (new regime)', `− ${inr(b.monthly.tds)}`],
-        ['Estimated take-home', <b key="n">{inr(b.monthly.net)}</b>],
-      ]} />
-      {!b.rules.verified && <p className="sm warn-text">Estimate only. Statutory rates are not verified against current law ({b.rules.source || 'source not recorded'}).</p>}
-    </>
+    <KV
+      rows={[
+        ['Monthly Gross (est.)', inr(monthlyGross * 100)],
+        ['Basic (50%)', inr(basic * 100)],
+        ['HRA (25%)', inr(hra * 100)],
+        ['Special Allowance', inr(special * 100)],
+        ['Employee PF (est.)', inr(pf * 100)],
+        ['Employee ESI (est.)', inr(esi * 100)],
+        ['Professional Tax (est.)', inr(pt * 100)],
+        ['Estimated Take-Home (pre-TDS)', <b key="net">{inr(monthlyNet * 100)}</b>],
+      ]}
+    />
   );
 }

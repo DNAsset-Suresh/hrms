@@ -8,6 +8,7 @@ from typing import Any, Literal
 from mcp.server.mcpserver import MCPServer
 
 from app.core.auth import CallerIdentity
+from app.core.errors import ValidationAppError
 from app.mcp.guardrails import (
     execute_pdp_guarded_tool,
     get_mcp_caller,
@@ -230,6 +231,71 @@ async def leave_read_document(leave_document_id: str, purpose: str | None = None
     )
 
 
+async def leave_list_my_balances() -> dict[str, Any]:
+    """List aggregated leave balances across all company leave types for the caller."""
+    caller = get_mcp_caller()
+    resource = ResourceContext(
+        resource_type="LEAVE_LEDGER",
+        company_id=caller.company_id,
+        sensitivity_class="INTERNAL",
+        owner_employee_id=caller.employee_id,
+    )
+
+    async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
+        rows = await time_service.list_leave_balances(db, active_caller)
+        return {"items": [r.model_dump(mode="json") for r in rows]}
+
+    return await execute_pdp_guarded_tool(
+        actions=("leave.self",),
+        resource=resource,
+        prompt_summary="List all self-service leave balances",
+        handler=_run,
+    )
+
+
+async def leave_list_requests(request_status: str | None = None, limit: int = 50) -> dict[str, Any]:
+    """List ABAC-scoped leave requests visible to the signed-in caller."""
+    caller = get_mcp_caller()
+    normalized = request_status.strip().upper() if request_status else None
+    if normalized is not None and normalized not in ("PENDING", "RECOMMENDED", "APPROVED", "REJECTED", "CANCELLED"):
+        raise ValidationAppError("Invalid leave request_status filter.")
+    bounded_limit = min(max(limit, 1), 100)
+    resource = ResourceContext(
+        resource_type="LEAVE_REQUEST",
+        company_id=caller.company_id,
+        sensitivity_class="CONFIDENTIAL",
+        owner_employee_id=caller.employee_id,
+        branch_id=caller.assigned_branch_ids[0] if caller.assigned_branch_ids else None,
+        department_id=caller.department_subtree_ids[0] if caller.department_subtree_ids else None,
+        team_id=caller.team_ids[0] if caller.team_ids else None,
+    )
+
+    async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
+        rows = await time_service.list_leave_requests(
+            db, active_caller, request_status=normalized, limit=bounded_limit, offset=0
+        )
+        return {
+            "items": [
+                {
+                    "leave_request_id": str(r.leave_request_id),
+                    "employee_id": str(r.employee_id),
+                    "from_date": r.from_date.isoformat(),
+                    "to_date": r.to_date.isoformat(),
+                    "days_requested": str(r.days_requested),
+                    "request_status": r.request_status,
+                }
+                for r in rows
+            ]
+        }
+
+    return await execute_pdp_guarded_tool(
+        actions=("leave.self", "leave.view", "leave.recommend", "leave.approve", "leave.manage"),
+        resource=resource,
+        prompt_summary="List ABAC-scoped leave requests",
+        handler=_run,
+    )
+
+
 def register_time_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H5 & H6 MCP tools."""
     register_domain_mcp_tools(
@@ -239,6 +305,8 @@ def register_time_mcp_tools(mcp: MCPServer) -> None:
             attendance_list_exceptions,
             attendance_review_exception,
             leave_get_my_balance,
+            leave_list_my_balances,
+            leave_list_requests,
             leave_apply,
             leave_read_document,
         ),

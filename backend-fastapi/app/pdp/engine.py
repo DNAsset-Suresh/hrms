@@ -5,14 +5,14 @@ from __future__ import annotations
 # @nist ac-3 "Centralized RBAC + ABAC access enforcement (default deny)"
 # @nist ac-6 "Least privilege sensitivity class & self/branch scope checks"
 # @nist au-2 "Immutable policy decision and restricted access audit logging"
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import CallerIdentity
+from app.core.auth import CallerIdentity, RoleMappingOverride
 from app.core.logging import get_correlation_id, get_logger, redact_text
 from app.models.h10_governance import HrPolicyDecisions, HrRestrictedAccessLog
 from app.pdp.catalogue import (
@@ -22,6 +22,7 @@ from app.pdp.catalogue import (
     ROLE_POLICIES,
     SENSITIVITY_CLASSES,
     RolePolicy,
+    ScopeType,
     SensitivityClass,
 )
 
@@ -80,6 +81,50 @@ def _deny(reason_code: PdpReasonCode, detail: str) -> PdpDecisionResult:
     )
 
 
+_VALID_SCOPES: frozenset[str] = frozenset({
+    "COMPANY",
+    "BRANCH",
+    "DEPARTMENT_SUBTREE",
+    "TEAM",
+    "CONSOLIDATED",
+    "TECHNOLOGY",
+    "SELF",
+    "CONFIG_ONLY",
+})
+_OVERALL_ADMIN_ALLOWED: frozenset[SensitivityClass] = frozenset({"PUBLIC_DIRECTORY", "INTERNAL"})
+_OVERALL_ADMIN_DENIED: frozenset[SensitivityClass] = frozenset({
+    "CONFIDENTIAL",
+    "RESTRICTED_PAYROLL",
+    "RESTRICTED_MEDICAL",
+    "RESTRICTED_LEGAL",
+})
+
+
+def resolve_effective_role_policy(base: RolePolicy, overrides: dict[str, RoleMappingOverride]) -> RolePolicy:
+    """Resolve effective RBAC+ABAC RolePolicy after applying DB mapping overrides & OVERALL_ADMIN ceiling."""
+    ov = overrides.get(base.role_code)
+    policy = base
+    if ov is not None:
+        scope = cast(ScopeType, ov.scope_code) if ov.scope_code in _VALID_SCOPES else base.scope
+        allowed = frozenset(cast(SensitivityClass, c) for c in ov.allowed_classes if c in SENSITIVITY_CLASSES)
+        denied = base.denied_classes | frozenset(
+            cast(SensitivityClass, c) for c in ov.denied_classes if c in SENSITIVITY_CLASSES
+        )
+        policy = replace(
+            base,
+            scope=scope,
+            allowed_classes=(allowed or base.allowed_classes) - denied,
+            denied_classes=denied,
+        )
+    if base.role_code == "OVERALL_ADMIN":
+        return replace(
+            policy,
+            allowed_classes=policy.allowed_classes & _OVERALL_ADMIN_ALLOWED,
+            denied_classes=policy.denied_classes | _OVERALL_ADMIN_DENIED,
+        )
+    return policy
+
+
 def _matches_abac_scope(
     policy: RolePolicy,
     caller: CallerIdentity,
@@ -117,7 +162,10 @@ def _matches_abac_scope(
         return (
             resource.domain == "technology"
             or resource.sensitivity_class == "PUBLIC_DIRECTORY"
-            or (resource.domain == "governance" and resource.resource_type == "POLICY_TEST_HARNESS")
+            or (
+                resource.domain == "governance"
+                and (resource.resource_type == "POLICY_TEST_HARNESS" or action == "security.audit.view")
+            )
         )
     if scope == "SELF":
         return caller.employee_id is not None and resource.owner_employee_id == caller.employee_id
@@ -174,7 +222,10 @@ def _evaluate_policy_steps(
     if action in caller.explicit_denies or f"class:{resource.sensitivity_class}" in caller.explicit_denies:
         return _deny("EXPLICIT_DENY", "Access blocked by explicit user override.")
 
-    active_policies = [ROLE_POLICIES[r] for r in caller.roles if r in ROLE_POLICIES]
+    overrides_map = {ov.role_code: ov for ov in caller.role_mapping_overrides}
+    active_policies = [
+        resolve_effective_role_policy(ROLE_POLICIES[r], overrides_map) for r in caller.roles if r in ROLE_POLICIES
+    ]
     if role_deny := _check_role_sensitivity_deny(active_policies, resource, action):
         return role_deny
     if channel == "AI" and action in HIGH_IMPACT_ACTIONS:

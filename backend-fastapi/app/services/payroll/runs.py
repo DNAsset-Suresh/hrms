@@ -6,22 +6,19 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import ConnectorBundle, NotificationMessage
+from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.core.logging import get_correlation_id, get_logger
 from app.models.h2_employees import HrEmployees
-from app.models.h4_lifecycle import HrSeparations
 from app.models.h5_attendance import HrAttendancePeriods
-from app.models.h7_payroll import (
-    HrPayrollPeriods,
-    HrPayrollResults,
-    HrPayrollRuns,
-    HrPayslips,
-)
+from app.models.h7_payroll import HrPayrollPeriods, HrPayrollRuns
 from app.schemas.payroll import PayrollRunExecuteRequest, PayrollRunOut, PayrollSubmitRequest
 from app.services.outbox import enqueue_outbox_event
 from app.services.payroll.calculator import (
@@ -33,7 +30,10 @@ from app.services.payroll.calculator import (
     load_active_statutory_map,
     load_run_and_period,
 )
+from app.services.payroll.payslip_pdf import publish_payslips_for_run
 from app.services.statutory import TWO_DP, ZERO
+
+logger = get_logger(__name__)
 
 FINALISE_DISALLOWED_ROLES = frozenset({"HR_ADMIN", "BRANCH_MANAGER", "ASSOCIATE_FINANCE_OFFICER"})
 FINALISE_ALLOWED_ROLES = frozenset({"FINANCIAL_ADMIN", "CFO"})
@@ -254,29 +254,6 @@ async def submit_payroll_run(
     return _to_run_out(run, variance_pct=variance_pct, variance_note_required=note_required)
 
 
-async def _publish_payslips_for_run(
-    session: AsyncSession, *, run_id: UUID, is_fnf: bool, now: datetime
-) -> int:
-    results = (
-        await session.execute(select(HrPayrollResults).where(HrPayrollResults.payroll_run_id == run_id))
-    ).scalars().all()
-    for res_row in results:
-        session.add(HrPayslips(payroll_result_id=res_row.payroll_result_id, document_id=uuid4(), published_at=now))
-        if not is_fnf:
-            continue
-        seps = (
-            await session.execute(
-                select(HrSeparations).where(
-                    HrSeparations.employee_id == res_row.employee_id,
-                    HrSeparations.fnf_status == "PENDING",
-                )
-            )
-        ).scalars().all()
-        for sep in seps:
-            sep.fnf_status = "CALCULATED"
-    return len(results)
-
-
 # @nist au-2 "Audit & outbox finalisation events without exposing salary amounts"
 def _enqueue_finalisation_events(
     session: AsyncSession,
@@ -311,8 +288,54 @@ def _enqueue_finalisation_events(
     )
 
 
+async def _dispatch_payroll_connectors(
+    *,
+    connectors: ConnectorBundle | None,
+    caller: CallerIdentity,
+    run: HrPayrollRuns,
+    pay_date: date,
+    payslip_targets: list[tuple[UUID, UUID]],
+) -> None:
+    conn = connectors or get_connectors()
+    corr_id = get_correlation_id()
+    try:
+        await conn.fms.notify_payroll_finalised(
+            payroll_run_id=run.payroll_run_id,
+            company_id=caller.company_id,
+            correlation_id=corr_id,
+        )
+        await conn.shared_core.write_audit_event(
+            actor_user_id=caller.user_id,
+            action="PAYROLL_FINALISE",
+            resource_type="PAYROLL_RUN",
+            resource_id=str(run.payroll_run_id),
+            correlation_id=corr_id,
+        )
+        for recipient_uid, payslip_id in payslip_targets:
+            await conn.sales_notify.send_notification(
+                NotificationMessage(
+                    recipient_user_id=recipient_uid,
+                    template_code="HR_PAYSLIP_PUBLISHED",
+                    reference_type="PAYSLIP",
+                    reference_id=str(payslip_id),
+                    metadata={"payroll_run_id": str(run.payroll_run_id), "pay_date": pay_date.isoformat()},
+                    correlation_id=corr_id,
+                )
+            )
+    except Exception:
+        logger.warning(
+            "Connector dispatch failed after payroll finalisation (%s); outbox events remain queued.",
+            run.payroll_run_id,
+            exc_info=True,
+        )
+
+
 async def finalise_payroll_run(
-    session: AsyncSession, caller: CallerIdentity, payroll_run_id: UUID
+    session: AsyncSession,
+    caller: CallerIdentity,
+    payroll_run_id: UUID,
+    *,
+    connectors: ConnectorBundle | None = None,
 ) -> PayrollRunOut:
     """Finalise payroll (SoD + MFA), publish payslips, lock period & emit PayrollFinalised."""
     run, period = await load_run_and_period(session, caller.company_id, payroll_run_id)
@@ -321,8 +344,8 @@ async def finalise_payroll_run(
 
     assert_finaliser_allowed(caller=caller, prepared_by_user_id=run.prepared_by_user_id)
     now = datetime.now(UTC)
-    payslip_count = await _publish_payslips_for_run(
-        session, run_id=run.payroll_run_id, is_fnf=(run.run_type == "FNF"), now=now
+    payslip_count, payslip_targets = await publish_payslips_for_run(
+        session, caller=caller, run=run, period=period, now=now
     )
 
     run.finalised_by_user_id = caller.user_id
@@ -336,4 +359,11 @@ async def finalise_payroll_run(
     )
     await session.commit()
     await session.refresh(run)
+    await _dispatch_payroll_connectors(
+        connectors=connectors,
+        caller=caller,
+        run=run,
+        pay_date=period.pay_date,
+        payslip_targets=payslip_targets,
+    )
     return _to_run_out(run)

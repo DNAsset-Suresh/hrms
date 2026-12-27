@@ -307,3 +307,23 @@ async def create_team(session: AsyncSession, caller: CallerIdentity, payload: Te
     await session.commit()
     await session.refresh(team)
     return team
+
+
+async def list_teams(
+    session: AsyncSession,
+    *,
+    company_id: UUID,
+    department_id: UUID | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[HrTeams]:
+    """List teams scoped to caller company with optional department filter."""
+    stmt = (
+        select(HrTeams)
+        .join(HrDepartments, HrDepartments.department_id == HrTeams.department_id)
+        .where(HrDepartments.company_id == company_id)
+        .order_by(HrTeams.team_name.asc())
+    )
+    if department_id is not None:
+        stmt = stmt.where(HrTeams.department_id == department_id)
+    return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 from uuid import UUID
@@ -105,12 +106,59 @@ class SalesNotificationPort(Protocol):
     async def send_notification(self, message: NotificationMessage) -> ConnectorReceipt: ...
 
 
+@dataclass(frozen=True)
+class BusMessageHandle:
+    """One received inbound Event Bus message with ack & DLQ callbacks."""
+
+    topic: str
+    subscription: str
+    raw_body: str | bytes | dict[str, Any]
+    message_id: str | None
+    correlation_id: str | None
+    complete_fn: Callable[[], Awaitable[None]]
+    dead_letter_fn: Callable[[str], Awaitable[None]]
+
+
 class EventBusPort(Protocol):
-    """Port for publishing sanitized outbox events to hrms.* Service Bus topics."""
+    """Port for publishing CloudEvents 1.0 & receiving Flow #25 topics on Service Bus."""
 
     async def publish_event(
         self, *, topic: str, event_type: str, payload: dict[str, Any], correlation_id: str
     ) -> ConnectorReceipt: ...
+
+    async def receive_inbound_messages(
+        self,
+        *,
+        topics: tuple[tuple[str, str], ...] = (),
+        max_messages: int = 25,
+    ) -> list[BusMessageHandle]: ...
+
+
+@dataclass(frozen=True)
+class AiSynthesisRequest:
+    """Sanitized context passed to AiModelPort after central PDP authorization."""
+
+    intent_key: str
+    prompt_redacted: str
+    structured_data: dict[str, Any]
+    sources: tuple[str, ...]
+    correlation_id: str
+
+
+@dataclass(frozen=True)
+class AiSynthesisResult:
+    """Redacted natural-language synthesis returned by AiModelPort."""
+
+    summary: str
+    mode: Literal["mock", "live"]
+    model_name: str
+    filtered: bool = False
+
+
+class AiModelPort(Protocol):
+    """Port for Azure OpenAI + Content Safety synthesis (deterministic fallback in mock mode)."""
+
+    async def synthesize_response(self, req: AiSynthesisRequest) -> AiSynthesisResult: ...
 
 
 @dataclass(frozen=True)
@@ -123,3 +171,4 @@ class ConnectorBundle:
     fms: FmsPort
     sales_notify: SalesNotificationPort
     event_bus: EventBusPort
+    ai_model: AiModelPort | None = None

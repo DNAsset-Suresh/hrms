@@ -10,7 +10,12 @@ from fastapi import FastAPI, Request, Response
 
 from app.core.config import ServiceName, get_settings
 from app.core.errors import register_exception_handlers
-from app.core.logging import get_correlation_id, set_correlation_id
+from app.core.logging import set_correlation_id
+from app.core.security_guards import (
+    apply_security_headers,
+    validate_cookie_csrf_request,
+    validate_production_security,
+)
 from app.mcp.server import create_mcp_asgi_app, mcp
 from app.services.service_registry import (
     build_v1_router_for_service,
@@ -22,6 +27,7 @@ from app.services.service_registry import (
 def create_app(service_name: ServiceName | None = None) -> FastAPI:
     """Create the BTP HRMS FastAPI app scoped to SERVICE_NAME (default: 'all')."""
     settings = get_settings()
+    validate_production_security(settings)
     active_profile: ServiceName = service_name or settings.service_name
     mount_mcp = should_mount_mcp(active_profile)
     mounted_services = list(resolve_service_names(active_profile))
@@ -44,9 +50,9 @@ def create_app(service_name: ServiceName | None = None) -> FastAPI:
     @app.middleware("http")
     async def correlation_and_security_headers(request: Request, call_next) -> Response:
         corr_id = set_correlation_id(request.headers.get("X-Correlation-ID"))
-        response: Response = await call_next(request)
-        response.headers["X-Correlation-ID"] = corr_id or get_correlation_id()
-        response.headers["Cache-Control"] = "no-store"
+        csrf_failure = validate_cookie_csrf_request(request, settings)
+        response: Response = csrf_failure if csrf_failure is not None else await call_next(request)
+        apply_security_headers(response, corr_id, settings)
         return response
 
     register_exception_handlers(app)

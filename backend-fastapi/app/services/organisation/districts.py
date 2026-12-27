@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from datetime import date
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import ConnectorBundle
+from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, NotFoundError
+from app.core.logging import get_correlation_id, get_logger
+from app.db.spatial import is_postgis_installed
 from app.models.h1_org import HrBranches, HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h6_leave import HrLeaveRequests
@@ -22,6 +26,8 @@ from app.schemas.districts import (
 )
 from app.services.organisation.entities import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
+
+logger = get_logger(__name__)
 
 
 async def map_branch_district(
@@ -96,11 +102,131 @@ async def assign_district_manager(
     return branch
 
 
+async def _upsert_worker_location_pg(
+    session: AsyncSession,
+    *,
+    employee_id: UUID,
+    caller_user_id: UUID,
+    latitude: float,
+    longitude: float,
+) -> HrWorkerLocations:
+    postgis = await is_postgis_installed(session)
+    point_expr = "ST_GeogFromText(:point_val)" if postgis else "point(:lng, :lat)"
+    sql = text(
+        f"INSERT INTO hr_worker_locations "
+        f"(worker_location_id, employee_id, base_location, updated_by_user_id, created_by_user_id) "
+        f"VALUES (:loc_id, :emp_id, {point_expr}, :uid, :uid) "
+        f"ON CONFLICT (employee_id) DO UPDATE SET "
+        f"base_location = EXCLUDED.base_location, "
+        f"updated_by_user_id = EXCLUDED.updated_by_user_id, "
+        f"updated_at = now() "
+        f"RETURNING worker_location_id, employee_id, updated_by_user_id"
+    )
+    row = (
+        await session.execute(
+            sql,
+            {
+                "loc_id": uuid4(),
+                "emp_id": employee_id,
+                "uid": caller_user_id,
+                "point_val": f"SRID=4326;POINT({longitude} {latitude})",
+                "lng": longitude,
+                "lat": latitude,
+            },
+        )
+    ).one()
+    return HrWorkerLocations(
+        worker_location_id=row.worker_location_id,
+        employee_id=row.employee_id,
+        base_location=f"SRID=4326;POINT({longitude} {latitude})",
+        updated_by_user_id=row.updated_by_user_id,
+        created_by_user_id=caller_user_id,
+    )
+
+
+async def _upsert_worker_location_orm(
+    session: AsyncSession,
+    *,
+    employee_id: UUID,
+    caller_user_id: UUID,
+    latitude: float,
+    longitude: float,
+) -> HrWorkerLocations:
+    existing = (
+        await session.execute(
+            select(HrWorkerLocations)
+            .where(HrWorkerLocations.employee_id == employee_id)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    wkt_point = f"SRID=4326;POINT({longitude} {latitude})"
+    if existing is not None:
+        existing.base_location = wkt_point
+        existing.updated_by_user_id = caller_user_id
+        return existing
+    loc = HrWorkerLocations(
+        employee_id=employee_id,
+        base_location=wkt_point,
+        updated_by_user_id=caller_user_id,
+        created_by_user_id=caller_user_id,
+    )
+    session.add(loc)
+    return loc
+
+
+async def _dispatch_location_connectors(
+    session: AsyncSession,
+    *,
+    connectors: ConnectorBundle | None,
+    actor_user_id: UUID,
+    employee_id: UUID,
+) -> None:
+    conn = connectors or get_connectors()
+    corr_id = get_correlation_id()
+    district_codes: tuple[str, ...] = ()
+    if isinstance(session, AsyncSession):
+        rows = (
+            await session.execute(
+                select(HrBranchDistricts.district_code)
+                .join(HrEmployeeAssignments, HrEmployeeAssignments.branch_id == HrBranchDistricts.branch_id)
+                .where(
+                    HrEmployeeAssignments.employee_id == employee_id,
+                    HrEmployeeAssignments.is_primary.is_(True),
+                    HrEmployeeAssignments.valid_until.is_(None),
+                    HrBranchDistricts.is_active.is_(True),
+                )
+            )
+        ).scalars().all()
+        district_codes = tuple(sorted({str(code) for code in rows}))
+    try:
+        await conn.crms.notify_officer_availability(
+            employee_id=employee_id,
+            availability_status="BASE_LOCATION_UPDATED",
+            district_codes=district_codes,
+            correlation_id=corr_id,
+        )
+        await conn.shared_core.write_audit_event(
+            actor_user_id=actor_user_id,
+            action="EMPLOYEE_BASE_LOCATION_UPSERT",
+            resource_type="WORKER_LOCATION",
+            resource_id=str(employee_id),
+            correlation_id=corr_id,
+        )
+    except Exception:
+        logger.warning(
+            "Connector dispatch failed after commit for base location (%s); outbox remains queued.",
+            employee_id,
+            exc_info=True,
+        )
+
+
 async def upsert_worker_base_location(
     session: AsyncSession,
     caller: CallerIdentity,
     employee_id: UUID,
     payload: WorkerLocationUpsert,
+    *,
+    connectors: ConnectorBundle | None = None,
 ) -> HrWorkerLocations:
     """Upsert SRID 4326 POINT base location for a field officer in caller's company."""
     emp = (
@@ -114,27 +240,14 @@ async def upsert_worker_base_location(
     if emp is None:
         raise NotFoundError("Employee")
 
-    existing = (
-        await session.execute(
-            select(HrWorkerLocations)
-            .where(HrWorkerLocations.employee_id == employee_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    wkt_point = f"SRID=4326;POINT({payload.longitude} {payload.latitude})"
-    if existing is not None:
-        existing.base_location = wkt_point
-        existing.updated_by_user_id = caller.user_id
-        loc = existing
-    else:
-        loc = HrWorkerLocations(
-            employee_id=employee_id,
-            base_location=wkt_point,
-            updated_by_user_id=caller.user_id,
-            created_by_user_id=caller.user_id,
-        )
-        session.add(loc)
-
+    handler = _upsert_worker_location_pg if isinstance(session, AsyncSession) else _upsert_worker_location_orm
+    loc = await handler(
+        session,
+        employee_id=employee_id,
+        caller_user_id=caller.user_id,
+        latitude=payload.latitude,
+        longitude=payload.longitude,
+    )
     enqueue_outbox_event(
         session,
         aggregate_type="EMPLOYEE",
@@ -143,7 +256,9 @@ async def upsert_worker_base_location(
         payload={"employee_id": employee_id, "location_updated": True},
     )
     await session.commit()
-    await session.refresh(loc)
+    await _dispatch_location_connectors(
+        session, connectors=connectors, actor_user_id=caller.user_id, employee_id=employee_id
+    )
     return loc
 
 

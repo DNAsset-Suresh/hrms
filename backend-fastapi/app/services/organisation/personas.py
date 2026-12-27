@@ -3,18 +3,81 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import ConnectorBundle, PersonaDeltaPayload
+from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.core.logging import get_correlation_id, get_logger
 from app.models.h1_org import HrBoardMembers
 from app.models.h2_employees import HrEmployees
-from app.models.h12_district import HrAccessGrants, HrPersonaCatalogue
+from app.models.h12_district import HrAccessGrants, HrBranchDistricts, HrPersonaCatalogue
 from app.schemas.districts import AccessGrantOut, PersonaGrantCreate
 from app.services.outbox import enqueue_outbox_event
+
+logger = get_logger(__name__)
+
+
+async def _resolve_office_district_codes(
+    session: AsyncSession, scope_office_id: UUID | None
+) -> tuple[str, ...]:
+    if scope_office_id is None or not isinstance(session, AsyncSession):
+        return ()
+    rows = (
+        await session.execute(
+            select(HrBranchDistricts.district_code).where(
+                HrBranchDistricts.branch_id == scope_office_id,
+                HrBranchDistricts.is_active.is_(True),
+            )
+        )
+    ).scalars().all()
+    return tuple(sorted({str(code) for code in rows}))
+
+
+async def _dispatch_persona_connectors(
+    session: AsyncSession,
+    *,
+    connectors: ConnectorBundle | None,
+    actor_user_id: UUID,
+    subject_user_id: UUID,
+    persona_code: str,
+    grant_status: Literal["ACTIVE", "REVOKED"],
+    grant_id: UUID,
+    scope_office_id: UUID | None,
+) -> None:
+    conn = connectors or get_connectors()
+    corr_id = get_correlation_id()
+    district_codes = await _resolve_office_district_codes(session, scope_office_id)
+    action = "CRMS_PERSONA_GRANT" if grant_status == "ACTIVE" else "CRMS_PERSONA_REVOKE"
+    try:
+        await conn.crms.publish_persona_delta(
+            PersonaDeltaPayload(
+                user_id=subject_user_id,
+                persona_code=persona_code,
+                grant_status=grant_status,
+                district_codes=district_codes,
+                correlation_id=corr_id,
+            )
+        )
+        await conn.shared_core.write_audit_event(
+            actor_user_id=actor_user_id,
+            action=action,
+            resource_type="CRMS_ACCESS_GRANT",
+            resource_id=str(grant_id),
+            correlation_id=corr_id,
+        )
+    except Exception:
+        logger.warning(
+            "Connector dispatch failed after commit for %s (%s); outbox event remains queued.",
+            action,
+            grant_id,
+            exc_info=True,
+        )
 
 
 # @nist ac-6 "Enforce grantable_by authority and branch ABAC scope for CRMS personas"
@@ -59,26 +122,33 @@ async def list_personas(
     return list((await session.execute(stmt)).scalars().all())
 
 
-async def _grant_board_member_persona(
+async def list_access_grants(
     session: AsyncSession,
-    caller: CallerIdentity,
-    persona: HrPersonaCatalogue,
-    payload: PersonaGrantCreate,
-    now: datetime,
-) -> AccessGrantOut:
-    # HR-FR-062: non-employee Board directors link via hr_board_members without employee payroll row.
-    bm = (
-        await session.execute(
-            select(HrBoardMembers).where(
-                HrBoardMembers.board_member_id == payload.board_member_id,
-                HrBoardMembers.company_id == caller.company_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if bm is None:
-        raise NotFoundError("Board member")
+    *,
+    company_id: UUID,
+    employee_id: UUID | None = None,
+    active_only: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[AccessGrantOut]:
+    """List CRMS access grants scoped to caller company with optional employee/active filters."""
+    stmt = (
+        select(HrAccessGrants)
+        .join(HrEmployees, HrEmployees.employee_id == HrAccessGrants.employee_id)
+        .where(HrEmployees.company_id == company_id)
+        .order_by(HrAccessGrants.valid_from.desc())
+    )
+    if employee_id is not None:
+        stmt = stmt.where(HrAccessGrants.employee_id == employee_id)
+    if active_only:
+        stmt = stmt.where(HrAccessGrants.revoked_at.is_(None))
+    grants = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
+    return [_build_access_grant_out(grant) for grant in grants]
 
-    grant_id = uuid4()
+
+def _enqueue_board_grant_outbox(
+    session: AsyncSession, grant_id: UUID, bm: HrBoardMembers, persona: HrPersonaCatalogue
+) -> None:
     enqueue_outbox_event(
         session,
         aggregate_type="CRMS_ACCESS_GRANT",
@@ -93,7 +163,41 @@ async def _grant_board_member_persona(
             "scope_type": persona.scope_type,
         },
     )
+
+
+async def _grant_board_member_persona(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    persona: HrPersonaCatalogue,
+    payload: PersonaGrantCreate,
+    now: datetime,
+    connectors: ConnectorBundle | None = None,
+) -> AccessGrantOut:
+    # HR-FR-062: non-employee Board directors link via hr_board_members without employee payroll row.
+    bm = (
+        await session.execute(
+            select(HrBoardMembers).where(
+                HrBoardMembers.board_member_id == payload.board_member_id,
+                HrBoardMembers.company_id == caller.company_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if bm is None:
+        raise NotFoundError("Board member")
+
+    grant_id = uuid4()
+    _enqueue_board_grant_outbox(session, grant_id, bm, persona)
     await session.commit()
+    await _dispatch_persona_connectors(
+        session,
+        connectors=connectors,
+        actor_user_id=caller.user_id,
+        subject_user_id=bm.user_id,
+        persona_code=persona.persona_code,
+        grant_status="ACTIVE",
+        grant_id=grant_id,
+        scope_office_id=payload.scope_office_id,
+    )
     return AccessGrantOut(
         grant_id=grant_id,
         employee_id=None,
@@ -104,6 +208,24 @@ async def _grant_board_member_persona(
         reason=payload.reason,
         valid_from=now,
         revoked_at=None,
+    )
+
+
+def _enqueue_emp_grant_outbox(
+    session: AsyncSession, grant: HrAccessGrants, persona: HrPersonaCatalogue
+) -> None:
+    enqueue_outbox_event(
+        session,
+        aggregate_type="CRMS_ACCESS_GRANT",
+        aggregate_id=grant.grant_id,
+        event_type="RoleGranted",
+        payload={
+            "grant_id": grant.grant_id,
+            "employee_id": grant.employee_id,
+            "persona_code": persona.persona_code,
+            "role_ids": [str(r) for r in persona.role_ids],
+            "scope_office_id": grant.scope_office_id,
+        },
     )
 
 
@@ -126,12 +248,13 @@ async def _grant_employee_persona(
     persona: HrPersonaCatalogue,
     payload: PersonaGrantCreate,
     now: datetime,
+    connectors: ConnectorBundle | None = None,
 ) -> AccessGrantOut:
     if payload.employee_id is None:
         raise ValidationAppError("Specify employee_id or board_member_id.")
     emp = (
         await session.execute(
-            select(HrEmployees.employee_id).where(
+            select(HrEmployees).where(
                 HrEmployees.employee_id == payload.employee_id,
                 HrEmployees.company_id == caller.company_id,
             )
@@ -151,26 +274,28 @@ async def _grant_employee_persona(
     )
     session.add(grant)
     await session.flush()
-    enqueue_outbox_event(
-        session,
-        aggregate_type="CRMS_ACCESS_GRANT",
-        aggregate_id=grant.grant_id,
-        event_type="RoleGranted",
-        payload={
-            "grant_id": grant.grant_id,
-            "employee_id": grant.employee_id,
-            "persona_code": persona.persona_code,
-            "role_ids": [str(r) for r in persona.role_ids],
-            "scope_office_id": grant.scope_office_id,
-        },
-    )
+    _enqueue_emp_grant_outbox(session, grant, persona)
     await session.commit()
     await session.refresh(grant)
+    await _dispatch_persona_connectors(
+        session,
+        connectors=connectors,
+        actor_user_id=caller.user_id,
+        subject_user_id=emp.user_id or emp.employee_id,
+        persona_code=persona.persona_code,
+        grant_status="ACTIVE",
+        grant_id=grant.grant_id,
+        scope_office_id=grant.scope_office_id,
+    )
     return _build_access_grant_out(grant)
 
 
 async def grant_crms_persona(
-    session: AsyncSession, caller: CallerIdentity, payload: PersonaGrantCreate
+    session: AsyncSession,
+    caller: CallerIdentity,
+    payload: PersonaGrantCreate,
+    *,
+    connectors: ConnectorBundle | None = None,
 ) -> AccessGrantOut:
     """Grant a CRMS persona to an employee or non-employee Board director."""
     persona = (
@@ -190,23 +315,41 @@ async def grant_crms_persona(
     )
     now = datetime.now(UTC)
     if payload.board_member_id is not None and payload.employee_id is None:
-        return await _grant_board_member_persona(session, caller, persona, payload, now)
-    return await _grant_employee_persona(session, caller, persona, payload, now)
+        return await _grant_board_member_persona(session, caller, persona, payload, now, connectors)
+    return await _grant_employee_persona(session, caller, persona, payload, now, connectors)
+
+
+async def _resolve_revocation_identity(
+    session: AsyncSession, grant: HrAccessGrants
+) -> tuple[UUID, str]:
+    if not isinstance(session, AsyncSession):
+        return grant.employee_id, "CRMS_PERSONA"
+    uid = (
+        await session.execute(select(HrEmployees.user_id).where(HrEmployees.employee_id == grant.employee_id))
+    ).scalar_one_or_none()
+    pcode = (
+        await session.execute(
+            select(HrPersonaCatalogue.persona_code).where(HrPersonaCatalogue.persona_id == grant.persona_id)
+        )
+    ).scalar_one_or_none()
+    return (uid or grant.employee_id), (pcode or "CRMS_PERSONA")
 
 
 # @nist au-2 "Audit CRMS persona grant revocation in transactional outbox"
 async def revoke_crms_persona(
-    session: AsyncSession, caller: CallerIdentity, grant_id: UUID, reason: str
+    session: AsyncSession,
+    caller: CallerIdentity,
+    grant_id: UUID,
+    reason: str,
+    *,
+    connectors: ConnectorBundle | None = None,
 ) -> AccessGrantOut:
     """Revoke an active CRMS persona grant within caller company scope and emit RoleRevoked."""
     grant = (
         await session.execute(
             select(HrAccessGrants)
             .join(HrEmployees, HrEmployees.employee_id == HrAccessGrants.employee_id)
-            .where(
-                HrAccessGrants.grant_id == grant_id,
-                HrEmployees.company_id == caller.company_id,
-            )
+            .where(HrAccessGrants.grant_id == grant_id, HrEmployees.company_id == caller.company_id)
             .with_for_update()
         )
     ).scalar_one_or_none()
@@ -231,4 +374,15 @@ async def revoke_crms_persona(
     )
     await session.commit()
     await session.refresh(grant)
+    subject_uid, persona_code = await _resolve_revocation_identity(session, grant)
+    await _dispatch_persona_connectors(
+        session,
+        connectors=connectors,
+        actor_user_id=caller.user_id,
+        subject_user_id=subject_uid,
+        persona_code=persona_code,
+        grant_status="REVOKED",
+        grant_id=grant.grant_id,
+        scope_office_id=grant.scope_office_id,
+    )
     return _build_access_grant_out(grant)

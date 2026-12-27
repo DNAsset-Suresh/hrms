@@ -1330,12 +1330,28 @@ CREATE TABLE IF NOT EXISTS hr_inbox_events (
 -- ============================================================================
 -- Deferred Cross-Module / Circular Foreign Keys
 -- ============================================================================
-ALTER TABLE hr_branches ADD CONSTRAINT fk_hr_branches_holiday_calendar_id FOREIGN KEY (holiday_calendar_id) REFERENCES hr_holiday_calendars(holiday_calendar_id) DEFERRABLE INITIALLY DEFERRED;
-ALTER TABLE hr_branches ADD CONSTRAINT fk_hr_branches_branch_manager_position_id FOREIGN KEY (branch_manager_position_id) REFERENCES hr_positions(position_id) DEFERRABLE INITIALLY DEFERRED;
-ALTER TABLE hr_departments ADD CONSTRAINT fk_hr_departments_head_position_id FOREIGN KEY (head_position_id) REFERENCES hr_positions(position_id) DEFERRABLE INITIALLY DEFERRED;
-ALTER TABLE hr_teams ADD CONSTRAINT fk_hr_teams_lead_position_id FOREIGN KEY (lead_position_id) REFERENCES hr_positions(position_id) DEFERRABLE INITIALLY DEFERRED;
-ALTER TABLE hr_reporting_lines ADD CONSTRAINT fk_hr_reporting_lines_lifecycle_event_id FOREIGN KEY (lifecycle_event_id) REFERENCES hr_lifecycle_events(lifecycle_event_id) DEFERRABLE INITIALLY DEFERRED;
-ALTER TABLE hr_employee_assignments ADD CONSTRAINT fk_hr_employee_assignments_lifecycle_event_id FOREIGN KEY (lifecycle_event_id) REFERENCES hr_lifecycle_events(lifecycle_event_id) DEFERRABLE INITIALLY DEFERRED;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_hr_branches_holiday_calendar_id') THEN
+        ALTER TABLE hr_branches ADD CONSTRAINT fk_hr_branches_holiday_calendar_id FOREIGN KEY (holiday_calendar_id) REFERENCES hr_holiday_calendars(holiday_calendar_id) DEFERRABLE INITIALLY DEFERRED;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_hr_branches_branch_manager_position_id') THEN
+        ALTER TABLE hr_branches ADD CONSTRAINT fk_hr_branches_branch_manager_position_id FOREIGN KEY (branch_manager_position_id) REFERENCES hr_positions(position_id) DEFERRABLE INITIALLY DEFERRED;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_hr_departments_head_position_id') THEN
+        ALTER TABLE hr_departments ADD CONSTRAINT fk_hr_departments_head_position_id FOREIGN KEY (head_position_id) REFERENCES hr_positions(position_id) DEFERRABLE INITIALLY DEFERRED;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_hr_teams_lead_position_id') THEN
+        ALTER TABLE hr_teams ADD CONSTRAINT fk_hr_teams_lead_position_id FOREIGN KEY (lead_position_id) REFERENCES hr_positions(position_id) DEFERRABLE INITIALLY DEFERRED;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_hr_reporting_lines_lifecycle_event_id') THEN
+        ALTER TABLE hr_reporting_lines ADD CONSTRAINT fk_hr_reporting_lines_lifecycle_event_id FOREIGN KEY (lifecycle_event_id) REFERENCES hr_lifecycle_events(lifecycle_event_id) DEFERRABLE INITIALLY DEFERRED;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_hr_employee_assignments_lifecycle_event_id') THEN
+        ALTER TABLE hr_employee_assignments ADD CONSTRAINT fk_hr_employee_assignments_lifecycle_event_id FOREIGN KEY (lifecycle_event_id) REFERENCES hr_lifecycle_events(lifecycle_event_id) DEFERRABLE INITIALLY DEFERRED;
+    END IF;
+END
+$$;
 
 -- ============================================================================
 -- Partial Unique Indexes & Suggested Indexes (hrms-db §Module Notes & §6)
@@ -1419,15 +1435,32 @@ CREATE OR REPLACE FUNCTION fn_hrms_rls_branch_match(row_branch_id UUID)
 RETURNS BOOLEAN AS $$
 DECLARE
     branches TEXT;
+    cid TEXT;
 BEGIN
     IF current_setting('app.bypass_rls', true) = 'true' THEN
         RETURN TRUE;
     END IF;
-    branches := NULLIF(current_setting('app.current_branch_ids', true), '');
-    IF branches IS NULL OR branches = '*' THEN
-        RETURN branches = '*';
+    cid := NULLIF(current_setting('app.current_company_id', true), '');
+    IF cid IS NULL THEN
+        RETURN FALSE;
     END IF;
-    RETURN row_branch_id = ANY(string_to_array(branches, ',')::UUID[]);
+    branches := NULLIF(current_setting('app.current_branch_ids', true), '');
+    IF branches IS NULL THEN
+        RETURN FALSE;
+    END IF;
+    IF branches = '*' THEN
+        RETURN EXISTS (
+            SELECT 1 FROM hr_branches b
+            WHERE b.branch_id = row_branch_id
+              AND b.company_id = cid::UUID
+        );
+    END IF;
+    RETURN row_branch_id = ANY(string_to_array(branches, ',')::UUID[])
+       AND EXISTS (
+            SELECT 1 FROM hr_branches b
+            WHERE b.branch_id = row_branch_id
+              AND b.company_id = cid::UUID
+       );
 END;
 $$ LANGUAGE plpgsql STABLE;
 

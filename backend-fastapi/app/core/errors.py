@@ -47,7 +47,7 @@ class ValidationAppError(AppError):
     """Raised when domain validation fails."""
 
     def __init__(self, message: str, *, code: str = "VALIDATION_ERROR") -> None:
-        super().__init__(message, code=code, status_code=status.HTTP_422_UNPROCESSABLE_ENTITY)
+        super().__init__(message, code=code, status_code=status.HTTP_422_UNPROCESSABLE_CONTENT)
 
 
 class NotFoundError(AppError):
@@ -88,7 +88,7 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_validation_error(_req: Request, exc: RequestValidationError) -> JSONResponse:
         first_msg = exc.errors()[0].get("msg", "Invalid input.") if exc.errors() else "Invalid input."
         return JSONResponse(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content=_error_payload("REQUEST_VALIDATION_ERROR", first_msg),
         )
 

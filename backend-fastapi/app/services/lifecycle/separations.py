@@ -5,9 +5,10 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import ConnectorBundle
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, NotFoundError
 from app.models.h1_org import HrReportingLines
@@ -24,6 +25,11 @@ from app.schemas.lifecycle import (
     LeaverExecuteRequest,
     SeparationInitiateRequest,
     SeparationOut,
+)
+from app.services.lifecycle.connectors import (
+    LeaverDispatchRequest,
+    RotatedGrantDelta,
+    dispatch_leaver_connectors,
 )
 from app.services.lifecycle.events import compute_leaver_sla_status, load_employee_in_company
 from app.services.outbox import enqueue_outbox_event
@@ -200,7 +206,9 @@ async def _close_active_work_history(
 
 
 # @nist ac-2 "Revoke CRMS personas on employee separation"
-async def _revoke_active_crms_grants(session: AsyncSession, emp_id: UUID, now: datetime) -> None:
+async def _revoke_active_crms_grants(
+    session: AsyncSession, emp_id: UUID, now: datetime
+) -> list[RotatedGrantDelta]:
     active_grants = (
         await session.execute(
             select(HrAccessGrants).where(
@@ -209,6 +217,7 @@ async def _revoke_active_crms_grants(session: AsyncSession, emp_id: UUID, now: d
             )
         )
     ).scalars().all()
+    revoked: list[RotatedGrantDelta] = []
     for grant in active_grants:
         grant.revoked_at = now
         enqueue_outbox_event(
@@ -223,6 +232,14 @@ async def _revoke_active_crms_grants(session: AsyncSession, emp_id: UUID, now: d
                 "reason": "LEAVER_SEPARATION",
             },
         )
+        revoked.append(
+            RotatedGrantDelta(
+                persona_id=grant.persona_id,
+                grant_status="REVOKED",
+                scope_office_id=grant.scope_office_id,
+            )
+        )
+    return revoked
 
 
 def _emit_leaver_outbox_events(
@@ -279,8 +296,8 @@ async def _revoke_grants_and_emit_leaver(
     exit_time: datetime,
     sla_within_1h: bool,
     now: datetime,
-) -> UUID:
-    await _revoke_active_crms_grants(session, emp_id, now)
+) -> tuple[UUID, list[RotatedGrantDelta]]:
+    revoked_grants = await _revoke_active_crms_grants(session, emp_id, now)
     prov = HrAccessProvisioningRequests(
         employee_id=emp_id,
         lifecycle_event_id=separation.lifecycle_event_id,
@@ -301,7 +318,22 @@ async def _revoke_grants_and_emit_leaver(
         exit_time=exit_time,
         sla_within_1h=sla_within_1h,
     )
-    return prov.provisioning_request_id
+    return prov.provisioning_request_id, revoked_grants
+
+
+async def _finalise_separation_records(
+    session: AsyncSession, separation: HrSeparations, emp: HrEmployees, now: datetime
+) -> None:
+    emp.employee_status = "SEPARATED"
+    separation.separation_status = "CLOSED" if separation.fnf_status == "PAID" else "CLEARED"
+    event = (
+        await session.execute(
+            select(HrLifecycleEvents).where(HrLifecycleEvents.lifecycle_event_id == separation.lifecycle_event_id)
+        )
+    ).scalar_one_or_none()
+    if event is not None:
+        event.event_status = "APPLIED"
+        event.applied_at = now
 
 
 async def execute_leaver_exit(
@@ -311,6 +343,7 @@ async def execute_leaver_exit(
     payload: LeaverExecuteRequest,
     *,
     revoked_at_override: datetime | None = None,
+    connectors: ConnectorBundle | None = None,
 ) -> SeparationOut:
     """Finalize exit, revoke shared user/CRMS access within 1h SLA, and emit EmployeeSeparated."""
     separation, emp = await _load_separation_and_employee(
@@ -326,7 +359,7 @@ async def execute_leaver_exit(
     separation.exit_time = exit_time
 
     primary_branch_id = await _close_active_work_history(session, emp.employee_id, separation.last_working_day)
-    prov_id = await _revoke_grants_and_emit_leaver(
+    prov_id, revoked_grants = await _revoke_grants_and_emit_leaver(
         session,
         caller_user_id=caller.user_id,
         separation=separation,
@@ -336,20 +369,22 @@ async def execute_leaver_exit(
         sla_within_1h=sla_within_1h,
         now=now,
     )
-
-    emp.employee_status = "SEPARATED"
-    separation.separation_status = "CLOSED" if separation.fnf_status == "PAID" else "CLEARED"
-    event = (
-        await session.execute(
-            select(HrLifecycleEvents).where(HrLifecycleEvents.lifecycle_event_id == separation.lifecycle_event_id)
-        )
-    ).scalar_one_or_none()
-    if event is not None:
-        event.event_status = "APPLIED"
-        event.applied_at = now
-
+    await _finalise_separation_records(session, separation, emp, now)
     await session.commit()
     await session.refresh(separation)
+    await dispatch_leaver_connectors(
+        session,
+        LeaverDispatchRequest(
+            actor_user_id=caller.user_id,
+            employee_id=emp.employee_id,
+            separation_id=separation.separation_id,
+            prov_id=prov_id,
+            primary_branch_id=primary_branch_id,
+            revoked_grants=revoked_grants,
+            exit_time=exit_time,
+        ),
+        connectors=connectors,
+    )
     return _to_separation_out(separation, provisioning_request_id=prov_id, leaver_sla_within_1h=sla_within_1h)
 
 
@@ -373,3 +408,40 @@ async def get_separation(session: AsyncSession, caller: CallerIdentity, separati
     """Retrieve a separation record; CONFIDENTIAL exit notes stripped for non-HR viewers."""
     separation, _ = await _load_separation_and_employee(session, separation_id, caller.company_id)
     return _to_separation_out(separation, include_exit_notes=("HR_ADMIN" in caller.roles))
+
+
+# @nist ac-6 "Enforce branch ABAC & strip exit notes for non-HR_ADMIN callers"
+async def list_separations(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    *,
+    separation_status: str | None = None,
+    employee_id: UUID | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[SeparationOut]:
+    """List separation records within caller company & branch ABAC scope."""
+    stmt = (
+        select(HrSeparations)
+        .join(HrEmployees, HrEmployees.employee_id == HrSeparations.employee_id)
+        .where(HrEmployees.company_id == caller.company_id)
+        .order_by(HrSeparations.last_working_day.desc(), HrSeparations.separation_id.desc())
+    )
+    if separation_status is not None:
+        stmt = stmt.where(HrSeparations.separation_status == separation_status)
+    if employee_id is not None:
+        stmt = stmt.where(HrSeparations.employee_id == employee_id)
+
+    if "HR_ADMIN" not in caller.roles and "COO" not in caller.roles and caller.assigned_branch_ids:
+        in_branch = exists(
+            select(HrEmployeeAssignments.assignment_id).where(
+                HrEmployeeAssignments.employee_id == HrEmployees.employee_id,
+                HrEmployeeAssignments.is_primary.is_(True),
+                HrEmployeeAssignments.branch_id.in_(caller.assigned_branch_ids),
+            )
+        )
+        stmt = stmt.where(in_branch)
+
+    include_notes = "HR_ADMIN" in caller.roles
+    rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
+    return [_to_separation_out(row, include_exit_notes=include_notes) for row in rows]

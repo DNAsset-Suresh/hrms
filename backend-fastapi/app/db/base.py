@@ -1,6 +1,6 @@
 """SQLAlchemy declarative base and shared database helpers."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import DateTime, MetaData, text
@@ -32,7 +32,10 @@ class AuditColumnsMixin:
         PG_UUID(as_uuid=True), nullable=True, comment="XREF shared: users"
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("now()"), onupdate=datetime.utcnow
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("now()"),
+        onupdate=lambda: datetime.now(UTC),
     )
 
 

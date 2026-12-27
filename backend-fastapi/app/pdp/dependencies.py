@@ -10,9 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.core.errors import ForbiddenError
-from app.db.session import apply_rls_context, get_db
+from app.db.session import get_db
 from app.pdp.catalogue import SensitivityClass
 from app.pdp.engine import PdpDecisionResult, ResourceContext, evaluate_policy, record_policy_decision
+from app.pdp.rls import apply_caller_rls_context
 
 
 async def _evaluate_and_enforce(
@@ -51,11 +52,7 @@ async def _evaluate_and_enforce(
     if final_result.decision != "ALLOW":
         raise ForbiddenError(final_result.detail, code=final_result.reason_code)
 
-    await apply_rls_context(
-        session,
-        company_id=caller.company_id,
-        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
-    )
+    await apply_caller_rls_context(session, caller)
     return final_result
 
 
@@ -67,6 +64,7 @@ def require_any_pdp(
     domain: str = "hr",
     aggregation_level: Literal["individual", "consolidated"] = "individual",
     self_scoped: bool = False,
+    scope_from_caller: bool = False,
 ) -> Callable[..., object]:
     """Build a FastAPI dependency that authorises if any listed action passes the 6-step PDP."""
 
@@ -80,6 +78,9 @@ def require_any_pdp(
             company_id=caller.company_id,
             sensitivity_class=sensitivity_class,
             owner_employee_id=caller.employee_id if self_scoped else None,
+            branch_id=caller.assigned_branch_ids[0] if (scope_from_caller and caller.assigned_branch_ids) else None,
+            department_id=caller.department_subtree_ids[0] if (scope_from_caller and caller.department_subtree_ids) else None,
+            team_id=caller.team_ids[0] if (scope_from_caller and caller.team_ids) else None,
             aggregation_level=aggregation_level,
             domain=domain,
         )

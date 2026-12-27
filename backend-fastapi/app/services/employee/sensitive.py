@@ -17,6 +17,7 @@ from app.models.h2_employees import (
     HrEmployeeDocuments,
     HrEmployeeStatutoryIds,
 )
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.employees import (
     STATUTORY_PATTERNS,
     BankAccountCreate,
@@ -109,6 +110,7 @@ async def list_masked_statutory_ids(
     offset: int = 0,
 ) -> list[HrEmployeeStatutoryIds]:
     """List masked statutory IDs for a company-scoped employee with optional type filter."""
+    await apply_caller_rls_context(session, caller)
     emp, assignment = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id
     )
@@ -160,6 +162,7 @@ async def unmask_statutory_id(
     if normalized_type not in STATUTORY_PATTERNS:
         raise ValidationAppError(f"Unsupported statutory ID type: '{id_type}'.")
 
+    await apply_caller_rls_context(session, caller)
     emp, assignment = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id
     )
@@ -234,6 +237,41 @@ async def add_bank_account(
     return bank
 
 
+async def list_employee_bank_accounts(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    employee_id: UUID,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[HrEmployeeBankAccounts]:
+    """List token-free masked bank accounts for a company-scoped employee."""
+    await apply_caller_rls_context(session, caller)
+    emp, assignment = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id
+    )
+    action = "self.view" if caller.employee_id == employee_id else "employee.view"
+    await enforce_employee_access(
+        session,
+        caller=caller,
+        emp=emp,
+        assignment=assignment,
+        action=action,
+        sensitivity_class="CONFIDENTIAL",
+        resource_type="BANK_ACCOUNT",
+    )
+    stmt = (
+        select(HrEmployeeBankAccounts)
+        .where(HrEmployeeBankAccounts.employee_id == employee_id)
+        .order_by(HrEmployeeBankAccounts.valid_from.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = list((await session.execute(stmt)).scalars().all())
+    await session.commit()
+    return rows
+
+
 async def register_employee_document(
     session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: EmployeeDocumentCreate
 ) -> HrEmployeeDocuments:
@@ -272,6 +310,7 @@ async def read_employee_document(
     purpose: str | None,
 ) -> HrEmployeeDocuments:
     """Authorize and return employee document metadata respecting sensitivity classification."""
+    await apply_caller_rls_context(session, caller)
     emp, assignment = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id
     )

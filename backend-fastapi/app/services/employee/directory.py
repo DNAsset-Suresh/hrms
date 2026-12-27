@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.crypto import encrypt_field
-from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
-from app.db.session import apply_rls_context
+from app.core.errors import ForbiddenError, NotFoundError, ValidationAppError
 from app.models.h1_org import HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
-from app.pdp.catalogue import SensitivityClass
-from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
-from app.schemas.employees import AssignmentCreate, EmployeeCreate, EmployeeOut
+from app.pdp.catalogue import ROLE_POLICIES, SensitivityClass
+from app.pdp.engine import (
+    ResourceContext,
+    evaluate_policy,
+    record_policy_decision,
+    resolve_effective_role_policy,
+)
+from app.pdp.rls import apply_caller_rls_context
+from app.schemas.employees import AssignmentCreate, EmployeeCreate, EmployeeOptionOut, EmployeeOut
+from app.services.employee.validators import assert_unique_employee_identity, escape_like_pattern
 from app.services.organisation.entities import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
 
@@ -88,11 +95,7 @@ async def enforce_employee_access(
     if decision.decision != "ALLOW":
         await session.commit()
         raise ForbiddenError(decision.detail, code=decision.reason_code)
-    await apply_rls_context(
-        session,
-        company_id=caller.company_id,
-        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
-    )
+    await apply_caller_rls_context(session, caller)
     return decision.decision_id
 
 
@@ -119,35 +122,6 @@ def to_employee_out(emp: HrEmployees, assignment: HrEmployeeAssignments | None) 
         department_id=assignment.department_id if assignment else None,
         designation_id=assignment.designation_id if assignment else None,
     )
-
-
-async def _assert_unique_employee_identity(
-    session: AsyncSession, payload: EmployeeCreate, normalized_emp_no: str
-) -> None:
-    dup_emp_no = (
-        await session.execute(
-            select(HrEmployees.employee_id).where(
-                HrEmployees.company_id == payload.company_id,
-                HrEmployees.employee_number == normalized_emp_no,
-            )
-        )
-    ).scalar_one_or_none()
-    if dup_emp_no is not None:
-        raise ConflictError("Employee number already exists in this company.")
-
-    if payload.user_id is None:
-        return
-    dup_user = (
-        await session.execute(
-            select(HrEmployees.employee_id).where(
-                HrEmployees.company_id == payload.company_id,
-                HrEmployees.user_id == payload.user_id,
-                HrEmployees.employee_status != "SEPARATED",
-            )
-        )
-    ).scalar_one_or_none()
-    if dup_user is not None:
-        raise ConflictError("Shared user_id is already linked to an active employee in this company.")
 
 
 def _build_employee_model(
@@ -201,7 +175,12 @@ async def create_employee(
     await _assert_assignment_refs_in_company(
         session, payload.company_id, payload.branch_id, payload.designation_id
     )
-    await _assert_unique_employee_identity(session, payload, normalized_emp_no)
+    await assert_unique_employee_identity(
+        session,
+        company_id=payload.company_id,
+        employee_number=normalized_emp_no,
+        user_id=payload.user_id,
+    )
     emp = _build_employee_model(caller, payload, normalized_emp_no)
     session.add(emp)
     await session.flush()
@@ -241,6 +220,7 @@ async def get_employee_profile(
     session: AsyncSession, caller: CallerIdentity, employee_id: UUID
 ) -> EmployeeOut:
     """Retrieve a company-scoped employee profile after PDP authorization."""
+    await apply_caller_rls_context(session, caller)
     emp, assignment = await load_employee_and_primary_assignment(
         session, employee_id, company_id=caller.company_id
     )
@@ -303,3 +283,143 @@ async def create_assignment(
     await session.commit()
     await session.refresh(assignment)
     return assignment
+
+
+def _apply_employee_scope_filters(stmt: Any, caller: CallerIdentity, view: str) -> Any:
+    roles = set(caller.roles)
+    if roles & {"HR_ADMIN", "COO", "CEO", "CFO", "FINANCIAL_ADMIN", "LEGAL_ADMIN"}:
+        return stmt
+    if roles & {"DEPARTMENT_HEAD", "DEPARTMENT_MANAGER", "BRANCH_DEPT_MANAGER"}:
+        return stmt.where(
+            HrEmployeeAssignments.department_id.in_(caller.department_subtree_ids)
+            if caller.department_subtree_ids
+            else False
+        )
+    if roles & {"TEAM_LEAD", "BRANCH_SUPERVISOR", "BRANCH_TEAM_LEAD"}:
+        return stmt.where(
+            HrEmployeeAssignments.team_id.in_(caller.team_ids) if caller.team_ids else False
+        )
+    if roles & {"BRANCH_MANAGER", "ASSOCIATE_FINANCE_OFFICER", "ASSOCIATE_LEGAL_OFFICER"}:
+        return stmt.where(
+            HrEmployeeAssignments.branch_id.in_(caller.assigned_branch_ids)
+            if caller.assigned_branch_ids
+            else False
+        )
+    if view == "full" and caller.employee_id is not None:
+        return stmt.where(HrEmployees.employee_id == caller.employee_id)
+    return stmt
+
+
+def _assert_full_directory_permitted(caller: CallerIdentity) -> None:
+    if not caller.is_active:
+        raise ForbiddenError("Account is inactive or separated.", code="MISSING_PERMISSION")
+    if "class:CONFIDENTIAL" in caller.explicit_denies or "CONFIDENTIAL" in caller.explicit_denies:
+        raise ForbiddenError("Full directory view blocked by explicit deny.", code="EXPLICIT_DENY")
+    overrides = {ov.role_code: ov for ov in caller.role_mapping_overrides}
+    effective = [
+        resolve_effective_role_policy(ROLE_POLICIES[r], overrides) for r in caller.roles if r in ROLE_POLICIES
+    ]
+    allowed = any("CONFIDENTIAL" in pol.allowed_classes for pol in effective)
+    if not allowed:
+        raise ForbiddenError(
+            "Full directory view requires CONFIDENTIAL access; use view=options.",
+            code="RESTRICTED_CLASS",
+        )
+
+
+def _format_employee_rows(
+    rows: list[Any], view: Literal["full", "options"]
+) -> list[EmployeeOut] | list[EmployeeOptionOut]:
+    if view == "options":
+        return [
+            EmployeeOptionOut(
+                employee_id=e.employee_id,
+                employee_number=e.employee_number,
+                display_name=f"{e.first_name} {e.last_name or ''}".strip(),
+                branch_id=a.branch_id if a else None,
+                designation_id=a.designation_id if a else None,
+                employee_status=e.employee_status,
+            )
+            for e, a in rows
+        ]
+    return [to_employee_out(e, a) for e, a in rows]
+
+
+async def list_employees(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    *,
+    search: str | None = None,
+    branch_id: UUID | None = None,
+    employee_status: str | None = None,
+    view: Literal["full", "options"] = "full",
+    limit: int = 100,
+    offset: int = 0,
+) -> list[EmployeeOut] | list[EmployeeOptionOut]:
+    """List company employees scoped by caller ABAC & PG RLS in full or dropdown options view."""
+    if view == "full":
+        _assert_full_directory_permitted(caller)
+    await apply_caller_rls_context(session, caller)
+    stmt = (
+        select(HrEmployees, HrEmployeeAssignments)
+        .outerjoin(
+            HrEmployeeAssignments,
+            (HrEmployeeAssignments.employee_id == HrEmployees.employee_id)
+            & (HrEmployeeAssignments.is_primary.is_(True))
+            & (HrEmployeeAssignments.valid_until.is_(None)),
+        )
+        .where(HrEmployees.company_id == caller.company_id)
+        .order_by(HrEmployees.employee_number.asc())
+    )
+    stmt = _apply_employee_scope_filters(stmt, caller, view)
+    if branch_id is not None:
+        stmt = stmt.where(HrEmployeeAssignments.branch_id == branch_id)
+    if employee_status is not None:
+        stmt = stmt.where(HrEmployees.employee_status == employee_status.upper())
+    if search and search.strip():
+        pattern = f"%{escape_like_pattern(search.strip().lower())}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(HrEmployees.employee_number).like(pattern, escape="\\"),
+                func.lower(HrEmployees.first_name).like(pattern, escape="\\"),
+                func.lower(func.coalesce(HrEmployees.last_name, "")).like(pattern, escape="\\"),
+                func.lower(func.coalesce(HrEmployees.work_email, "")).like(pattern, escape="\\"),
+            )
+        )
+    rows = list((await session.execute(stmt.limit(limit).offset(offset))).all())
+    return _format_employee_rows(rows, view)
+
+
+async def list_employee_assignments(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    employee_id: UUID,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[HrEmployeeAssignments]:
+    """List effective-dated assignments for a company-scoped employee."""
+    await apply_caller_rls_context(session, caller)
+    emp, assignment = await load_employee_and_primary_assignment(
+        session, employee_id, company_id=caller.company_id
+    )
+    action = "self.view" if caller.employee_id == employee_id else "employee.view"
+    await enforce_employee_access(
+        session,
+        caller=caller,
+        emp=emp,
+        assignment=assignment,
+        action=action,
+        sensitivity_class="CONFIDENTIAL",
+        resource_type="EMPLOYEE_ASSIGNMENT",
+    )
+    stmt = (
+        select(HrEmployeeAssignments)
+        .where(HrEmployeeAssignments.employee_id == employee_id)
+        .order_by(HrEmployeeAssignments.valid_from.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    rows = list((await session.execute(stmt)).scalars().all())
+    await session.commit()
+    return rows

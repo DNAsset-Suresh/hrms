@@ -84,6 +84,44 @@ async def reporting_get_executive_summary(from_date: str, to_date: str) -> dict[
     )
 
 
+async def reporting_list_exports(limit: int = 50) -> dict[str, Any]:
+    """List company-scoped export jobs visible to the authenticated caller."""
+    caller = get_mcp_caller()
+    bounded_limit = min(max(limit, 1), 100)
+    resource = ResourceContext(
+        resource_type="HR_EXPORT",
+        company_id=caller.company_id,
+        sensitivity_class="INTERNAL",
+        aggregation_level="consolidated",
+        domain="technology",
+    )
+
+    async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
+        jobs = await reporting_service.list_export_jobs(db, active_caller, limit=bounded_limit, offset=0)
+        return {
+            "items": [
+                {
+                    "export_job_id": str(j.export_job_id),
+                    "report_code": j.report_code,
+                    "is_unmasked": j.is_unmasked,
+                    "job_status": j.job_status,
+                    "result_document_id": str(j.result_document_id) if j.result_document_id else None,
+                    "expires_at": j.expires_at.isoformat() if j.expires_at else None,
+                }
+                for j in jobs
+            ]
+        }
+
+    return await execute_pdp_guarded_tool(
+        actions=("hr.dashboard.view", "hr.records.view", "payroll.cost.view", "branch.summary.view", "security.audit.view"),
+        resource=resource,
+        prompt_summary="List company export jobs",
+        handler=_run,
+    )
+
+
 def register_reporting_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-gated HR reporting MCP tools enforcing group_size >= 5."""
-    register_domain_mcp_tools(mcp, (reporting_get_workforce_metrics, reporting_get_executive_summary))
+    register_domain_mcp_tools(
+        mcp, (reporting_get_workforce_metrics, reporting_get_executive_summary, reporting_list_exports)
+    )

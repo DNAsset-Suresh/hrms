@@ -162,6 +162,34 @@ async def me_add_contact(
     )
 
 
+async def employees_directory_options(search: str | None = None, limit: int = 50) -> dict[str, Any]:
+    """List company work-directory options (PUBLIC_DIRECTORY only; zero PII/salary fields)."""
+    caller = get_mcp_caller()
+    bounded_limit = min(max(limit, 1), 100)
+    resource = ResourceContext(
+        resource_type="EMPLOYEE",
+        company_id=caller.company_id,
+        sensitivity_class="PUBLIC_DIRECTORY",
+        owner_employee_id=caller.employee_id,
+        branch_id=caller.assigned_branch_ids[0] if caller.assigned_branch_ids else None,
+        department_id=caller.department_subtree_ids[0] if caller.department_subtree_ids else None,
+        team_id=caller.team_ids[0] if caller.team_ids else None,
+    )
+
+    async def _run(db, active_caller: CallerIdentity) -> dict[str, Any]:
+        rows = await emp_service.list_employees(
+            db, active_caller, search=search, view="options", limit=bounded_limit, offset=0
+        )
+        return {"items": [r.model_dump(mode="json") for r in rows]}
+
+    return await execute_pdp_guarded_tool(
+        actions=("employee.directory.view", "employee.view", "employee.lifecycle.manage", "self.view"),
+        resource=resource,
+        prompt_summary="List public directory employee options",
+        handler=_run,
+    )
+
+
 def register_org_emp_mcp_tools(mcp: MCPServer) -> None:
     """Register PDP-enforced Module H1 & H2 MCP tools."""
     register_domain_mcp_tools(
@@ -170,6 +198,7 @@ def register_org_emp_mcp_tools(mcp: MCPServer) -> None:
             org_list_branches,
             org_get_chart,
             employee_get_profile,
+            employees_directory_options,
             employee_list_statutory_masked,
             me_add_contact,
         ),

@@ -9,8 +9,11 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import AccessRequestSubmission, ConnectorBundle, NotificationMessage
+from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
+from app.core.logging import get_correlation_id, get_logger
 from app.models.h1_org import HrDesignations
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h3_talent import (
@@ -28,8 +31,11 @@ from app.schemas.talent import (
     JoinerActivateRequest,
 )
 from app.services.employee.directory import load_employee_and_primary_assignment
+from app.services.employee.validators import assert_unique_employee_identity
 from app.services.organisation import load_branch_in_company
 from app.services.outbox import enqueue_outbox_event
+
+logger = get_logger(__name__)
 
 
 def assert_checklist_evidence_satisfied(
@@ -74,6 +80,37 @@ async def create_checklist_template(
     return template
 
 
+async def _find_matching_template(
+    session: AsyncSession,
+    checklist_type: str,
+    branch_id: UUID | None,
+    designation_id: UUID | None,
+) -> HrChecklistTemplates | None:
+    if branch_id is not None or designation_id is not None:
+        specific = (
+            await session.execute(
+                select(HrChecklistTemplates)
+                .where(
+                    HrChecklistTemplates.checklist_type == checklist_type,
+                    (HrChecklistTemplates.branch_id == branch_id)
+                    | (HrChecklistTemplates.designation_id == designation_id),
+                )
+                .order_by(HrChecklistTemplates.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if specific is not None:
+            return specific
+    return (
+        await session.execute(
+            select(HrChecklistTemplates)
+            .where(HrChecklistTemplates.checklist_type == checklist_type)
+            .order_by(HrChecklistTemplates.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
 async def instantiate_checklist_from_template(
     session: AsyncSession,
     *,
@@ -81,13 +118,11 @@ async def instantiate_checklist_from_template(
     checklist_type: str,
     reference_date: date,
     created_by_user_id: UUID,
+    branch_id: UUID | None = None,
+    designation_id: UUID | None = None,
 ) -> UUID | None:
     """Instantiate an ONBOARDING or OFFBOARDING checklist from matching active template."""
-    template = (
-        await session.execute(
-            select(HrChecklistTemplates).where(HrChecklistTemplates.checklist_type == checklist_type).limit(1)
-        )
-    ).scalar_one_or_none()
+    template = await _find_matching_template(session, checklist_type, branch_id, designation_id)
     if template is None:
         return None
 
@@ -147,21 +182,6 @@ def _build_prejoining_employee(
     )
 
 
-async def _assert_unique_employee_number(
-    session: AsyncSession, company_id: UUID, normalized_emp_no: str
-) -> None:
-    dup_emp = (
-        await session.execute(
-            select(HrEmployees.employee_id).where(
-                HrEmployees.company_id == company_id,
-                HrEmployees.employee_number == normalized_emp_no,
-            )
-        )
-    ).scalar_one_or_none()
-    if dup_emp is not None:
-        raise ConflictError("Employee number already exists in this company.")
-
-
 async def create_prejoining_from_offer(
     session: AsyncSession,
     *,
@@ -176,7 +196,12 @@ async def create_prejoining_from_offer(
 ) -> tuple[UUID, UUID | None]:
     """Create PRE_JOINING employee, initial assignment, and onboarding checklist on ACCEPTED offer."""
     normalized_emp_no = employee_number.strip().upper()
-    await _assert_unique_employee_number(session, caller.company_id, normalized_emp_no)
+    await assert_unique_employee_identity(
+        session,
+        company_id=caller.company_id,
+        employee_number=normalized_emp_no,
+        user_id=user_id,
+    )
     emp = _build_prejoining_employee(
         caller, offer, candidate, normalized_emp_no, user_id, employment_type, probation_months
     )
@@ -202,6 +227,8 @@ async def create_prejoining_from_offer(
         checklist_type="ONBOARDING",
         reference_date=offer.proposed_joining_date,
         created_by_user_id=caller.user_id,
+        branch_id=requisition.branch_id,
+        designation_id=offer.designation_id,
     )
     return emp.employee_id, checklist_id
 
@@ -261,10 +288,12 @@ async def complete_checklist_item(
     await session.flush()
     open_remaining = (
         await session.execute(
-            select(HrChecklistItems.item_id).where(
+            select(HrChecklistItems.item_id)
+            .where(
                 HrChecklistItems.checklist_id == checklist.checklist_id,
                 HrChecklistItems.item_status == "OPEN",
             )
+            .limit(1)
         )
     ).scalar_one_or_none()
     if open_remaining is None:
@@ -326,9 +355,61 @@ async def _create_joiner_events(
     return prov
 
 
+async def _dispatch_joiner_connectors(
+    *,
+    connectors: ConnectorBundle | None,
+    caller_user_id: UUID,
+    emp_id: UUID,
+    payload: JoinerActivateRequest,
+    prov: HrAccessProvisioningRequests,
+    now: datetime,
+) -> None:
+    conn = connectors or get_connectors()
+    corr_id = get_correlation_id()
+    try:
+        await conn.shared_core.submit_access_request(
+            AccessRequestSubmission(
+                provisioning_request_id=prov.provisioning_request_id,
+                user_id=payload.user_id,
+                request_type="JOINER",
+                requested_roles=tuple(payload.shared_roles_to_request),
+                sla_deadline_iso=(now + timedelta(days=1)).isoformat(),
+                correlation_id=corr_id,
+            )
+        )
+        await conn.shared_core.write_audit_event(
+            actor_user_id=caller_user_id,
+            action="JOINER_ACTIVATE",
+            resource_type="ACCESS_PROVISIONING",
+            resource_id=str(prov.provisioning_request_id),
+            correlation_id=corr_id,
+        )
+        await conn.sales_notify.send_notification(
+            NotificationMessage(
+                recipient_user_id=payload.user_id,
+                template_code="JOINER_WELCOME",
+                reference_type="EMPLOYEE",
+                reference_id=str(emp_id),
+                metadata={"employee_status": "ACTIVE"},
+                correlation_id=corr_id,
+            )
+        )
+    except Exception:
+        logger.warning(
+            "Connector dispatch failed after joiner activation (%s); outbox event remains queued.",
+            emp_id,
+            exc_info=True,
+        )
+
+
 # @nist ac-6 "Enforce SoD on privileged joiner access activation"
 async def activate_joiner(
-    session: AsyncSession, caller: CallerIdentity, employee_id: UUID, payload: JoinerActivateRequest
+    session: AsyncSession,
+    caller: CallerIdentity,
+    employee_id: UUID,
+    payload: JoinerActivateRequest,
+    *,
+    connectors: ConnectorBundle | None = None,
 ) -> HrAccessProvisioningRequests:
     """Activate PRE_JOINING employee in caller's company and emit JOINER provisioning request."""
     emp, _ = await load_employee_and_primary_assignment(
@@ -348,37 +429,12 @@ async def activate_joiner(
     prov = await _create_joiner_events(session, caller, emp, payload, now)
     await session.commit()
     await session.refresh(prov)
+    await _dispatch_joiner_connectors(
+        connectors=connectors,
+        caller_user_id=caller.user_id,
+        emp_id=emp.employee_id,
+        payload=payload,
+        prov=prov,
+        now=now,
+    )
     return prov
-
-
-async def list_employee_onboarding_checklists(
-    session: AsyncSession, company_id: UUID, employee_id: UUID
-) -> list[dict[str, Any]]:
-    """Return company-scoped onboarding checklists with batch-loaded items (avoids N+1)."""
-    checklists = (
-        await session.execute(
-            select(HrChecklists)
-            .join(HrEmployees, HrEmployees.employee_id == HrChecklists.employee_id)
-            .where(HrChecklists.employee_id == employee_id, HrEmployees.company_id == company_id)
-        )
-    ).scalars().all()
-    if not checklists:
-        return []
-    checklist_ids = [ch.checklist_id for ch in checklists]
-    all_items = (
-        await session.execute(select(HrChecklistItems).where(HrChecklistItems.checklist_id.in_(checklist_ids)))
-    ).scalars().all()
-    items_by_checklist: dict[UUID, list[HrChecklistItems]] = {cid: [] for cid in checklist_ids}
-    for item in all_items:
-        items_by_checklist[item.checklist_id].append(item)
-    return [
-        {
-            "checklist_id": str(ch.checklist_id),
-            "checklist_status": ch.checklist_status,
-            "items": [
-                {"item_code": i.item_code, "item_status": i.item_status}
-                for i in items_by_checklist[ch.checklist_id]
-            ],
-        }
-        for ch in checklists
-    ]

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ForbiddenError
+from app.core.logging import get_logger
 from app.db.session import apply_rls_context
 from app.models.h1_org import HrBranches, HrPositions
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
@@ -26,11 +30,15 @@ from app.schemas.reporting import (
     ProjectionRefreshOut,
     ProjectionRefreshRequest,
 )
+from app.services.files import save_generated_document
 from app.services.outbox import enqueue_outbox_event
 from app.services.reporting.projections import (
     DEFAULT_EXPORT_TTL_HOURS,
     assert_metric_allowed,
+    filter_and_suppress_projections,
 )
+
+logger = get_logger(__name__)
 
 
 async def _count_headcount_by_branch(
@@ -145,7 +153,8 @@ async def _collect_leave_payroll_expenses(
         matched_expenses += 1
         try:
             expense_total += Decimal(str(payload.get("approved_amount", "0.00")))
-        except (InvalidOperation, TypeError, ValueError):
+        except (InvalidOperation, TypeError, ValueError) as exc:
+            logger.warning("Skipping malformed ExpenseApproved amount (%s): %s", row.message_id, exc)
             continue
     return leave_days, payroll_cost, expense_total, matched_expenses
 
@@ -254,15 +263,87 @@ async def _authorize_unmasked_export(
     )
 
 
+def _safe_export_cell(value: object) -> str:
+    raw = "" if value is None else str(value)
+    return f"'{raw}" if raw and raw[0] in ("=", "+", "-", "@", "\t", "\r") else raw
+
+
+def _serialize_export_csv(
+    slices: list[Any], suppressed_count: int, report_code: str, is_unmasked: bool
+) -> bytes:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["report_code", "period_date", "company_id", "branch_id", "department_id", "group_size", "metric_value", "suppressed_slices"]
+    )
+    for row in slices:
+        writer.writerow([
+            _safe_export_cell(row.metric_code),
+            row.period_date.isoformat(),
+            str(row.company_id),
+            str(row.branch_id or ""),
+            str(row.department_id or ""),
+            row.group_size,
+            str(row.metric_value),
+            suppressed_count,
+        ])
+    if not slices:
+        writer.writerow([_safe_export_cell(report_code), "", "", "", "", 0, "0.0000" if is_unmasked else "SUPPRESSED", suppressed_count])
+    return buf.getvalue().encode("utf-8")
+
+
+async def _generate_export_document(
+    session: AsyncSession, caller: CallerIdentity, payload: ExportJobCreate
+) -> UUID:
+    await apply_rls_context(
+        session,
+        company_id=caller.company_id,
+        branch_ids=["*"] if "HR_ADMIN" in caller.roles else (list(caller.assigned_branch_ids) or None),
+    )
+    rows = list(
+        (
+            await session.execute(
+                select(HrReportingProjection)
+                .where(
+                    HrReportingProjection.company_id == caller.company_id,
+                    HrReportingProjection.metric_code == payload.report_code,
+                    HrReportingProjection.period_date >= payload.from_date,
+                    HrReportingProjection.period_date <= payload.to_date,
+                )
+                .order_by(HrReportingProjection.period_date.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    company_wide = bool(set(caller.roles) & {"HR_ADMIN", "CFO", "CEO", "COO", "BOARD_CHAIRPERSON", "BOARD_MEMBER"})
+    slices, suppressed = filter_and_suppress_projections(
+        rows,
+        consolidated=not payload.is_unmasked,
+        assigned_branch_ids=caller.assigned_branch_ids,
+        restrict_to_branches=not company_wide,
+    )
+    content = _serialize_export_csv(slices, suppressed, payload.report_code, payload.is_unmasked)
+    ext = "csv" if payload.export_format == "CSV" else "xlsx.csv"
+    return save_generated_document(
+        caller,
+        filename=f"{payload.report_code.lower()}_export.{ext}",
+        content_type="text/csv",
+        data=content,
+        purpose=payload.purpose,
+    )
+
+
 # @nist au-2 "Audit export job creation and enforce MFA step-up for unmasked exports"
 async def create_export_job(
     session: AsyncSession, caller: CallerIdentity, payload: ExportJobCreate
 ) -> HrExportJobs:
-    """Queue a time-bounded export job and emit ExportCompleted outbox event."""
+    """Queue and materialise a time-bounded export artifact, emitting ExportCompleted outbox event."""
     assert_metric_allowed(caller, payload.report_code)
     if payload.is_unmasked:
         await _authorize_unmasked_export(session, caller, payload.purpose)
 
+    result_doc_id = await _generate_export_document(session, caller, payload)
     now = datetime.now(UTC)
     job = HrExportJobs(
         requested_by_user_id=caller.user_id,
@@ -275,8 +356,9 @@ async def create_export_job(
         },
         purpose=payload.purpose,
         is_unmasked=payload.is_unmasked,
+        result_document_id=result_doc_id,
         expires_at=now + timedelta(hours=DEFAULT_EXPORT_TTL_HOURS),
-        job_status="QUEUED",
+        job_status="DONE",
         created_by_user_id=caller.user_id,
     )
     session.add(job)
@@ -290,6 +372,7 @@ async def create_export_job(
             "export_job_id": job.export_job_id,
             "report_code": job.report_code,
             "is_unmasked": job.is_unmasked,
+            "result_document_id": result_doc_id,
             "job_status": job.job_status,
         },
     )
@@ -305,8 +388,20 @@ async def list_export_jobs(
     limit: int = 100,
     offset: int = 0,
 ) -> list[HrExportJobs]:
-    """List export jobs visible to caller with bounded pagination."""
-    stmt = select(HrExportJobs).order_by(HrExportJobs.created_at.desc())
+    """List export jobs visible to caller in company scope with bounded pagination."""
+    company_users = select(HrEmployees.user_id).where(
+        HrEmployees.company_id == caller.company_id, HrEmployees.user_id.is_not(None)
+    )
+    stmt = (
+        select(HrExportJobs)
+        .where(
+            or_(
+                HrExportJobs.requested_by_user_id == caller.user_id,
+                HrExportJobs.requested_by_user_id.in_(company_users),
+            )
+        )
+        .order_by(HrExportJobs.created_at.desc())
+    )
     if "HR_ADMIN" not in caller.roles and "CTO" not in caller.roles:
         stmt = stmt.where(HrExportJobs.requested_by_user_id == caller.user_id)
     return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())

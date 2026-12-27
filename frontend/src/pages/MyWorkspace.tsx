@@ -1,126 +1,230 @@
-import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useAuth, useMe } from '../hooks/auth';
+import { Async, Card, KV, PageHead, Pill } from '../components/ui';
+import {
+  AddContactModal,
+  RequestChangeModal,
+  type ChangeRequestCreatePayload,
+  type SelfContactCreatePayload,
+} from '../features/me/WorkspaceModals';
+import { useMe } from '../hooks/auth';
 import { useAction, useDialog, useGet } from '../hooks/data';
-import { Async, Card, FormModal, KV, PageHead, Pill, useToast } from '../components/ui';
-import { patch, post, put } from '../services/api';
-import { fdate, inr, ROLE_LABEL } from '../services/format';
-import { Balances } from '../features/leave/LeaveBalances';
+import { useI18n } from '../hooks/i18n';
+import { post } from '../services/api';
+import { fdate, ROLE_LABEL } from '../services/format';
+
+interface EmployeeProfileOut {
+  readonly employee_id: string;
+  readonly employee_number: string;
+  readonly first_name: string;
+  readonly last_name: string | null;
+  readonly preferred_name: string | null;
+  readonly work_email: string | null;
+  readonly employment_type: string;
+  readonly joining_date: string;
+  readonly probation_end_date: string | null;
+  readonly confirmation_date: string | null;
+  readonly employee_status: string;
+}
+
+interface SelfContactItem {
+  readonly employee_contact_id: string;
+  readonly contact_type: string;
+  readonly name: string | null;
+  readonly relationship: string | null;
+  readonly masked_value: string;
+}
+
+interface ChangeRequestItem {
+  readonly change_request_id: string;
+  readonly change_type: string;
+  readonly request_status: string;
+  readonly decision_reason: string | null;
+  readonly created_at: string;
+}
+
+interface LeaveBalanceSummaryItem {
+  readonly leave_type_id: string;
+  readonly leave_code: string;
+  readonly leave_name: string;
+  readonly balance_days: string;
+}
+
+type WorkspaceDialog = 'contact' | 'change';
 
 export function MyWorkspace() {
   const me = useMe();
-  const { refresh } = useAuth();
-  const q = useGet<any>(me.employee ? '/employees/me' : null);
-  const exits = useGet<any>(me.employee ? '/exits' : null);
-  const policies = useGet<any>(me.employee ? '/admin/policies' : null);
-  const act = useAction();
-  const toast = useToast();
-  const [dlg, open, close] = useDialog<string>();
-  const [ids, setIds] = useState<any>(null);
-  const settings = useGet<any>('/admin/settings');
+  const { t } = useI18n();
+  const runAction = useAction();
+  const [activeDialog, openDialog, closeDialog] = useDialog<WorkspaceDialog>();
+
+  const enabled = Boolean(me.employee);
+  const profileQuery = useGet<EmployeeProfileOut>(enabled ? '/me' : null);
+  const contactsQuery = useGet<SelfContactItem[]>(enabled ? '/me/contacts' : null);
+  const changesQuery = useGet<ChangeRequestItem[]>(enabled ? '/me/change-requests' : null);
+  const balancesQuery = useGet<LeaveBalanceSummaryItem[]>(enabled ? '/leave/balances' : null);
+
   return (
     <>
-      <PageHead title="My workspace" actions={<button className="btn" onClick={() => open('password')}>Change password</button>} />
-      {!me.employee && <div className="alert info"><b>No employee record is linked to this account.</b><span>This is an administrator-only login (for example the first HR account created by the bootstrap script). Create your own employee record in Employees if you also need payslips, leave and attendance.</span></div>}
-      {me.employee && <Async q={q}>
-        {(e) => (
-          <div className="grid">
-            <Card title="Profile" actions={<button className="btn sm" onClick={() => open('profile')}>Update contact</button>}>
-              <KV rows={[['Employee ID', <span className="mono" key="c">{e.code}</span>], ['Name', e.name], ['Designation', e.designation], ['Department', e.dept], ['Manager', e.manager?.name], ['Role', ROLE_LABEL[e.role]], ['Email', e.email], ['Mobile', e.phone], ['Joined', fdate(e.doj)], ['Date of birth', fdate(e.dob)], ['Address', e.address], ['Status', <Pill key="s">{e.status}</Pill>]]} />
-            </Card>
-            <Card title="Pay and statutory details" actions={<button className="btn sm" onClick={() => open('bank')}>Update bank details</button>}>
-              <KV rows={[['Annual CTC', inr(e.ctcPaise)], ['PAN', ids?.pan ?? e.pan], ['UAN', ids?.uan ?? e.uan], ['ESI IP', ids?.esic ?? e.esic], ['Bank account', ids?.bankAccount ?? e.bankAccount], ['IFSC', e.ifsc]]} />
-              <span>
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={async () => {
-                    if (ids) setIds(null);
-                    else setIds(await act(() => post(`/employees/${e.id}/reveal`)));
-                  }}
-                >
-                  {ids ? 'Hide numbers' : 'Show full numbers'}
-                </button>
-              </span>
-              <div className="row"><Link className="btn sm" to="/payroll">My payslips</Link><Link className="btn sm" to="/compensation">My compensation</Link></div>
-            </Card>
-            <Card title="Leave balance"><Balances /><Link className="btn sm" to="/leave">Apply or view requests</Link></Card>
-            <Card title="HR Policies & Acknowledgements">
-              <Async q={policies}>
-                {(pd) =>
-                  !pd.items?.length ? (
-                    <p className="sm muted">No active HR policies published.</p>
-                  ) : (
-                    <div style={{ display: 'grid', gap: 10 }}>
-                      {pd.items.map((p: any) => (
-                        <div key={p.id} style={{ borderBottom: '1px solid var(--line)', paddingBottom: 8, display: 'grid', gap: 4 }}>
-                          <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-                            <strong>{p.title} <span className="sm muted">v{p.version}</span></strong>
-                            <Pill>{p.acknowledgedByMe ? 'Acknowledged' : p.requiresAcknowledgement ? 'Pending' : 'Info'}</Pill>
-                          </div>
-                          {p.summary && <p className="sm muted" style={{ margin: 0 }}>{p.summary}</p>}
-                          {p.content && (
-                            <details>
-                              <summary className="sm" style={{ cursor: 'pointer' }}>Read full policy</summary>
-                              <div className="sm" style={{ whiteSpace: 'pre-wrap', marginTop: 6, padding: 8, borderRadius: 6, background: 'var(--sunk)' }}>
-                                {p.content}
-                              </div>
-                            </details>
-                          )}
-                          {p.requiresAcknowledgement && !p.acknowledgedByMe && (
-                            <div>
-                              <button
-                                type="button"
-                                className="btn sm primary"
-                                onClick={async () => {
-                                  try {
-                                    await act(() => post(`/admin/policies/${p.id}/acknowledge`), 'Policy acknowledged');
-                                  } catch (err: any) {
-                                    toast(err?.message || 'Could not acknowledge policy.');
-                                  }
-                                }}
-                              >
-                                Acknowledge Policy
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )
-                }
-              </Async>
-            </Card>
-            <Card title="Separation">
-              <Async q={exits}>
-                {(d) => {
-                  const open_ = d.items.find((x: any) => ['Submitted', 'Approved'].includes(x.status));
-                  return open_ ? (
-                    <>
-                      <p>{open_.type} · <Pill>{open_.status}</Pill></p>
-                      <p className="sm">Proposed last day {fdate(open_.proposedLwd)}{open_.lwd ? ` · approved last day ${fdate(open_.lwd)}` : ''}</p>
-                      {open_.status === 'Submitted' && <span><button className="btn sm" onClick={() => act(() => post(`/exits/${open_._id}/withdraw`), 'Resignation withdrawn')}>Withdraw resignation</button></span>}
-                    </>
-                  ) : (
-                    <>
-                      <p className="sm muted">Notice period per policy: {settings.data?.noticeDays ?? '—'} days.</p>
-                      <span><button className="btn sm" onClick={() => open('resign')}>Submit resignation</button></span>
-                    </>
-                  );
-                }}
-              </Async>
-            </Card>
-          </div>
-        )}
-      </Async>}
-      {dlg === 'password' && (
-        <FormModal title="Change password" onClose={close} ok="Change password"
-          fields={[{ n: 'currentPassword', l: 'Current password', t: 'password', req: true }, { n: 'newPassword', l: 'New password', t: 'password', req: true, help: 'At least 10 characters with letters and numbers. Other devices will be signed out.' }, { n: 'confirm', l: 'Confirm new password', t: 'password', req: true }]}
-          onSubmit={async (v) => { if (v.newPassword !== v.confirm) throw new Error('Passwords do not match.'); await act(() => post('/auth/password', v), 'Password changed'); await refresh(); }} />
+      <PageHead title={t('me.title', 'My workspace')} />
+
+      {!me.employee ? (
+        <div className="alert info">
+          <b>{t('me.noEmployeeTitle', 'No employee profile is linked to this account.')}</b>
+          <span>{t('me.noEmployeeDesc', 'Self-service records apply to employee-linked accounts.')}</span>
+        </div>
+      ) : (
+        <div className="grid">
+          <Card title={t('me.profile', 'My profile')}>
+            <Async q={profileQuery}>
+              {(emp) => (
+                <KV
+                  rows={[
+                    ['Employee ID', <span className="mono" key="empno">{emp.employee_number}</span>],
+                    ['Full name', `${emp.first_name} ${emp.last_name ?? ''}`.trim()],
+                    ['Designation', me.employee?.designation ?? '—'],
+                    ['Department', me.employee?.dept ?? '—'],
+                    ['Role tier', ROLE_LABEL[me.user.role]],
+                    ['Work email', emp.work_email ?? '—'],
+                    ['Employment type', emp.employment_type],
+                    ['Joining date', fdate(emp.joining_date)],
+                    ['Probation end', emp.probation_end_date ? fdate(emp.probation_end_date) : '—'],
+                    ['Status', <Pill key="status">{emp.employee_status}</Pill>],
+                  ]}
+                />
+              )}
+            </Async>
+          </Card>
+
+          <Card
+            title={t('me.contacts', 'Personal & emergency contacts')}
+            actions={
+              <button type="button" className="btn sm" onClick={() => openDialog('contact')}>
+                {t('me.addContact', 'Add contact')}
+              </button>
+            }
+          >
+            <Async q={contactsQuery}>
+              {(contacts) =>
+                contacts.length === 0 ? (
+                  <p className="sm muted">No personal or emergency contacts recorded.</p>
+                ) : (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Type</th>
+                          <th>Name</th>
+                          <th>Relationship</th>
+                          <th>Masked value</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {contacts.map((contact) => (
+                          <tr key={contact.employee_contact_id}>
+                            <td>{contact.contact_type}</td>
+                            <td>{contact.name ?? '—'}</td>
+                            <td>{contact.relationship ?? '—'}</td>
+                            <td className="mono">{contact.masked_value}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              }
+            </Async>
+          </Card>
+
+          <Card
+            title={t('me.changeRequests', 'Profile change requests')}
+            actions={
+              <button type="button" className="btn sm" onClick={() => openDialog('change')}>
+                {t('me.requestChange', 'Request change')}
+              </button>
+            }
+          >
+            <Async q={changesQuery}>
+              {(requests) =>
+                requests.length === 0 ? (
+                  <p className="sm muted">No profile change requests submitted.</p>
+                ) : (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Type</th>
+                          <th>Status</th>
+                          <th>Submitted</th>
+                          <th>Reason</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {requests.map((req) => (
+                          <tr key={req.change_request_id}>
+                            <td>{req.change_type}</td>
+                            <td><Pill>{req.request_status}</Pill></td>
+                            <td>{fdate(req.created_at)}</td>
+                            <td>{req.decision_reason ?? '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              }
+            </Async>
+          </Card>
+
+          <Card title={t('me.leaveBalances', 'Leave balances')}>
+            <Async q={balancesQuery}>
+              {(balances) =>
+                balances.length === 0 ? (
+                  <p className="sm muted">No leave balances available.</p>
+                ) : (
+                  <div className="bal">
+                    {balances.map((item) => (
+                      <div key={item.leave_type_id}>
+                        <span>{item.leave_name}</span>
+                        <b>{item.balance_days}</b>
+                        <span className="muted">{item.leave_code}</span>
+                      </div>
+                    ))}
+                  </div>
+                )
+              }
+            </Async>
+            <div className="row" style={{ marginTop: 12 }}>
+              <Link className="btn sm" to="/leave">
+                Apply or view leave
+              </Link>
+              <Link className="btn sm" to="/attendance">
+                Attendance
+              </Link>
+              <Link className="btn sm" to="/notifications">
+                Action inbox
+              </Link>
+            </div>
+          </Card>
+        </div>
       )}
-      {dlg === 'profile' && <FormModal title="Update contact details" onClose={close} initial={{ phone: q.data?.phone, address: q.data?.address }} fields={[{ n: 'phone', l: 'Mobile', ph: '10 digits' }, { n: 'address', l: 'Address', t: 'textarea' }]} onSubmit={(v) => act(() => patch('/employees/me/profile', v), 'Contact details updated')} />}
-      {dlg === 'bank' && <FormModal title="Update bank details" onClose={close} intro={<p className="sm muted">For your security, confirm with your password. The change is audited.</p>} fields={[{ n: 'bankAccount', l: 'Account number', req: true }, { n: 'ifsc', l: 'IFSC', req: true }, { n: 'password', l: 'Your password', t: 'password', req: true }]} onSubmit={(v) => act(() => put('/employees/me/bank', v), 'Bank details updated')} />}
-      {dlg === 'resign' && <FormModal title="Submit resignation" onClose={close} ok="Submit" fields={[{ n: 'proposedLwd', l: 'Proposed last working day', t: 'date', req: true, help: `Policy notice: ${settings.data?.noticeDays ?? '—'} days. Shortfall may be recovered unless waived by HR.` }, { n: 'reason', l: 'Reason', t: 'textarea', req: true }]} onSubmit={(v) => act(() => post('/exits/resign', v), 'Resignation submitted for approval')} />}
+
+      {activeDialog === 'contact' && (
+        <AddContactModal
+          onClose={closeDialog}
+          onSubmit={async (payload: SelfContactCreatePayload) => {
+            await runAction(() => post('/me/contacts', payload), 'Contact added');
+          }}
+        />
+      )}
+
+      {activeDialog === 'change' && (
+        <RequestChangeModal
+          onClose={closeDialog}
+          onSubmit={async (payload: ChangeRequestCreatePayload) => {
+            await runAction(() => post('/me/change-requests', payload), 'Change request submitted');
+          }}
+        />
+      )}
     </>
   );
 }

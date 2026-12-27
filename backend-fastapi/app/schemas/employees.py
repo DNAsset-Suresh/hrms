@@ -27,6 +27,7 @@ EmployeeDocumentType = Literal[
     "OTHER",
 ]
 ChangeRequestType = Literal["BANK", "NAME", "STATUTORY_ID", "DOB"]
+ChangeRequestStatus = Literal["PENDING", "APPROVED", "REJECTED"]
 ChangeDecision = Literal["APPROVED", "REJECTED"]
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -116,6 +117,17 @@ class EmployeeOut(BaseModel):
     branch_id: UUID | None = None
     department_id: UUID | None = None
     designation_id: UUID | None = None
+
+
+class EmployeeOptionOut(BaseModel):
+    """Lightweight directory dropdown projection containing PUBLIC_DIRECTORY fields only."""
+
+    employee_id: UUID
+    employee_number: str
+    display_name: str
+    branch_id: UUID | None = None
+    designation_id: UUID | None = None
+    employee_status: str
 
 
 class AssignmentCreate(BaseModel):
@@ -234,6 +246,25 @@ class ChangeRequestCreate(BaseModel):
     change_type: ChangeRequestType
     proposed_values: dict[str, Any] = Field(min_length=1)
     evidence_document_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_proposed_payload(self) -> ChangeRequestCreate:
+        if self.change_type == "NAME":
+            has_first = isinstance(self.proposed_values.get("first_name"), str) and bool(
+                str(self.proposed_values["first_name"]).strip()
+            )
+            has_last = "last_name" in self.proposed_values
+            if not has_first and not has_last:
+                raise ValueError("NAME change request must include non-empty first_name or last_name.")
+        elif self.change_type == "DOB":
+            date.fromisoformat(str(self.proposed_values.get("date_of_birth", "")))
+        elif self.change_type == "BANK":
+            payload_data = dict(self.proposed_values)
+            payload_data.setdefault("valid_from", date.today().isoformat())
+            BankAccountCreate(**payload_data)
+        elif self.change_type == "STATUTORY_ID":
+            StatutoryIdUpsert(**self.proposed_values)
+        return self
 
 
 class ChangeRequestDecide(BaseModel):

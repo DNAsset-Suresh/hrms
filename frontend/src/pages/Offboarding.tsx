@@ -1,349 +1,263 @@
-import { useState } from 'react';
-import {
-  Async,
-  Card,
-  Confirm,
-  Empty,
-  FormModal,
-  Kpi,
-  PageHead,
-  Pill,
-  Table,
-  Tabs,
-  useToast,
-} from '../components/ui';
+import { useState, type FormEvent } from 'react';
+import { Card, Modal, PageHead, Pill, Table, Tabs, useToast } from '../components/ui';
 import { ExitDetailModal } from '../features/offboarding/ExitDetailModal';
-import { useMe } from '../hooks/auth';
-import { useAction, useDialog, useGet } from '../hooks/data';
-import { useEmployeeOptions } from '../hooks/options';
-import { download, post, del, uploadFile } from '../services/api';
-import { addDaysIso, fdate, todayIST } from '../services/format';
+import { LifecycleMoversPanel } from '../features/offboarding/LifecycleMoversPanel';
+import { useGet } from '../hooks/data';
+import { useI18n } from '../hooks/i18n';
+import { ApiError } from '../services/api';
+import type { EmployeeOptionOut } from '../services/api/employees';
+import {
+  getSeparation,
+  initiateSeparation,
+  type SeparationOut,
+  type SeparationType,
+} from '../services/api/lifecycle';
+import type { BranchOut, DepartmentOut, DesignationOut } from '../services/api/org';
+import { fdate } from '../services/format';
 
-function statusTone(s?: string): 'good' | 'warn' | 'bad' | 'info' | undefined {
-  if (!s) return undefined;
-  if (['Approved', 'Closed', 'Settled'].includes(s)) return 'good';
-  if (['Rejected', 'Cancelled', 'Withdrawn'].includes(s)) return 'bad';
-  if (['Pending', 'Initiated', 'Clearance Pending', 'F&F Pending', 'Notice Period', 'Submitted'].includes(s)) return 'warn';
-  if (['Ready to Close'].includes(s)) return 'info';
-  return undefined;
-}
+type OffboardingTab = 'separations' | 'movers';
 
 export function Offboarding() {
-  const me = useMe();
-  const hr = me.user.role === 'hr';
+  const { t } = useI18n();
   const toast = useToast();
-  const q = useGet<any>('/exits');
-  const settings = useGet<any>('/admin/settings');
-  const emps = useEmployeeOptions(hr);
-  const act = useAction();
-  const [dlg, open, close] = useDialog<any>();
-  const [tab, setTab] = useState<'open' | 'closed' | 'cancelled'>('open');
-  const [search, setSearch] = useState('');
-  const [processFilter, setProcessFilter] = useState('');
-  const [approvalFilter, setApprovalFilter] = useState('');
-  const [typeFilter, setTypeFilter] = useState('');
+  const [tab, setTab] = useState<OffboardingTab>('separations');
 
-  const notice = settings.data?.noticeDays ?? 60;
+  const employeesQ = useGet<EmployeeOptionOut[]>('/employees?view=options');
+  const branchesQ = useGet<BranchOut[]>('/org/branches');
+  const departmentsQ = useGet<DepartmentOut[]>('/org/departments');
+  const designationsQ = useGet<DesignationOut[]>('/org/designations');
+  const separationsQ = useGet<SeparationOut[]>('/lifecycle/separations');
 
-  const exportCsv = async () => {
+  const [separations, setSeparations] = useState<SeparationOut[]>([]);
+  const [activeSeparationId, setActiveSeparationId] = useState<string | null>(null);
+  const [lookupId, setLookupId] = useState('');
+  const [initModalOpen, setInitModalOpen] = useState(false);
+
+  const [employeeId, setEmployeeId] = useState('');
+  const [separationType, setSeparationType] = useState<SeparationType>('RESIGNATION');
+  const [noticeDate, setNoticeDate] = useState('2026-12-01');
+  const [lastWorkingDay, setLastWorkingDay] = useState('2026-12-31');
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const employees = employeesQ.data ?? [];
+  const allSeparations = [
+    ...separations,
+    ...(separationsQ.data ?? []).filter(
+      (remote) => !separations.some((local) => local.separation_id === remote.separation_id),
+    ),
+  ];
+  const empLabelOf = (id: string) => {
+    const emp = employees.find((e) => e.employee_id === id);
+    return emp ? `${emp.display_name} (${emp.employee_number})` : id;
+  };
+
+  const upsertSeparation = (sep: SeparationOut) => {
+    setSeparations((prev) => {
+      const idx = prev.findIndex((item) => item.separation_id === sep.separation_id);
+      if (idx === -1) return [sep, ...prev];
+      const next = [...prev];
+      next[idx] = sep;
+      return next;
+    });
+  };
+
+  const handleInitiate = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!employeeId || reason.trim().length < 3) {
+      setError('Employee and separation reason (min 3 chars) are required.');
+      return;
+    }
+    setBusy(true);
+    setError('');
     try {
-      await download('/exits/export', 'offboarding-separations.csv');
-    } catch (e: any) {
-      toast(e?.message || 'Could not export separations');
+      const created = await initiateSeparation({
+        employee_id: employeeId,
+        separation_type: separationType,
+        notice_date: noticeDate,
+        last_working_day: lastWorkingDay,
+        reason: reason.trim(),
+      });
+      upsertSeparation(created);
+      toast('Separation initiated');
+      setInitModalOpen(false);
+      setReason('');
+    } catch (ex: unknown) {
+      setError(ex instanceof ApiError ? ex.message : 'Could not initiate separation.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLookup = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const id = lookupId.trim();
+    if (!id) return;
+    try {
+      const found = await getSeparation(id);
+      upsertSeparation(found);
+      setActiveSeparationId(found.separation_id);
+    } catch (ex: unknown) {
+      toast(ex instanceof ApiError ? ex.message : 'Separation record not found.');
     }
   };
 
   return (
     <>
       <PageHead
-        title="Offboarding"
+        title={t('off.title', 'Offboarding & Lifecycles')}
+        desc={t('off.desc', 'HR-SCR-08 · Separations, <= 1h LEAVER revocation, F&F status, and effective-dated mover events.')}
         actions={
-          <div className="inline">
-            {hr && (
-              <button type="button" className="btn" onClick={exportCsv}>
-                Export CSV
-              </button>
-            )}
-            {me.employee && (
-              <button type="button" className="btn" onClick={() => open({ kind: 'resign' })}>
-                Resign
-              </button>
-            )}
-            {hr && (
-              <button type="button" className="btn primary" onClick={() => open({ kind: 'initiate' })}>
-                Initiate separation
-              </button>
-            )}
-          </div>
+          <button
+            type="button"
+            className="btn primary"
+            onClick={() => {
+              setError('');
+              setInitModalOpen(true);
+            }}
+          >
+            Initiate separation
+          </button>
         }
       />
 
-      <Async q={q}>
-        {(d) => {
-          const sum = d.summary || {
-            total: d.items.length,
-            inProgress: 0,
-            pendingApproval: 0,
-            pendingClearance: 0,
-            ffPending: 0,
-            closed: 0,
-          };
+      <Tabs<OffboardingTab>
+        tabs={[
+          ['separations', 'Separations & Exits'],
+          ['movers', 'Lifecycle Movers'],
+        ]}
+        value={tab}
+        onChange={setTab}
+      />
 
-          const allItems: any[] = d.items || [];
-          const isCancelledItem = (x: any) => x.processStatus === 'Cancelled' || ['Withdrawn', 'Rejected'].includes(x.status);
-          const isClosedItem = (x: any) => !isCancelledItem(x) && (x.processStatus === 'Closed' || x.status === 'Settled');
-          const cancelledCount = allItems.filter(isCancelledItem).length;
-          const tabFiltered = allItems.filter((x) => {
-            if (tab === 'cancelled') return isCancelledItem(x);
-            if (tab === 'closed') return isClosedItem(x);
-            return !isCancelledItem(x) && !isClosedItem(x);
-          });
-
-          const rows = tabFiltered.filter((x) => {
-            if (processFilter && x.processStatus !== processFilter) return false;
-            if (approvalFilter && x.approvalStatus !== approvalFilter) return false;
-            if (typeFilter && x.type !== typeFilter) return false;
-            if (search.trim()) {
-              const s = search.trim().toLowerCase();
-              const hit =
-                x.code?.toLowerCase().includes(s) ||
-                x.employeeId?.name?.toLowerCase().includes(s) ||
-                x.employeeId?.code?.toLowerCase().includes(s) ||
-                x.employeeId?.dept?.toLowerCase().includes(s);
-              if (!hit) return false;
-            }
-            return true;
-          });
-
-          return (
-            <div className="stack">
-              <div className="kpis kpis-6">
-                <Kpi label="Total Separations" value={sum.total} />
-                <Kpi label="In Progress" value={sum.inProgress} />
-                <Kpi label="Pending Approval" value={sum.pendingApproval} />
-                <Kpi label="Pending Clearance" value={sum.pendingClearance} />
-                <Kpi label="F&F Pending" value={sum.ffPending} />
-                <Kpi label="Closed" value={sum.closed} />
-              </div>
-
-              <Tabs
-                tabs={[
-                  ['open', 'In progress'],
-                  ['closed', 'Closed'],
-                  ['cancelled', `Cancelled${cancelledCount ? ` (${cancelledCount})` : ''}`],
-                ]}
-                value={tab}
-                onChange={setTab}
+      {tab === 'separations' && (
+        <div className="stack">
+          <Card title="Open Separation Record by ID">
+            <form className="filters" onSubmit={(e) => void handleLookup(e)}>
+              <input
+                type="search"
+                aria-label="Separation UUID"
+                placeholder="Paste separation UUID…"
+                value={lookupId}
+                onChange={(e) => setLookupId(e.target.value)}
               />
+              <button type="submit" className="btn sm">
+                Load separation
+              </button>
+            </form>
+          </Card>
 
-              <div className="filters">
-                <input
-                  type="search"
-                  placeholder="Search code, employee, dept…"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-                <select aria-label="Filter by process status" value={processFilter} onChange={(e) => setProcessFilter(e.target.value)}>
-                  <option value="">All process statuses</option>
-                  {['Initiated', 'Notice Period', 'Clearance Pending', 'F&F Pending', 'Ready to Close', 'Closed', 'Cancelled'].map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-                <select aria-label="Filter by approval status" value={approvalFilter} onChange={(e) => setApprovalFilter(e.target.value)}>
-                  <option value="">All approval statuses</option>
-                  {['Pending', 'Approved', 'Rejected'].map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-                <select aria-label="Filter by separation type" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
-                  <option value="">All types</option>
-                  {['Resignation', 'Termination', 'Retirement', 'Contract End', 'Absconding'].map((t) => (
-                    <option key={t} value={t}>
-                      {t}
-                    </option>
-                  ))}
-                </select>
-              </div>
+          <Card title="Tracked Separations">
+            <Table<SeparationOut>
+              rows={allSeparations}
+              keyOf={(sep) => sep.separation_id}
+              empty="Initiate a separation or load an existing Separation UUID above to inspect clearance & exit execution."
+              cols={[
+                { h: 'Employee', f: (sep) => <b>{empLabelOf(sep.employee_id)}</b> },
+                { h: 'Type', f: (sep) => sep.separation_type },
+                { h: 'Last Working Day', f: (sep) => fdate(sep.last_working_day) },
+                {
+                  h: 'Status',
+                  f: (sep) => (
+                    <Pill
+                      kind={
+                        sep.separation_status === 'EXITED' ||
+                        sep.separation_status === 'CLEARED' ||
+                        sep.separation_status === 'CLOSED'
+                          ? 'good'
+                          : 'warn'
+                      }
+                    >
+                      {sep.separation_status}
+                    </Pill>
+                  ),
+                },
+                { h: 'F&F', f: (sep) => <Pill>{sep.fnf_status}</Pill> },
+                {
+                  h: 'Actions',
+                  f: (sep) => (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => setActiveSeparationId(sep.separation_id)}
+                    >
+                      Inspect exit
+                    </button>
+                  ),
+                },
+              ]}
+            />
+          </Card>
+        </div>
+      )}
 
-              {!rows.length ? (
-                <Empty>
-                  {tab === 'open'
-                    ? 'No separations match the current filters.'
-                    : tab === 'cancelled'
-                      ? 'No cancelled separations match the current filters.'
-                      : 'No closed separations match the current filters.'}
-                </Empty>
-              ) : (
-                <Card title="Separations">
-                  <Table
-                    rows={rows}
-                    keyOf={(x: any) => x._id}
-                    cols={[
-                      {
-                        h: 'Code',
-                        f: (x: any) => (
-                          <button type="button" className="link" onClick={() => open({ kind: 'view', id: x._id })}>
-                            {x.code}
-                          </button>
-                        ),
-                      },
-                      {
-                        h: 'Employee',
-                        f: (x: any) => (
-                          <>
-                            {x.employeeId?.name} <span className="muted sm">{x.employeeId?.code} · {x.employeeId?.dept}</span>
-                          </>
-                        ),
-                      },
-                      { h: 'Type', k: 'type' },
-                      { h: 'Initiated', f: (x: any) => fdate(x.submittedOn) },
-                      { h: 'Last day', f: (x: any) => fdate(x.actualLwd || x.lwd || x.proposedLwd) },
-                      {
-                        h: 'Clearance',
-                        f: (x: any) => `${(x.tasks || []).filter((t: any) => t.doneAt || t.status === 'Completed').length}/${(x.tasks || []).length}`,
-                      },
-                      { h: 'Approval', f: (x: any) => <Pill kind={statusTone(x.approvalStatus)}>{x.approvalStatus}</Pill> },
-                      { h: 'Process', f: (x: any) => <Pill kind={statusTone(x.processStatus)}>{x.processStatus}</Pill> },
-                      {
-                        h: '',
-                        f: (x: any) => (
-                          <div className="inline">
-                            <button type="button" className="btn sm" onClick={() => open({ kind: 'view', id: x._id })}>
-                              Open
-                            </button>
-                            {String(x.employeeId?._id) === me.employee?.id && x.status === 'Submitted' && (
-                              <button type="button" className="btn sm ghost" onClick={() => open({ kind: 'withdraw', id: x._id })}>
-                                Withdraw
-                              </button>
-                            )}
-                            {hr && String(x.employeeId?._id) !== me.employee?.id && isCancelledItem(x) && (
-                              <button type="button" className="btn sm danger" onClick={() => open({ kind: 'delete', id: x._id, code: x.code })}>
-                                Delete
-                              </button>
-                            )}
-                          </div>
-                        ),
-                      },
-                    ]}
-                  />
-                </Card>
-              )}
+      {tab === 'movers' && (
+        <LifecycleMoversPanel
+          employees={employees}
+          branches={branchesQ.data ?? []}
+          departments={departmentsQ.data ?? []}
+          designations={designationsQ.data ?? []}
+        />
+      )}
+
+      {activeSeparationId && (
+        <ExitDetailModal
+          separationId={activeSeparationId}
+          onClose={() => setActiveSeparationId(null)}
+          onUpdated={upsertSeparation}
+        />
+      )}
+
+      {initModalOpen && (
+        <Modal title="Initiate Employee Separation" onClose={() => setInitModalOpen(false)}>
+          <form className="grid-form" noValidate onSubmit={(e) => void handleInitiate(e)}>
+            <div className="fld full">
+              <label htmlFor="sep-emp">Employee <span className="req">*</span></label>
+              <select id="sep-emp" value={employeeId} onChange={(e) => setEmployeeId(e.target.value)} required>
+                <option value="">Select employee…</option>
+                {employees.map((emp) => (
+                  <option key={emp.employee_id} value={emp.employee_id}>
+                    {emp.display_name} ({emp.employee_number})
+                  </option>
+                ))}
+              </select>
             </div>
-          );
-        }}
-      </Async>
-
-      {dlg?.kind === 'view' && <ExitDetailModal id={dlg.id} onClose={close} />}
-
-      {dlg?.kind === 'resign' && (
-        <FormModal
-          title="Submit resignation"
-          ok="Submit resignation"
-          onClose={close}
-          initial={{ proposedLwd: addDaysIso(todayIST(), notice) }}
-          intro={
-            <p>
-              Your manager and HR will review this request. Policy last working day is {fdate(addDaysIso(todayIST(), notice))} ({notice} days). A shorter notice may be recovered in F&F settlement unless waived.
-            </p>
-          }
-          fields={[
-            { n: 'proposedLwd', l: 'Proposed last working day', t: 'date', min: todayIST(), req: true },
-            { n: 'reason', l: 'Reason', t: 'textarea', req: true },
-            { n: 'remarks', l: 'Additional remarks', t: 'textarea' },
-            { n: 'file', l: 'Supporting document (PDF/JPG/PNG)', t: 'file', accept: '.pdf,.jpg,.jpeg,.png' },
-          ]}
-          onSubmit={async (v) => {
-            const fid = v.file ? await uploadFile(v.file, 'exit') : undefined;
-            await act(
-              () =>
-                post('/exits/resign', {
-                  proposedLwd: v.proposedLwd,
-                  reason: v.reason,
-                  remarks: v.remarks,
-                  ...(fid ? { supportingFileIds: [fid] } : {}),
-                }),
-              'Resignation submitted',
-            );
-          }}
-        />
-      )}
-
-      {dlg?.kind === 'initiate' && (
-        <FormModal
-          title="Initiate separation"
-          onClose={close}
-          initial={{
-            type: 'Termination',
-            initiationDate: todayIST(),
-            noticeDays: notice,
-            lwd: addDaysIso(todayIST(), notice),
-          }}
-          fields={[
-            {
-              n: 'employeeId',
-              l: 'Employee',
-              t: 'select',
-              o: emps.opts('Choose…').filter(([id]) => id !== me.employee?.id),
-              req: true,
-            },
-            {
-              n: 'type',
-              l: 'Separation type',
-              t: 'select',
-              o: ['Resignation', 'Termination', 'Retirement', 'Contract End', 'Absconding'],
-              req: true,
-            },
-            { n: 'initiationDate', l: 'Initiation date', t: 'date', req: true },
-            { n: 'noticeDays', l: 'Notice period (days)', t: 'number', min: 0, max: 365 },
-            { n: 'lwd', l: 'Last working day', t: 'date', req: true },
-            { n: 'noticeWaived', l: 'Notice', t: 'checkbox', help: 'Waive notice shortfall recovery' },
-            { n: 'reason', l: 'Reason', t: 'textarea', req: true },
-            { n: 'remarks', l: 'Additional remarks', t: 'textarea' },
-            { n: 'file', l: 'Supporting document (PDF/JPG/PNG)', t: 'file', accept: '.pdf,.jpg,.jpeg,.png' },
-          ]}
-          onSubmit={async (v) => {
-            const fid = v.file ? await uploadFile(v.file, 'exit') : undefined;
-            await act(
-              () =>
-                post('/exits', {
-                  employeeId: v.employeeId,
-                  type: v.type,
-                  initiationDate: v.initiationDate,
-                  noticeDays: Number(v.noticeDays) || 0,
-                  lwd: v.lwd,
-                  noticeWaived: !!v.noticeWaived,
-                  reason: v.reason,
-                  remarks: v.remarks,
-                  ...(fid ? { supportingFileIds: [fid] } : {}),
-                }),
-              'Separation initiated',
-            );
-          }}
-        />
-      )}
-
-      {dlg?.kind === 'withdraw' && (
-        <Confirm
-          title="Withdraw resignation"
-          message="Withdraw your resignation? This is only possible before an approval decision."
-          onClose={close}
-          onConfirm={() => act(() => post(`/exits/${dlg.id}/withdraw`), 'Resignation withdrawn')}
-        />
-      )}
-
-      {dlg?.kind === 'delete' && (
-        <Confirm
-          title={`Delete separation ${dlg.code}?`}
-          danger
-          ok="Delete record"
-          message="This permanently removes the cancelled separation record from Offboarding. Employee profile and audit logs remain preserved."
-          onClose={close}
-          onConfirm={() => act(() => del(`/exits/${dlg.id}`), 'Separation record deleted')}
-        />
+            <div className="fld full">
+              <label htmlFor="sep-type">Separation type</label>
+              <select
+                id="sep-type"
+                value={separationType}
+                onChange={(e) => setSeparationType(e.target.value as SeparationType)}
+              >
+                <option value="RESIGNATION">RESIGNATION</option>
+                <option value="TERMINATION">TERMINATION</option>
+                <option value="RETIREMENT">RETIREMENT</option>
+                <option value="END_OF_CONTRACT">END_OF_CONTRACT</option>
+                <option value="DEATH">DEATH</option>
+              </select>
+            </div>
+            <div className="fld">
+              <label htmlFor="sep-notice">Notice date</label>
+              <input id="sep-notice" type="date" value={noticeDate} onChange={(e) => setNoticeDate(e.target.value)} required />
+            </div>
+            <div className="fld">
+              <label htmlFor="sep-lwd">Last working day</label>
+              <input id="sep-lwd" type="date" value={lastWorkingDay} onChange={(e) => setLastWorkingDay(e.target.value)} required />
+            </div>
+            <div className="fld full">
+              <label htmlFor="sep-reason">Reason <span className="req">*</span></label>
+              <textarea id="sep-reason" value={reason} onChange={(e) => setReason(e.target.value)} required />
+            </div>
+            {error && <div className="form-err full" role="alert">{error}</div>}
+            <div className="dlg-actions full">
+              <button type="button" className="btn ghost" onClick={() => setInitModalOpen(false)} disabled={busy}>Cancel</button>
+              <button type="submit" className="btn primary" disabled={busy}>
+                {busy ? 'Submitting…' : 'Submit separation'}
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
     </>
   );

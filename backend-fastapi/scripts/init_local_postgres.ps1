@@ -6,7 +6,8 @@ param(
     [string]$SuperUser = "postgres",
     [string]$AppUser = "hrms_app",
     [string]$AppPassword = "hrms_local_dev_password",
-    [string]$DatabaseName = "hrms"
+    [string]$DatabaseName = "hrms",
+    [switch]$WithDevSeed
 )
 
 $ErrorActionPreference = "Stop"
@@ -76,8 +77,45 @@ AZURE_OPENAI_DEPLOYMENT=
 "@ | Set-Content -Path $envFile -Encoding UTF8
 }
 
-# Clear superuser password and verify app connection + table count
+# Stamp baseline Alembic revision and run forward migrations using table-owner role if venv exists
+$alembicExe = Join-Path $backendRoot ".venv\Scripts\alembic.exe"
+$alembicIni = Join-Path $backendRoot "alembic.ini"
+if (Test-Path $alembicExe) {
+    Push-Location $backendRoot
+    $prevSyncUrl = $env:DATABASE_SYNC_URL
+    $escapedPass = [uri]::EscapeDataString($env:PGPASSWORD)
+    $env:DATABASE_SYNC_URL = "postgresql+psycopg://${SuperUser}:${escapedPass}@${PostgresHost}:${PostgresPort}/${DatabaseName}"
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $hasAlembic = (& $psqlExe -h $PostgresHost -p $PostgresPort -U $SuperUser -d $DatabaseName -tAc "SELECT COALESCE(to_regclass('public.alembic_version')::text, '');").Trim()
+        $currentRev = ""
+        if ($hasAlembic) {
+            $currentRev = (& $psqlExe -h $PostgresHost -p $PostgresPort -U $SuperUser -d $DatabaseName -tAc "SELECT COALESCE(max(version_num), '') FROM public.alembic_version;").Trim()
+        }
+        if (-not $currentRev) {
+            Write-Host "Stamping baseline Alembic revision 0001_initial_hrms_schema..."
+            & $alembicExe -c $alembicIni stamp 0001_initial_hrms_schema 2>&1 | Write-Host
+            if ($LASTEXITCODE -ne 0) { throw "alembic stamp failed with exit code $LASTEXITCODE" }
+        }
+        Write-Host "Running Alembic upgrade head..."
+        & $alembicExe -c $alembicIni upgrade head 2>&1 | Write-Host
+        if ($LASTEXITCODE -ne 0) { throw "alembic upgrade failed with exit code $LASTEXITCODE" }
+    } finally {
+        $ErrorActionPreference = $prevPref
+        $env:DATABASE_SYNC_URL = $prevSyncUrl
+        Pop-Location
+    }
+    & $psqlExe -h $PostgresHost -p $PostgresPort -U $SuperUser -d $DatabaseName -v ON_ERROR_STOP=1 -c "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO $AppUser;"
+}
+
+# Switch to app user credentials for optional dev seed & connection check
 $env:PGPASSWORD = $AppPassword
+$devSeedPath = Join-Path $backendRoot "sql\003_dev_seed_r1.sql"
+if ($WithDevSeed -and (Test-Path $devSeedPath)) {
+    Write-Host "Applying optional HR R1 dev seed ($devSeedPath)..."
+    & $psqlExe -h $PostgresHost -p $PostgresPort -U $AppUser -d $DatabaseName -v ON_ERROR_STOP=1 -f $devSeedPath
+}
 $tableCount = & $psqlExe -h $PostgresHost -p $PostgresPort -U $AppUser -d $DatabaseName -tAc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE';"
 $env:PGPASSWORD = ""
 

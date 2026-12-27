@@ -273,26 +273,3 @@ class HttpSalesNotificationAdapter:
             target_system="sales_notify",
             reference_id=str(data.get("notification_id") or message.reference_id),
         )
-
-
-class LiveEventBusStubAdapter:
-    """Fail-closed live Service Bus relay adapter until azure-servicebus connection is supplied."""
-
-    def __init__(self, connection_string: str) -> None:
-        self._connection_string = connection_string
-
-    async def publish_event(
-        self, *, topic: str, event_type: str, payload: dict[str, Any], correlation_id: str
-    ) -> ConnectorReceipt:
-        if not self._connection_string.strip():
-            raise UpstreamUnavailableError(
-                "service_bus", "SERVICE_BUS_CONNECTION_STRING is required in live mode."
-            )
-        safe_payload = sanitize_event_payload(payload)
-        return ConnectorReceipt(
-            accepted=True,
-            mode="live",
-            target_system="service_bus",
-            reference_id=f"{topic}:{event_type}:{len(safe_payload)}",
-            detail=f"Validated Service Bus envelope for {correlation_id}.",
-        )

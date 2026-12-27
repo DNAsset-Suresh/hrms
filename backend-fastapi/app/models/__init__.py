@@ -93,7 +93,8 @@ from app.models.h12_district import (
     HrPersonaCatalogue,
     HrWorkerLocations,
 )
-from app.models.outbox import HrInboxEvent, HrOutboxEvent
+from app.models.notifications import HrUserNotifications
+from app.models.outbox import HrInboxEvent, HrInboxEventConsumption, HrOutboxEvent
 
 __all__ = [
     "FranchiseAgreements",
@@ -137,6 +138,7 @@ __all__ = [
     "HrHolidayCalendars",
     "HrHolidays",
     "HrInboxEvent",
+    "HrInboxEventConsumption",
     "HrInterviews",
     "HrKpiResults",
     "HrKpis",
@@ -175,5 +177,6 @@ __all__ = [
     "HrSopPublications",
     "HrStatutoryRules",
     "HrTeams",
+    "HrUserNotifications",
     "HrWorkerLocations",
 ]

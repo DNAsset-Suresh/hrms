@@ -28,6 +28,7 @@ _SENSITIVE_KEYS = frozenset({
 
 _PAN_PATTERN = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 _AADHAAR_OR_UAN_PATTERN = re.compile(r"\b\d{12}\b")
+_BEARER_PATTERN = re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}", re.IGNORECASE)
 
 
 def get_correlation_id() -> str:
@@ -43,11 +44,12 @@ def set_correlation_id(correlation_id: str | None = None) -> str:
 
 
 def redact_text(text: str) -> str:
-    """Redact common statutory identifiers (PAN, 12-digit UAN/Aadhaar) from free text."""
+    """Redact common statutory identifiers (PAN, UAN/Aadhaar) and Bearer tokens from free text."""
     if not text:
         return text
-    redacted = _PAN_PATTERN.sub("[REDACTED_PAN]", text)
-    return _AADHAAR_OR_UAN_PATTERN.sub("[REDACTED_ID]", redacted)
+    step1 = _PAN_PATTERN.sub("[REDACTED_PAN]", text)
+    step2 = _AADHAAR_OR_UAN_PATTERN.sub("[REDACTED_ID]", step1)
+    return _BEARER_PATTERN.sub("Bearer [REDACTED]", step2)
 
 
 def scrub_mapping(payload: Any) -> Any:

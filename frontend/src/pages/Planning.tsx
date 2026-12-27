@@ -1,49 +1,114 @@
-import { useAction, useDialog, useGet } from '../hooks/data';
-import { Async, Card, FormModal, Kpi, PageHead, Table } from '../components/ui';
-import { put } from '../services/api';
-import { inr, num } from '../services/format';
+import { useMemo } from 'react';
+import { Link } from 'react-router-dom';
+import { Async, Card, Kpi, PageHead, Table } from '../components/ui';
+import { useGet } from '../hooks/data';
+import { useI18n } from '../hooks/i18n';
+import type { BranchOut, DepartmentOut, PositionOut } from '../services/api/org';
+import type { RequisitionOut } from '../services/api/talent';
+import { num } from '../services/format';
+
+interface DepartmentPlanRow {
+  readonly department_id: string;
+  readonly department_name: string;
+  readonly branch_name: string;
+  readonly filled: number;
+  readonly vacant: number;
+  readonly frozen: number;
+  readonly openRequisitionHc: number;
+}
 
 export function Planning() {
-  const q = useGet<any>('/talent/workforce');
-  const act = useAction();
-  const [dlg, open, close] = useDialog<any>();
+  const { t } = useI18n();
+  const branchesQ = useGet<BranchOut[]>('/org/branches');
+  const departmentsQ = useGet<DepartmentOut[]>('/org/departments');
+  const positionsQ = useGet<PositionOut[]>('/org/positions');
+  const requisitionsQ = useGet<RequisitionOut[]>('/talent/requisitions');
+
+  const branches = branchesQ.data ?? [];
+  const positions = positionsQ.data ?? [];
+  const requisitions = requisitionsQ.data ?? [];
+
+  const rows: DepartmentPlanRow[] = useMemo(() => {
+    const departments = departmentsQ.data ?? [];
+    const branchNameOf = (branchId: string) =>
+      branches.find((b) => b.branch_id === branchId)?.branch_name ?? branchId;
+
+    return departments.map((dept) => {
+      const deptPositions = positions.filter((p) => p.department_id === dept.department_id);
+      const deptReqs = requisitions.filter(
+        (r) => r.department_id === dept.department_id && (r.requisition_status === 'OPEN' || r.requisition_status === 'PENDING_APPROVAL'),
+      );
+      return {
+        department_id: dept.department_id,
+        department_name: dept.department_name,
+        branch_name: branchNameOf(dept.branch_id),
+        filled: deptPositions.filter((p) => p.position_status === 'FILLED').length,
+        vacant: deptPositions.filter((p) => p.position_status === 'VACANT').length,
+        frozen: deptPositions.filter((p) => p.position_status === 'FROZEN').length,
+        openRequisitionHc: deptReqs.reduce((acc, req) => acc + req.headcount, 0),
+      };
+    });
+  }, [branches, departmentsQ.data, positions, requisitions]);
+
+  const totals = useMemo(
+    () =>
+      rows.reduce(
+        (acc, row) => ({
+          filled: acc.filled + row.filled,
+          vacant: acc.vacant + row.vacant,
+          frozen: acc.frozen + row.frozen,
+          openReqHc: acc.openReqHc + row.openRequisitionHc,
+        }),
+        { filled: 0, vacant: 0, frozen: 0, openReqHc: 0 },
+      ),
+    [rows],
+  );
+
   return (
     <>
-      <PageHead title="Workforce planning" />
-      <Async q={q}>
-        {(d) => {
-          const t = d.rows.reduce((a: any, r: any) => ({ hc: a.hc + r.headcount, target: a.target + (r.targetHeadcount ?? 0), cost: a.cost + r.costPaise, budget: a.budget + (r.budgetPaise ?? 0), open: a.open + r.openPositions }), { hc: 0, target: 0, cost: 0, budget: 0, open: 0 });
-          return (
-            <>
-              <div className="kpis">
-                <Kpi label="Headcount" value={num(t.hc)} sub={`target ${num(t.target)}`} />
-                <Kpi label="Open positions" value={num(t.open)} />
-                <Kpi label="Annual cost" value={inr(t.cost)} sub={`budget ${inr(t.budget)}`} />
-                <Kpi label="Budget headroom" value={inr(t.budget - t.cost)} />
-              </div>
-              <Card title="By department">
-                <Table rows={d.rows} keyOf={(r: any) => r.dept} cols={[
-                  { h: 'Department', k: 'dept' },
-                  { h: 'Headcount', k: 'headcount', num: true },
-                  { h: 'Open', k: 'openPositions', num: true },
-                  { h: 'Target', f: (r: any) => (r.targetHeadcount == null ? <span className="muted">Not set</span> : r.targetHeadcount), num: true },
-                  { h: 'Gap', f: (r: any) => (r.headcountGap == null ? '—' : <span className={r.headcountGap < 0 ? 'bad-text' : ''}>{r.headcountGap > 0 ? `+${r.headcountGap}` : r.headcountGap}</span>), num: true },
-                  { h: 'Annual cost', f: (r: any) => inr(r.costPaise), num: true },
-                  { h: 'Budget', f: (r: any) => (r.budgetPaise == null ? '—' : inr(r.budgetPaise)), num: true },
-                  { h: 'Headroom', f: (r: any) => (r.budgetGapPaise == null ? '—' : <span className={r.budgetGapPaise < 0 ? 'bad-text' : ''}>{inr(r.budgetGapPaise)}</span>), num: true },
-                  { h: '', f: (r: any) => <button className="btn sm" onClick={() => open(r)}>Set plan</button> },
-                ]} />
-                <p className="sm muted">{d.note} Gap = target − headcount − open positions.</p>
-              </Card>
-            </>
-          );
-        }}
+      <PageHead
+        title={t('plan.title', 'Workforce planning')}
+        desc={t('plan.desc', 'HR-SCR-06 · Departmental position capacity vs. active hiring requisitions.')}
+        actions={
+          <>
+            <Link className="btn" to="/settings">
+              Manage positions
+            </Link>
+            <Link className="btn primary" to="/recruitment">
+              Open requisition
+            </Link>
+          </>
+        }
+      />
+
+      <Async q={departmentsQ}>
+        {() => (
+          <>
+            <div className="kpis">
+              <Kpi label="Total positions" value={num(totals.filled + totals.vacant + totals.frozen)} />
+              <Kpi label="Filled positions" value={num(totals.filled)} />
+              <Kpi label="Vacant positions" value={num(totals.vacant)} />
+              <Kpi label="Open requisition HC" value={num(totals.openReqHc)} />
+            </div>
+
+            <Card title="By department">
+              <Table<DepartmentPlanRow>
+                rows={rows}
+                keyOf={(r) => r.department_id}
+                empty="No departments configured yet."
+                cols={[
+                  { h: 'Department', f: (r) => <b>{r.department_name}</b> },
+                  { h: 'Branch', f: (r) => r.branch_name },
+                  { h: 'Filled', f: (r) => num(r.filled), num: true },
+                  { h: 'Vacant', f: (r) => num(r.vacant), num: true },
+                  { h: 'Frozen', f: (r) => num(r.frozen), num: true },
+                  { h: 'Open Requisition HC', f: (r) => num(r.openRequisitionHc), num: true },
+                ]}
+              />
+            </Card>
+          </>
+        )}
       </Async>
-      {dlg && (
-        <FormModal title={`Plan for ${dlg.dept}`} onClose={close} initial={{ headcount: dlg.targetHeadcount ?? dlg.headcount, budget: dlg.budgetPaise != null ? dlg.budgetPaise / 100 : '' }}
-          fields={[{ n: 'headcount', l: 'Target headcount', t: 'number', min: 0, req: true }, { n: 'budget', l: 'Annual budget (₹)', t: 'number', min: 0, req: true }]}
-          onSubmit={(v) => act(() => put(`/talent/workforce/${encodeURIComponent(dlg.dept)}`, { headcount: Number(v.headcount), budget: Number(v.budget) }), 'Plan saved')} />
-      )}
     </>
   );
 }

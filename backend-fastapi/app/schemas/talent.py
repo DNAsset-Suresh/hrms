@@ -179,6 +179,16 @@ class ChecklistTemplateCreate(BaseModel):
     items: list[ChecklistItemDef] = Field(min_length=1)
 
 
+class ChecklistTemplateOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    template_id: UUID
+    checklist_type: str
+    designation_id: UUID | None
+    branch_id: UUID | None
+    items_json: list[Any] | dict[str, Any]
+
+
 class ChecklistItemCompleteRequest(BaseModel):
     item_status: ChecklistItemStatus = "DONE"
     evidence_document_id: UUID | None = None

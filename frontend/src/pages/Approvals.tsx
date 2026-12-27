@@ -1,52 +1,180 @@
 import { useState } from 'react';
-import { useAction, useDialog, useGet } from '../hooks/data';
-import { Async, ClampText, Confirm, FormModal, PageHead, Pill, Table, Tabs } from '../components/ui';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import { AddFilterBar, matchesDateRange, type FilterValue } from '../components/AddFilter';
-import { post } from '../services/api';
+import { ClampText, Confirm, Loading, PageHead, Pill, Table, Tabs, useToast } from '../components/ui';
+import {
+  dispatchApprovalAction,
+  normalizeApprovalItems,
+  type ApprovalItem,
+} from '../features/approvals/approvalQueues';
+import { useMe } from '../hooks/auth';
+import { useI18n } from '../hooks/i18n';
+import { ApiError } from '../services/api';
+import { listChangeRequests, listEmployeeOptions } from '../services/api/employees';
+import { listRoleMappings } from '../services/api/governance';
+import { listLifecycleEvents } from '../services/api/lifecycle';
+import { listRequisitions } from '../services/api/talent';
+import { listLeaveRequests, listRegularisations } from '../services/api/time';
 import { fdt } from '../services/format';
 
-const PATH: Record<string, string> = { leave: '/leave', expense: '/expenses', correction: '/attendance/corrections' };
+type QueueMode = 'Pending' | 'Decided';
+type PendingDialog =
+  | { readonly action: 'APPROVE' | 'RECOMMEND' | 'REJECT'; readonly item: ApprovalItem }
+  | null;
+
+async function safeQueueFetch<T>(enabled: boolean, fn: () => Promise<T[]>): Promise<T[]> {
+  if (!enabled) return [];
+  try {
+    return await fn();
+  } catch (err: unknown) {
+    if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+      return [];
+    }
+    throw err;
+  }
+}
 
 export function Approvals() {
-  const [tab, setTab] = useState<'Pending' | 'Decided'>('Pending');
+  const me = useMe();
+  const { t } = useI18n();
+  const toast = useToast();
+  const queryClient = useQueryClient();
+
+  const [tab, setTab] = useState<QueueMode>('Pending');
   const [search, setSearch] = useState('');
   const [filterVal, setFilterVal] = useState<FilterValue>({});
-  const q = useGet<any>(`/approvals?status=${tab}`);
-  const act = useAction();
-  const [dlg, open, close] = useDialog<any>();
-  const approve = (r: any) =>
-    r.kind === 'resignation'
-      ? open({ kind: 'resign', r })
-      : r.kind === 'leave'
-        ? open({ kind: 'approve_leave', r })
-        : r.kind === 'profile_change'
-          ? act(() => post(`/employees/${r.employeeId}/change-requests/${r.id}/decide`, { decision: 'approve' }), 'Profile change approved')
-          : act(() => post(`${PATH[r.kind]}/${r.id}/approve`), 'Approved');
+  const [dialog, setDialog] = useState<PendingDialog>(null);
+  const [actionError, setActionError] = useState('');
+
+  const isHr = me.user.role === 'hr';
+  const perms = me.user.permissions;
+  const canLeave = isHr || me.user.role === 'manager' || perms.some((p) => p.startsWith('leave.'));
+  const canReg = isHr || me.user.role === 'manager' || perms.some((p) => p.startsWith('attendance.'));
+  const canChange = isHr || perms.includes('employee.change.approve');
+  const canReq = isHr || perms.includes('talent.requisition.approve');
+  const canLifecycle = isHr || perms.includes('lifecycle.approve');
+  const canGov = isHr || perms.includes('governance.manage');
+
+  const [empQ, leaveQ, regQ, changeQ, reqQ, lifeQ, mapQ] = useQueries({
+    queries: [
+      { queryKey: ['api', 'approvals', 'employees'], queryFn: () => safeQueueFetch(true, () => listEmployeeOptions()) },
+      { queryKey: ['api', 'approvals', 'leaves'], queryFn: () => safeQueueFetch(canLeave, () => listLeaveRequests()), enabled: canLeave },
+      { queryKey: ['api', 'approvals', 'regs'], queryFn: () => safeQueueFetch(canReg, () => listRegularisations()), enabled: canReg },
+      { queryKey: ['api', 'approvals', 'changes'], queryFn: () => safeQueueFetch(canChange, () => listChangeRequests()), enabled: canChange },
+      { queryKey: ['api', 'approvals', 'reqs'], queryFn: () => safeQueueFetch(canReq, () => listRequisitions()), enabled: canReq },
+      { queryKey: ['api', 'approvals', 'life'], queryFn: () => safeQueueFetch(canLifecycle, () => listLifecycleEvents()), enabled: canLifecycle },
+      { queryKey: ['api', 'approvals', 'maps'], queryFn: () => safeQueueFetch(canGov, () => listRoleMappings()), enabled: canGov },
+    ],
+  });
+
+  const isLoading = [empQ, leaveQ, regQ, changeQ, reqQ, lifeQ, mapQ].some((q) => q.isLoading);
+  const firstError = [empQ, leaveQ, regQ, changeQ, reqQ, lifeQ, mapQ].find((q) => q.error)?.error;
+
+  const allItems = normalizeApprovalItems({
+    employees: empQ.data ?? [],
+    leaves: leaveQ.data ?? [],
+    regularisations: regQ.data ?? [],
+    changeRequests: changeQ.data ?? [],
+    requisitions: reqQ.data ?? [],
+    lifecycleEvents: lifeQ.data ?? [],
+    roleMappings: mapQ.data ?? [],
+  });
+
+  const term = tab === 'Decided' ? search.trim().toLowerCase() : '';
+  const visibleRows = allItems.filter((item) => {
+    if (tab === 'Pending') return item.isPending;
+    if (item.isPending) return false;
+    if (item.submittedAt && !matchesDateRange(item.submittedAt, filterVal)) return false;
+    if (filterVal.tags?.length && !filterVal.tags.includes(item.kind)) return false;
+    if (filterVal.statuses?.length && !filterVal.statuses.includes(item.status)) return false;
+    if (
+      term &&
+      !item.requesterName.toLowerCase().includes(term) &&
+      !item.requesterCode.toLowerCase().includes(term) &&
+      !item.summary.toLowerCase().includes(term) &&
+      !item.detail.toLowerCase().includes(term)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const handleConfirm = async (reason: string) => {
+    if (!dialog) return;
+    setActionError('');
+    try {
+      await dispatchApprovalAction(dialog.item, dialog.action, reason);
+      await queryClient.invalidateQueries({ queryKey: ['api'] });
+      toast(
+        dialog.action === 'APPROVE'
+          ? 'Approved'
+          : dialog.action === 'RECOMMEND'
+            ? 'Recommended'
+            : 'Rejected',
+      );
+    } catch (err: unknown) {
+      setActionError(err instanceof ApiError ? err.message : 'Approval action failed.');
+    }
+  };
+
   return (
     <>
-      <PageHead title="Approvals" desc="" />
-      <Tabs tabs={[['Pending', 'Pending'], ['Decided', 'History']]} value={tab} onChange={setTab} />
+      <PageHead
+        title={t('app.title', 'Approvals')}
+        desc={t('app.desc', 'Unified FastAPI approvals for leave, regularisations, profile changes, requisitions, lifecycle moves & governance.')}
+      />
+
+      <Tabs<QueueMode>
+        tabs={[
+          ['Pending', 'Pending'],
+          ['Decided', 'History'],
+        ]}
+        value={tab}
+        onChange={setTab}
+      />
+
+      {actionError && (
+        <div className="alert bad" role="alert">
+          <b>Approval blocked</b>
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {firstError && (
+        <div className="alert bad" role="alert">
+          <b>Failed to load some queues</b>
+          <span>{firstError instanceof ApiError ? firstError.message : 'Retry loading approvals.'}</span>
+        </div>
+      )}
+
       {tab === 'Decided' && (
         <AddFilterBar
-          search={{ value: search, onChange: setSearch, placeholder: 'Search requester, summary, or detail…', ariaLabel: 'Search approval history' }}
+          search={{
+            value: search,
+            onChange: setSearch,
+            placeholder: 'Search requester, summary, or detail…',
+            ariaLabel: 'Search approval history',
+          }}
           date={{ label: 'Submitted date' }}
           tag={{
             label: 'Type',
             multi: true,
             options: [
               { value: 'leave', label: 'Leave' },
-              { value: 'expense', label: 'Expense' },
-              { value: 'correction', label: 'Correction' },
-              { value: 'resignation', label: 'Resignation' },
-              { value: 'profile_change', label: 'Profile change' },
+              { value: 'regularisation', label: 'Regularisation' },
+              { value: 'change_request', label: 'Profile change' },
+              { value: 'requisition', label: 'Requisition' },
+              { value: 'lifecycle', label: 'Lifecycle' },
+              { value: 'role_mapping', label: 'Role mapping' },
             ],
           }}
           status={{
             label: 'Status',
             multi: true,
             options: [
-              { value: 'Approved', label: 'Approved' },
-              { value: 'Rejected', label: 'Rejected' },
+              { value: 'APPROVED', label: 'Approved' },
+              { value: 'REJECTED', label: 'Rejected' },
+              { value: 'CANCELLED', label: 'Cancelled' },
             ],
           }}
           value={filterVal}
@@ -54,72 +182,86 @@ export function Approvals() {
           onClear={() => setFilterVal({})}
         />
       )}
-      <Async q={q}>
-        {(d) => {
-          const term = tab === 'Decided' ? search.trim().toLowerCase() : '';
-          const rows =
-            tab === 'Decided'
-              ? (d.items || []).filter((r: any) => {
-                  if (!matchesDateRange(r.submittedAt, filterVal)) return false;
-                  if (filterVal.tags?.length && !filterVal.tags.includes(r.kind)) return false;
-                  if (filterVal.statuses?.length && !filterVal.statuses.includes(r.status)) return false;
-                  if (
-                    term &&
-                    !String(r.requester?.name || '').toLowerCase().includes(term) &&
-                    !String(r.requester?.code || '').toLowerCase().includes(term) &&
-                    !String(r.summary || '').toLowerCase().includes(term) &&
-                    !String(r.detail || '').toLowerCase().includes(term)
-                  ) {
-                    return false;
-                  }
-                  return true;
-                })
-              : d.items;
-          return (
-          <Table
-            rows={rows}
-            keyOf={(r: any) => r.kind + r.id}
-            empty={tab === 'Pending' ? 'Nothing waiting for you.' : 'No decisions yet.'}
-            cols={[
-              { h: 'Type', f: (r: any) => <span className="tag">{r.kind}</span> },
-              { h: 'Requester', f: (r: any) => <span className="nowrap">{r.requester.name} <span className="muted sm">{r.requester.code}</span></span> },
-              { h: 'Details', f: (r: any) => <><div className="nowrap">{r.summary}</div>{r.detail && <ClampText text={r.detail} title={`${r.requester?.name || 'Request'} · Details`} sub />}{r.warnings?.map((w: string) => <div key={w} className="sm" style={{ color: 'var(--warn)' }}>⚠ {w}</div>)}</> },
-              { h: 'Submitted', f: (r: any) => <span className="sm nowrap">{fdt(r.submittedAt)}</span> },
-              { h: 'Status', f: (r: any) => <Pill>{r.status}</Pill> },
-              { h: '', f: (r: any) => (['Pending', 'Submitted'].includes(r.status) ? <div className="inline" style={{ justifyContent: 'flex-end', flexWrap: 'nowrap' }}><button className="btn sm primary" onClick={() => approve(r)}>Approve</button><button className="btn sm" onClick={() => open({ kind: 'reject', r })}>Reject</button></div> : null) },
-            ]}
-          />
-          );
-        }}
-      </Async>
-      {dlg?.kind === 'approve_leave' && (
-        <Confirm
-          title="Approve leave request?"
-          message={<>{dlg.r.requester.name}: {dlg.r.summary}</>}
-          ok="Approve"
-          onClose={close}
-          onConfirm={() => act(() => post(`/leave/${dlg.r.id}/approve`), 'Leave approved')}
+
+      {isLoading ? (
+        <Loading skeleton />
+      ) : (
+        <Table
+          rows={visibleRows}
+          keyOf={(r) => r.key}
+          empty={tab === 'Pending' ? 'Nothing waiting for your decision.' : 'No decided approvals yet.'}
+          cols={[
+            { h: 'Type', f: (r) => <span className="tag">{r.kind}</span> },
+            {
+              h: 'Requester',
+              f: (r) => (
+                <span className="nowrap">
+                  {r.requesterName} {r.requesterCode && <span className="muted sm">{r.requesterCode}</span>}
+                </span>
+              ),
+            },
+            {
+              h: 'Details',
+              f: (r) => (
+                <>
+                  <div className="nowrap">{r.summary}</div>
+                  {r.detail && <ClampText text={r.detail} title={`${r.requesterName} · Details`} sub />}
+                </>
+              ),
+            },
+            { h: 'Submitted', f: (r) => <span className="sm nowrap">{r.submittedAt ? fdt(r.submittedAt) : '—'}</span> },
+            { h: 'Status', f: (r) => <Pill>{r.status}</Pill> },
+            {
+              h: 'Actions',
+              f: (r) =>
+                r.isPending ? (
+                  <div className="inline" style={{ justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
+                    {r.canRecommend && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setDialog({ action: 'RECOMMEND', item: r })}
+                      >
+                        Recommend
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn sm primary"
+                      onClick={() => setDialog({ action: 'APPROVE', item: r })}
+                    >
+                      Approve
+                    </button>
+                    {r.kind !== 'role_mapping' && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setDialog({ action: 'REJECT', item: r })}
+                      >
+                        Reject
+                      </button>
+                    )}
+                  </div>
+                ) : null,
+            },
+          ]}
         />
       )}
-      {dlg?.kind === 'reject' && (
-        <Confirm title={`Reject ${dlg.r.kind}`} message={<>{dlg.r.requester.name}: {dlg.r.summary}</>} ok="Reject" danger reason="required" onClose={close}
-          onConfirm={(reason) =>
-            act(
-              () =>
-                dlg.r.kind === 'resignation'
-                  ? post(`/exits/${dlg.r.id}/decide`, { decision: 'reject', reason })
-                  : dlg.r.kind === 'profile_change'
-                    ? post(`/employees/${dlg.r.employeeId}/change-requests/${dlg.r.id}/decide`, { decision: 'reject', note: reason })
-                    : post(`${PATH[dlg.r.kind]}/${dlg.r.id}/reject`, { reason }),
-              'Rejected',
-            )
-          } />
-      )}
-      {dlg?.kind === 'resign' && (
-        <FormModal title={`Approve resignation · ${dlg.r.requester.name}`} onClose={close} ok="Approve"
-          fields={[{ n: 'lwd', l: 'Approved last working day', t: 'date', req: true, help: 'Defaults to the date the employee proposed.' }, { n: 'reason', l: 'Note (optional)', t: 'textarea' }]}
-          initial={{ lwd: (dlg.r.summary.match(/\d{4}-\d{2}-\d{2}/) || [''])[0] }}
-          onSubmit={(v) => act(() => post(`/exits/${dlg.r.id}/decide`, { decision: 'approve', lwd: v.lwd, reason: v.reason || undefined }), 'Resignation approved')} />
+
+      {dialog && (
+        <Confirm
+          title={`${dialog.action === 'APPROVE' ? 'Approve' : dialog.action === 'RECOMMEND' ? 'Recommend' : 'Reject'} ${dialog.item.kind}`}
+          message={
+            <>
+              {dialog.item.requesterName}: {dialog.item.summary}
+            </>
+          }
+          ok={dialog.action === 'APPROVE' ? 'Approve' : dialog.action === 'RECOMMEND' ? 'Recommend' : 'Reject'}
+          danger={dialog.action === 'REJECT'}
+          reason={dialog.action === 'REJECT' ? 'required' : 'optional'}
+          onClose={() => setDialog(null)}
+          onConfirm={handleConfirm}
+        />
       )}
     </>
   );

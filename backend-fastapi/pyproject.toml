@@ -24,6 +24,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+azure = [
+  "azure-servicebus>=7.13.0",
+]
 dev = [
   "pytest>=8.3.0",
   "pytest-asyncio>=0.24.0",
@@ -39,6 +42,9 @@ include = ["app*"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+markers = [
+  "pg_integration: integration tests executing against live PostgreSQL",
+]
 
 [tool.ruff]
 line-length = 110

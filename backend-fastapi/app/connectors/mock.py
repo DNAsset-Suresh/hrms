@@ -8,11 +8,13 @@ from uuid import UUID, uuid4
 
 from app.connectors.protocols import (
     AccessRequestSubmission,
+    BusMessageHandle,
     ConnectorReceipt,
     ExpenseEmbedSession,
     NotificationMessage,
     PersonaDeltaPayload,
 )
+from app.connectors.service_bus import build_cloudevent_envelope
 from app.services.outbox import sanitize_event_payload
 
 
@@ -27,6 +29,8 @@ class MockConnectorState:
     payroll_notices: list[dict[str, str]] = field(default_factory=list)
     notifications: list[dict[str, Any]] = field(default_factory=list)
     published_events: list[dict[str, Any]] = field(default_factory=list)
+    inbound_queue: list[dict[str, Any]] = field(default_factory=list)
+    dead_lettered_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 class MockSharedCoreAdapter:
@@ -185,12 +189,20 @@ class MockEventBusAdapter:
         self, *, topic: str, event_type: str, payload: dict[str, Any], correlation_id: str
     ) -> ConnectorReceipt:
         event_id = str(uuid4())
+        cloudevent = build_cloudevent_envelope(
+            event_id=event_id,
+            topic=topic,
+            event_type=event_type,
+            payload=payload,
+            correlation_id=correlation_id,
+        )
         self._state.published_events.append({
             "event_id": event_id,
             "topic": topic,
             "event_type": event_type,
-            "payload": sanitize_event_payload(payload),
+            "payload": cloudevent["data"],
             "correlation_id": correlation_id,
+            "cloudevent": cloudevent,
         })
         return ConnectorReceipt(
             accepted=True,
@@ -199,3 +211,33 @@ class MockEventBusAdapter:
             reference_id=event_id,
             detail=f"Published to mock topic {topic}.",
         )
+
+    async def receive_inbound_messages(
+        self,
+        *,
+        topics: tuple[tuple[str, str], ...] = (),
+        max_messages: int = 25,
+    ) -> list[BusMessageHandle]:
+        _ = topics
+        batch = self._state.inbound_queue[:max_messages]
+        del self._state.inbound_queue[:max_messages]
+        handles: list[BusMessageHandle] = []
+        for item in batch:
+            async def _noop_complete() -> None:
+                return None
+
+            async def _record_dlq(reason: str, payload_item: dict[str, Any] = item) -> None:
+                self._state.dead_lettered_events.append({"item": payload_item, "reason": reason})
+
+            handles.append(
+                BusMessageHandle(
+                    topic=str(item.get("topic") or "shared.identity"),
+                    subscription=str(item.get("subscription") or "hrms-worker"),
+                    raw_body=item.get("raw_body", item),
+                    message_id=item.get("message_id"),
+                    correlation_id=item.get("correlation_id"),
+                    complete_fn=_noop_complete,
+                    dead_letter_fn=_record_dlq,
+                )
+            )
+        return handles

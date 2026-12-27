@@ -1,0 +1,75 @@
+import type { JSX } from 'react';
+import {
+  BellIcon,
+  HelpCircleIcon,
+  LogOutIcon,
+  SettingsIcon,
+  SparklesIcon,
+  UserCircleIcon,
+} from './ActionIcons';
+import {
+  BadgeCheckIcon,
+  BanknoteIcon,
+  BarChart3Icon,
+  CalendarCheckIcon,
+  CalendarDaysIcon,
+  ChartNoAxesCombinedIcon,
+  ClipboardCheckIcon,
+  ClipboardListIcon,
+  GraduationCapIcon,
+  HeadsetIcon,
+  HistoryIcon,
+  LaptopIcon,
+  LayoutDashboardIcon,
+  ListTodoIcon,
+  MapPinIcon,
+  ReceiptIcon,
+  ShieldCheckIcon,
+  TargetIcon,
+  TrendingUpIcon,
+  UserPlusIcon,
+  UsersIcon,
+  WalletIcon,
+} from './DomainIcons';
+import type { IconProps } from './IconBase';
+
+const NAV_ICONS: Record<string, (p: IconProps) => JSX.Element> = {
+  '/': LayoutDashboardIcon,
+  '/me': UserCircleIcon,
+  '/ai-assistant': SparklesIcon,
+  '/org-chart': UsersIcon,
+  '/approvals': BadgeCheckIcon,
+  '/team-reports': BarChart3Icon,
+  '/analytics': ChartNoAxesCombinedIcon,
+  '/planning': TargetIcon,
+  '/recruitment': UserPlusIcon,
+  '/interviews': CalendarCheckIcon,
+  '/onboarding': ClipboardListIcon,
+  '/employees': UsersIcon,
+  '/employees/profiles': UsersIcon,
+  '/attendance': CalendarCheckIcon,
+  '/work-locations': MapPinIcon,
+  '/tasks': ListTodoIcon,
+  '/work-reports': ClipboardCheckIcon,
+  '/notifications': BellIcon,
+  '/leave': CalendarDaysIcon,
+  '/payroll': WalletIcon,
+  '/compliance': ShieldCheckIcon,
+  '/compensation': BanknoteIcon,
+  '/expenses': ReceiptIcon,
+  '/performance': TrendingUpIcon,
+  '/learning': GraduationCapIcon,
+  '/cases': HeadsetIcon,
+  '/assets': LaptopIcon,
+  '/offboarding': LogOutIcon,
+  '/governance': ShieldCheckIcon,
+  '/crms-access': UsersIcon,
+  '/audit': HistoryIcon,
+  '/settings': SettingsIcon,
+  '/help': HelpCircleIcon,
+};
+
+export function NavIcon({ path, size = 17 }: { readonly path: string; readonly size?: number }) {
+  const Icon = NAV_ICONS[path] ?? LayoutDashboardIcon;
+  return <Icon size={size} className="nav-ic" />;
+}

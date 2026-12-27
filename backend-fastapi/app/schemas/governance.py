@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.pdp.catalogue import SensitivityClass
+from app.pdp.catalogue import ScopeType, SensitivityClass
 from app.pdp.engine import PdpChannel, PdpReasonCode, PdpVerdict
+
+RoleMappingUnitType = Literal["HEAD_OFFICE", "BRANCH", "ANY"]
+RecertificationFilterDecision = Literal["PENDING", "KEEP", "REVOKE"]
 
 
 class PolicyTestRequest(BaseModel):
@@ -90,3 +93,134 @@ class RecertificationDecisionResponse(BaseModel):
     decision: Literal["KEEP", "REVOKE"]
     decided_at: datetime
     provisioning_request_id: UUID | None = None
+
+
+class RoleMappingCreate(BaseModel):
+    """Create a designation -> access role mapping revision (pending or dual-approved)."""
+
+    designation_id: UUID
+    unit_type: RoleMappingUnitType = "ANY"
+    shared_role_id: UUID
+    scope_code: ScopeType
+    allowed_classes: list[SensitivityClass] = Field(min_length=1)
+    denied_classes: list[SensitivityClass] = Field(default_factory=list)
+    valid_from: datetime | None = None
+    approved_by_user_id: UUID | None = None
+
+
+class RoleMappingOut(BaseModel):
+    """Role mapping projection returned by Governance APIs."""
+
+    role_mapping_id: UUID
+    designation_id: UUID
+    designation_code: str
+    unit_type: str
+    shared_role_id: UUID
+    scope_code: str
+    allowed_classes: list[str]
+    denied_classes: list[str]
+    version_no: int
+    approved_by_user_id: UUID
+    is_approved: bool
+    created_by_user_id: UUID | None
+    valid_from: datetime
+    valid_until: datetime | None
+
+
+class RecertificationCreate(BaseModel):
+    """Create a quarterly privileged access recertification review item (HR-FR-045)."""
+
+    campaign_code: str = Field(min_length=2, max_length=30)
+    subject_employee_id: UUID
+    shared_role_id: UUID
+    reviewer_user_id: UUID
+
+
+class RecertificationOut(BaseModel):
+    """Access recertification review record."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    recertification_id: UUID
+    campaign_code: str
+    subject_employee_id: UUID
+    shared_role_id: UUID
+    reviewer_user_id: UUID
+    decision: str
+    decided_at: datetime | None
+    provisioning_request_id: UUID | None
+    created_at: datetime
+
+
+class PolicyDecisionOut(BaseModel):
+    """Policy decision log row projected for governance & security audit review."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    decision_id: UUID
+    subject_user_id: UUID
+    action: str
+    resource_type: str
+    resource_id: UUID | None
+    resource_branch_id: UUID | None
+    sensitivity_class: str | None
+    channel: str
+    decision: str
+    reason_code: str
+    purpose: str | None
+    decided_at: datetime
+    correlation_id: str
+
+
+class RestrictedAccessLogOut(BaseModel):
+    """Restricted access log record capturing purpose-logged reads of sensitive records."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    access_log_id: UUID
+    decision_id: UUID
+    user_id: UUID
+    employee_id: UUID
+    record_type: str
+    record_id: UUID
+    purpose: str
+    accessed_at: datetime
+
+
+class AiPdpEvaluateRequest(BaseModel):
+    """Server-side AI channel PDP check forwarded by DB-less ai_assistant."""
+
+    actions: list[str] = Field(min_length=1, max_length=10)
+    resource_type: str = Field(min_length=2, max_length=60)
+    sensitivity_class: SensitivityClass = "INTERNAL"
+    resource_id: UUID | None = None
+    branch_id: UUID | None = None
+    owner_employee_id: UUID | None = None
+    aggregation_level: Literal["individual", "consolidated"] = "individual"
+    domain: str = "hr"
+    high_impact: bool = False
+    purpose: str | None = Field(default=None, max_length=500)
+
+
+class AiPdpEvaluateOut(BaseModel):
+    """Outcome of channel='AI' PDP evaluation persisted to hr_policy_decisions."""
+
+    decision_id: str
+    decision: Literal["ALLOW", "DENY"]
+    reason_code: str
+    allowed: bool
+    message: str
+    guidance: str | None = None
+
+
+class AiInteractionRecordRequest(BaseModel):
+    """Immutable redacted AI interaction payload submitted by DB-less ai_assistant."""
+
+    session_ref: str = Field(default="ui-hr-scr-15", min_length=1, max_length=80)
+    prompt_summary: str = Field(min_length=1, max_length=2000)
+    resolved_action: str = Field(min_length=2, max_length=80)
+    resolved_resources: dict[str, Any] = Field(default_factory=dict)
+    decision: Literal["ALLOW", "DENY", "PARTIAL"]
+    reason_code: str = Field(min_length=2, max_length=60)
+    decision_id: str | None = None
+    response_summary: str = Field(default="", max_length=4000)

@@ -2,35 +2,41 @@ import { useState, type FormEvent } from 'react';
 import { Async, Card, PageHead, Pill, Table } from '../components/ui';
 import { useGet } from '../hooks/data';
 import { useI18n } from '../hooks/i18n';
+import { ApiError } from '../services/api';
 import {
-  sendAiAssistantPrompt,
-  type AiChatResult,
-  type AiInteractionRecord,
-} from '../services/hrmsApi';
+  sendAiChat,
+  type AiChatResponse,
+  type AiInteractionOut,
+} from '../services/api/insights';
+
+function formatSourceLabel(src: string | Readonly<Record<string, unknown>>): string {
+  if (typeof src === 'string') return src;
+  return String(src['title'] ?? src['label'] ?? src['source'] ?? JSON.stringify(src));
+}
 
 export function AiAssistant() {
   const { t } = useI18n();
-  const historyQ = useGet<AiInteractionRecord[]>('/ai/interactions?limit=25');
+  const historyQ = useGet<AiInteractionOut[]>('/ai/interactions?limit=25');
   const [prompt, setPrompt] = useState('');
   const [purpose, setPurpose] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [response, setResponse] = useState<AiChatResult | null>(null);
+  const [response, setResponse] = useState<AiChatResponse | null>(null);
 
-  const onSubmit = async (e: FormEvent) => {
+  const onSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!prompt.trim()) return;
     setErrorMsg('');
     setBusy(true);
     try {
-      const res = await sendAiAssistantPrompt({
+      const res = await sendAiChat({
         prompt: prompt.trim(),
         purpose: purpose.trim() || undefined,
       });
       setResponse(res);
       await historyQ.refetch();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Assistant request failed.');
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof ApiError ? err.message : 'Assistant request failed.');
     } finally {
       setBusy(false);
     }
@@ -41,7 +47,7 @@ export function AiAssistant() {
       <PageHead title={t('ai.title')} desc={t('ai.desc')} />
 
       <Card title="Ask HRMS AI Assistant (HR-SCR-15)">
-        <form onSubmit={onSubmit}>
+        <form onSubmit={(e) => void onSubmit(e)}>
           <div className="fld">
             <label htmlFor="ai-prompt">Prompt (1–2,000 characters)</label>
             <textarea
@@ -71,17 +77,26 @@ export function AiAssistant() {
           </div>
         </form>
 
-        {errorMsg && <div className="alert bad" role="alert" style={{ marginTop: 12 }}>{errorMsg}</div>}
+        {errorMsg && (
+          <div className="alert bad" role="alert" style={{ marginTop: 12 }}>
+            {errorMsg}
+          </div>
+        )}
+
         {response && (
           <div className={`alert ${response.allowed ? 'good' : 'warn'}`} role="status" style={{ marginTop: 12 }}>
             <div>
               <Pill kind={response.allowed ? 'good' : 'bad'}>{response.decision}</Pill>{' '}
-              <b>{response.reason_code}</b> ({response.resolved_action})
+              <b>{response.reason_code}</b> ({response.resolved_action ?? 'unmapped'})
             </div>
             <p style={{ marginTop: 6 }}>{response.summary}</p>
-            {response.guidance && <p className="sm"><b>Guidance:</b> {response.guidance}</p>}
+            {response.guidance && (
+              <p className="sm">
+                <b>Guidance:</b> {response.guidance}
+              </p>
+            )}
             {response.sources.length > 0 && (
-              <p className="sm muted">Sources: {response.sources.join(', ')}</p>
+              <p className="sm muted">Sources: {response.sources.map(formatSourceLabel).join(', ')}</p>
             )}
             {response.allowed && Object.keys(response.data).length > 0 && (
               <pre style={{ marginTop: 8, overflowX: 'auto' }}>{JSON.stringify(response.data, null, 2)}</pre>
@@ -93,16 +108,16 @@ export function AiAssistant() {
       <Card title="Redacted Interaction Audit Log (hr_ai_interactions)">
         <Async q={historyQ}>
           {(rows) => (
-            <Table<AiInteractionRecord>
+            <Table<AiInteractionOut>
               rows={rows}
               keyOf={(r) => r.interaction_id}
               empty="No AI interactions recorded yet."
               cols={[
                 { h: 'Decision', f: (r) => <Pill kind={r.decision === 'ALLOW' ? 'good' : 'bad'}>{r.decision}</Pill> },
                 { h: 'Reason Class', k: 'reason_code' },
-                { h: 'Resolved Action', f: (r) => r.resolved_action || '—' },
+                { h: 'Resolved Action', f: (r) => r.resolved_action ?? '—' },
                 { h: 'Redacted Prompt', k: 'prompt_redacted' },
-                { h: 'Summary', f: (r) => r.response_summary || '—' },
+                { h: 'Summary', f: (r) => r.response_summary ?? '—' },
               ]}
             />
           )}

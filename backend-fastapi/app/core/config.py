@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     entra_tenant_id: str = ""
     entra_client_id: str = ""
     entra_audience: str = ""
+    entra_issuer: str = ""
+    entra_jwks_url: str = ""
+    jwks_cache_ttl_seconds: int = 300
+    jwks_refresh_cooldown_seconds: float = 5.0
+    require_oidc_in_prod: bool = False
 
     shared_core_base_url: str = ""
     crms_base_url: str = ""
@@ -52,8 +57,13 @@ class Settings(BaseSettings):
     service_bus_connection_string: str = ""
     azure_openai_endpoint: str = ""
     azure_openai_deployment: str = ""
+    azure_openai_api_key: str = ""
     azure_ai_search_endpoint: str = ""
     azure_ai_search_index: str = "hrms-directory-policies"
+    local_upload_dir: str = ""
+    azure_storage_connection_string: str = ""
+    azure_storage_account_url: str = ""
+    azure_storage_container: str = "hrms-documents"
 
 
 @lru_cache(maxsize=1)

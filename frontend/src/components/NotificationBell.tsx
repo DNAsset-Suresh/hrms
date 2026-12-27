@@ -1,26 +1,25 @@
+import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { io } from 'socket.io-client';
+import { useAction } from '../hooks/data';
+import { useI18n } from '../hooks/i18n';
+import { del, get, post } from '../services/api';
+import { fdt } from '../services/format';
+import { BellIcon, CheckCircle2Icon } from './icons/ActionIcons';
 import {
-  BellIcon,
   CalendarIcon,
-  CheckCircle2Icon,
   ClipboardListIcon,
   ClockIcon,
   LifeBuoyIcon,
   MegaphoneIcon,
   TrendingUpIcon,
   UserCheckIcon,
-} from './Icons';
-import { useAction } from '../hooks/data';
-import { del, get, post } from '../services/api';
-import { fdt } from '../services/format';
+} from './icons/DomainIcons';
 
-export type NotificationItem = {
-  id: string;
-  _id: string;
-  type:
+export interface NotificationItem {
+  readonly id: string;
+  readonly _id: string;
+  readonly type:
     | 'task_assigned'
     | 'task_completed'
     | 'task_reminder'
@@ -30,23 +29,18 @@ export type NotificationItem = {
     | 'hr_update'
     | 'work_progress'
     | 'work_issue';
-  title: string;
-  message: string;
-  relatedEntity?: string;
-  relatedId?: string;
-  actionUrl?: string;
-  metadata?: {
-    taskTitle?: string;
-    assignerName?: string;
-    assignerRole?: string;
-    assignedDate?: string;
-    dueDate?: string;
-  };
-  read: boolean;
-  createdAt: string;
-};
+  readonly title: string;
+  readonly message: string;
+  readonly relatedEntity?: string | null;
+  readonly relatedId?: string | null;
+  readonly actionUrl?: string | null;
+  readonly read: boolean;
+  readonly createdAt: string;
+}
 
-export function NotificationTypeIcon({ type }: { type: NotificationItem['type'] }) {
+const POLL_INTERVAL_MS = 30_000;
+
+export function NotificationTypeIcon({ type }: { readonly type: NotificationItem['type'] }) {
   if (type === 'task_assigned') return <ClipboardListIcon size={16} />;
   if (type === 'task_completed') return <CheckCircle2Icon size={16} />;
   if (type === 'task_reminder') return <ClockIcon size={16} />;
@@ -57,75 +51,41 @@ export function NotificationTypeIcon({ type }: { type: NotificationItem['type'] 
   return <MegaphoneIcon size={16} />;
 }
 
+export function NotificationActionLabel(item: NotificationItem): string {
+  if (item.type === 'task_assigned' || item.type === 'task_completed' || item.type === 'task_reminder') {
+    return 'View Task';
+  }
+  if (item.type === 'work_progress' || item.type === 'work_issue' || item.relatedEntity === 'WorkReport') {
+    return 'View Details';
+  }
+  return 'Open';
+}
+
 export function NotificationBell() {
   const [open, setOpen] = useState(false);
-  const [ringing, setRinging] = useState(false);
-  const ringTimerRef = useRef<number | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const nav = useNavigate();
-  const loc = useLocation();
-  const act = useAction();
-  const qc = useQueryClient();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const runAction = useAction();
+  const { t } = useI18n();
 
   const countQuery = useQuery<{ unreadCount: number }>({
     queryKey: ['api', '/notifications/unread-count'],
-    queryFn: () => get('/notifications/unread-count'),
-    refetchInterval: 60_000,
+    queryFn: () => get<{ unreadCount: number }>('/notifications/unread-count'),
+    refetchInterval: POLL_INTERVAL_MS,
     refetchOnWindowFocus: true,
   });
 
   const listQuery = useQuery<{ items: NotificationItem[]; unreadCount: number }>({
-    queryKey: ['api', '/notifications?limit=12'],
-    queryFn: () => get('/notifications?limit=12'),
+    queryKey: ['api', '/notifications', 'bell'],
+    queryFn: () =>
+      get<{ items: NotificationItem[]; unreadCount: number }>('/notifications?limit=12&offset=0&include_read=true'),
     enabled: open,
   });
 
   useEffect(() => {
-    const socket = io({
-      path: '/socket.io',
-      withCredentials: true,
-      transports: ['websocket', 'polling'],
-    });
-
-    socket.on('notification:new', (payload: { notification: NotificationItem; unreadCount: number }) => {
-      setRinging(true);
-      if (ringTimerRef.current) window.clearTimeout(ringTimerRef.current);
-      ringTimerRef.current = window.setTimeout(() => setRinging(false), 950);
-      if (typeof payload?.unreadCount === 'number') {
-        qc.setQueryData(['api', '/notifications/unread-count'], { unreadCount: payload.unreadCount });
-      }
-      if (payload?.notification) {
-        qc.setQueryData<{ items: NotificationItem[]; unreadCount: number } | undefined>(
-          ['api', '/notifications?limit=12'],
-          (prev) => {
-            if (!prev) return prev;
-            const filtered = prev.items.filter((x) => x.id !== payload.notification.id);
-            return {
-              unreadCount: payload.unreadCount ?? prev.unreadCount + 1,
-              items: [payload.notification, ...filtered].slice(0, 12),
-            };
-          },
-        );
-      }
-      qc.invalidateQueries({ queryKey: ['api', '/notifications'] });
-    });
-
-    socket.on('notification:unread_count', (payload: { unreadCount: number }) => {
-      if (typeof payload?.unreadCount === 'number') {
-        qc.setQueryData(['api', '/notifications/unread-count'], { unreadCount: payload.unreadCount });
-      }
-      qc.invalidateQueries({ queryKey: ['api', '/notifications'] });
-    });
-
-    return () => {
-      if (ringTimerRef.current) window.clearTimeout(ringTimerRef.current);
-      socket.disconnect();
-    };
-  }, [qc]);
-
-  useEffect(() => {
     setOpen(false);
-  }, [loc.pathname]);
+  }, [location.pathname]);
 
   useEffect(() => {
     if (!open) return;
@@ -144,26 +104,26 @@ export function NotificationBell() {
   }, [open]);
 
   const unreadCount = listQuery.data?.unreadCount ?? countQuery.data?.unreadCount ?? 0;
-  const items = listQuery.data?.items || [];
+  const items = listQuery.data?.items ?? [];
 
-  const handleOpenAction = async (n: NotificationItem) => {
-    if (!n.read) {
-      await act(() => post(`/notifications/${n.id}/read`));
+  const handleOpenAction = async (item: NotificationItem) => {
+    if (!item.read) {
+      await runAction(() => post(`/notifications/${item.id}/read`));
     }
     setOpen(false);
-    if (n.actionUrl) nav(n.actionUrl);
+    if (item.actionUrl) navigate(item.actionUrl);
   };
 
   return (
     <div className="notif-wrap" ref={wrapRef}>
       <button
         type="button"
-        className={`icon-btn notif-btn ${ringing ? 'is-ringing' : ''}`}
-        onClick={() => setOpen((v) => !v)}
+        className="icon-btn notif-btn"
+        onClick={() => setOpen((prev) => !prev)}
         aria-expanded={open}
         aria-haspopup="menu"
         aria-label={`Notifications${unreadCount > 0 ? ` (${unreadCount} unread)` : ''}`}
-        title="Notifications"
+        title={t('notif.title', 'Notifications')}
       >
         <BellIcon size={18} />
         {unreadCount > 0 && (
@@ -177,16 +137,16 @@ export function NotificationBell() {
         <div className="notif-panel" role="region" aria-label="Notifications">
           <div className="notif-head">
             <div className="row">
-              <b>Notifications</b>
+              <b>{t('notif.title', 'Notifications')}</b>
               {unreadCount > 0 && <span className="notif-count-tag">{unreadCount} unread</span>}
             </div>
             {unreadCount > 0 && (
               <button
                 type="button"
                 className="link sm"
-                onClick={() => act(() => post('/notifications/read-all'), 'All notifications marked as read')}
+                onClick={() => void runAction(() => post('/notifications/read-all'), 'All notifications marked as read')}
               >
-                Mark all as read
+                {t('notif.markAllRead', 'Mark all as read')}
               </button>
             )}
           </div>
@@ -197,36 +157,32 @@ export function NotificationBell() {
                 <span className="spin" aria-hidden /> Loading…
               </div>
             ) : items.length === 0 ? (
-              <div className="notif-empty muted sm">You are all caught up. No notifications yet.</div>
+              <div className="notif-empty muted sm">{t('notif.empty', 'You are all caught up. No notifications yet.')}</div>
             ) : (
-              items.map((n) => (
-                <div key={n.id} className={`notif-item ${n.read ? 'is-read' : 'is-unread'}`}>
-                  <div className={`notif-ic type-${n.type}`}>
-                    <NotificationTypeIcon type={n.type} />
+              items.map((item) => (
+                <div key={item.id} className={`notif-item ${item.read ? 'is-read' : 'is-unread'}`}>
+                  <div className={`notif-ic type-${item.type}`}>
+                    <NotificationTypeIcon type={item.type} />
                   </div>
                   <div className="notif-body">
                     <div className="notif-title-row">
-                      <b>{n.title}</b>
-                      {!n.read && <span className="notif-unread-dot" title="Unread" />}
+                      <b>{item.title}</b>
+                      {!item.read && <span className="notif-unread-dot" title="Unread" />}
                     </div>
-                    <p className="notif-msg">{n.message}</p>
+                    <p className="notif-msg">{item.message}</p>
                     <div className="notif-meta">
-                      <span>{fdt(n.createdAt)}</span>
+                      <span>{fdt(item.createdAt)}</span>
                       <div className="row">
-                        {n.actionUrl && (
-                          <button type="button" className="btn sm primary" onClick={() => void handleOpenAction(n)}>
-                            {n.type === 'task_assigned' || n.type === 'task_completed' || n.type === 'task_reminder'
-                              ? 'View Task'
-                              : n.type === 'work_progress' || n.type === 'work_issue' || n.relatedEntity === 'WorkReport'
-                                ? 'View Details'
-                                : 'Open'}
+                        {item.actionUrl && (
+                          <button type="button" className="btn sm primary" onClick={() => void handleOpenAction(item)}>
+                            {NotificationActionLabel(item)}
                           </button>
                         )}
-                        {!n.read && (
+                        {!item.read && (
                           <button
                             type="button"
                             className="btn sm ghost"
-                            onClick={() => act(() => post(`/notifications/${n.id}/read`))}
+                            onClick={() => void runAction(() => post(`/notifications/${item.id}/read`))}
                           >
                             Mark read
                           </button>
@@ -234,9 +190,9 @@ export function NotificationBell() {
                         <button
                           type="button"
                           className="btn sm ghost"
-                          aria-label={`Delete ${n.title}`}
+                          aria-label={`Delete ${item.title}`}
                           title="Delete notification"
-                          onClick={() => act(() => del(`/notifications/${n.id}`), 'Notification deleted')}
+                          onClick={() => void runAction(() => del(`/notifications/${item.id}`), 'Notification deleted')}
                         >
                           Delete
                         </button>
@@ -250,7 +206,7 @@ export function NotificationBell() {
 
           <div className="notif-foot">
             <Link className="btn sm" to="/notifications" onClick={() => setOpen(false)}>
-              View All Notifications
+              {t('notif.viewAll', 'View All Notifications')}
             </Link>
           </div>
         </div>

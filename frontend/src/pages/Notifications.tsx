@@ -1,78 +1,75 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Async, Card, Empty, FormModal, PageHead, Pill } from '../components/ui';
-import { NotificationTypeIcon, type NotificationItem } from '../components/NotificationBell';
-import { useMe } from '../hooks/auth';
-import { useAction, useDialog, useGet } from '../hooks/data';
+import {
+  NotificationActionLabel,
+  NotificationTypeIcon,
+  type NotificationItem,
+} from '../components/NotificationBell';
+import { Async, Card, Empty, PageHead, Pill } from '../components/ui';
+import { useAction, useGet } from '../hooks/data';
+import { useI18n } from '../hooks/i18n';
 import { del, post } from '../services/api';
 import { fdt } from '../services/format';
 
-export function Notifications() {
-  const me = useMe();
-  const isHr = me.user.role === 'hr';
-  const nav = useNavigate();
-  const act = useAction();
-  const [unreadOnly, setUnreadOnly] = useState<'0' | '1'>('0');
-  const [type, setType] = useState('all');
-  const [page, setPage] = useState(1);
-  const [dlg, open, close] = useDialog<boolean>();
+const PAGE_SIZE = 20;
 
-  const q = useGet<{ items: NotificationItem[]; unreadCount: number; total: number; limit: number }>(
-    `/notifications?page=${page}&limit=25&unreadOnly=${unreadOnly}&type=${type}`,
+interface NotificationInboxResponse {
+  readonly items: readonly NotificationItem[];
+  readonly unreadCount: number;
+}
+
+export function Notifications() {
+  const navigate = useNavigate();
+  const runAction = useAction();
+  const { t } = useI18n();
+  const [includeRead, setIncludeRead] = useState<'true' | 'false'>('true');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [offset, setOffset] = useState(0);
+
+  const inboxQuery = useGet<NotificationInboxResponse>(
+    `/notifications?limit=${PAGE_SIZE}&offset=${offset}&include_read=${includeRead}`,
   );
 
-  const handleOpen = async (n: NotificationItem) => {
-    if (!n.read) await act(() => post(`/notifications/${n.id}/read`));
-    if (n.actionUrl) nav(n.actionUrl);
+  const handleOpen = async (item: NotificationItem) => {
+    if (!item.read) {
+      await runAction(() => post(`/notifications/${item.id}/read`));
+    }
+    if (item.actionUrl) navigate(item.actionUrl);
   };
 
   return (
     <>
       <PageHead
-        title="Notifications"
-
+        title={t('notif.title', 'Notifications')}
         actions={
-          <>
-            {isHr && (
-              <button type="button" className="btn primary" onClick={() => open(true)}>
-                Send announcement
-              </button>
-            )}
-            {(q.data?.unreadCount ?? 0) > 0 && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => act(() => post('/notifications/read-all'), 'All notifications marked as read')}
-              >
-                Mark all as read
-              </button>
-            )}
-            {(q.data?.total ?? 0) > 0 && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => act(() => del('/notifications/clear-read'), 'Read notifications cleared')}
-              >
-                Clear read
-              </button>
-            )}
-          </>
+          (inboxQuery.data?.unreadCount ?? 0) > 0 ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void runAction(() => post('/notifications/read-all'), 'All notifications marked as read')}
+            >
+              {t('notif.markAllRead', 'Mark all as read')}
+            </button>
+          ) : null
         }
       />
 
       <div className="filters">
         <select
           aria-label="Filter read status"
-          value={unreadOnly}
-          onChange={(e) => { setUnreadOnly(e.target.value as '0' | '1'); setPage(1); }}
+          value={includeRead}
+          onChange={(e) => {
+            setIncludeRead(e.target.value === 'false' ? 'false' : 'true');
+            setOffset(0);
+          }}
         >
-          <option value="0">All notifications</option>
-          <option value="1">Unread only</option>
+          <option value="true">All notifications</option>
+          <option value="false">Unread only</option>
         </select>
         <select
           aria-label="Filter notification type"
-          value={type}
-          onChange={(e) => { setType(e.target.value); setPage(1); }}
+          value={categoryFilter}
+          onChange={(e) => setCategoryFilter(e.target.value)}
         >
           <option value="all">All categories</option>
           <option value="task_assigned">Task Assigned</option>
@@ -87,42 +84,45 @@ export function Notifications() {
         </select>
       </div>
 
-      <Async q={q}>
-        {(d) =>
-          !d.items.length ? (
-            <Empty>No notifications match these filters.</Empty>
-          ) : (
-            <Card title={`Inbox (${d.unreadCount} unread)`}>
+      <Async q={inboxQuery}>
+        {(data) => {
+          const visibleItems =
+            categoryFilter === 'all'
+              ? data.items
+              : data.items.filter((item) => item.type === categoryFilter);
+
+          if (visibleItems.length === 0) {
+            return <Empty>No notifications match these filters.</Empty>;
+          }
+
+          return (
+            <Card title={`Inbox (${data.unreadCount} unread)`}>
               <div className="notif-page-list">
-                {d.items.map((n) => (
-                  <div key={n.id} className={`notif-item ${n.read ? 'is-read' : 'is-unread'}`}>
-                    <div className={`notif-ic type-${n.type}`}>
-                      <NotificationTypeIcon type={n.type} />
+                {visibleItems.map((item) => (
+                  <div key={item.id} className={`notif-item ${item.read ? 'is-read' : 'is-unread'}`}>
+                    <div className={`notif-ic type-${item.type}`}>
+                      <NotificationTypeIcon type={item.type} />
                     </div>
                     <div className="notif-body">
                       <div className="notif-title-row">
                         <div className="row">
-                          <b>{n.title}</b>
-                          {!n.read && <Pill kind="warn">Unread</Pill>}
+                          <b>{item.title}</b>
+                          {!item.read && <Pill kind="warn">Unread</Pill>}
                         </div>
-                        <span className="sm muted">{fdt(n.createdAt)}</span>
+                        <span className="sm muted">{fdt(item.createdAt)}</span>
                       </div>
-                      <p className="notif-msg">{n.message}</p>
+                      <p className="notif-msg">{item.message}</p>
                       <div className="row">
-                        {n.actionUrl && (
-                          <button type="button" className="btn sm primary" onClick={() => void handleOpen(n)}>
-                            {n.type === 'task_assigned' || n.type === 'task_completed' || n.type === 'task_reminder'
-                              ? 'View Task'
-                              : n.type === 'work_progress' || n.type === 'work_issue' || n.relatedEntity === 'WorkReport'
-                                ? 'View Details'
-                                : 'Open'}
+                        {item.actionUrl && (
+                          <button type="button" className="btn sm primary" onClick={() => void handleOpen(item)}>
+                            {NotificationActionLabel(item)}
                           </button>
                         )}
-                        {!n.read && (
+                        {!item.read && (
                           <button
                             type="button"
                             className="btn sm"
-                            onClick={() => act(() => post(`/notifications/${n.id}/read`))}
+                            onClick={() => void runAction(() => post(`/notifications/${item.id}/read`))}
                           >
                             Mark as read
                           </button>
@@ -130,7 +130,7 @@ export function Notifications() {
                         <button
                           type="button"
                           className="btn sm ghost"
-                          onClick={() => act(() => del(`/notifications/${n.id}`), 'Notification deleted')}
+                          onClick={() => void runAction(() => del(`/notifications/${item.id}`), 'Notification deleted')}
                         >
                           Delete
                         </button>
@@ -140,29 +140,28 @@ export function Notifications() {
                 ))}
               </div>
               <div className="pager">
-                <span className="sm muted">{d.total} total</span>
-                <button className="btn sm" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</button>
-                <span className="sm">Page {page} of {Math.max(1, Math.ceil(d.total / (d.limit || 25)))}</span>
-                <button className="btn sm" disabled={page * (d.limit || 25) >= d.total} onClick={() => setPage(page + 1)}>Next</button>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={offset === 0}
+                  onClick={() => setOffset((prev) => Math.max(0, prev - PAGE_SIZE))}
+                >
+                  Previous
+                </button>
+                <span className="sm">Page {Math.floor(offset / PAGE_SIZE) + 1}</span>
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={data.items.length < PAGE_SIZE}
+                  onClick={() => setOffset((prev) => prev + PAGE_SIZE)}
+                >
+                  Next
+                </button>
               </div>
             </Card>
-          )
-        }
+          );
+        }}
       </Async>
-
-      {dlg && (
-        <FormModal
-          title="Send company announcement / HR update"
-          ok="Send notification"
-          onClose={close}
-          fields={[
-            { n: 'kind', l: 'Category', t: 'select', o: [['announcement', 'Company announcement'], ['hr_update', 'Important HR update']] },
-            { n: 'title', l: 'Title', req: true },
-            { n: 'message', l: 'Message', t: 'textarea', req: true },
-          ]}
-          onSubmit={(v) => act(() => post('/notifications/announce', v), 'Announcement sent to active employees')}
-        />
-      )}
     </>
   );
 }

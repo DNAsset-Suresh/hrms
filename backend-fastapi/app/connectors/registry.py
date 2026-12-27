@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import httpx
 
+from app.connectors.ai_model import AzureOpenAiModelAdapter, MockAiModelAdapter
 from app.connectors.http_live import (
     HttpCrmsAdapter,
     HttpFmsAdapter,
     HttpSalesNotificationAdapter,
     HttpSharedCoreAdapter,
-    LiveEventBusStubAdapter,
 )
 from app.connectors.mock import (
     MockConnectorState,
@@ -20,6 +20,7 @@ from app.connectors.mock import (
     MockSharedCoreAdapter,
 )
 from app.connectors.protocols import ConnectorBundle
+from app.connectors.service_bus import AzureServiceBusEventAdapter
 from app.core.config import Settings, get_settings
 
 _MOCK_STATE = MockConnectorState()
@@ -28,6 +29,20 @@ _MOCK_STATE = MockConnectorState()
 def get_mock_connector_state() -> MockConnectorState:
     """Return shared in-memory mock connector ledger for inspection in dev/tests."""
     return _MOCK_STATE
+
+
+def _build_live_ai_model(
+    cfg: Settings, transport: httpx.AsyncBaseTransport | None
+) -> AzureOpenAiModelAdapter | MockAiModelAdapter:
+    if cfg.azure_openai_endpoint.strip() and cfg.azure_openai_deployment.strip():
+        return AzureOpenAiModelAdapter(
+            endpoint=cfg.azure_openai_endpoint,
+            deployment=cfg.azure_openai_deployment,
+            api_key=cfg.azure_openai_api_key,
+            timeout_seconds=cfg.connector_timeout_seconds,
+            transport=transport,
+        )
+    return MockAiModelAdapter()
 
 
 def build_connector_bundle(
@@ -42,26 +57,19 @@ def build_connector_bundle(
         return ConnectorBundle(
             mode="live",
             shared_core=HttpSharedCoreAdapter(
-                cfg.shared_core_base_url,
-                timeout_seconds=cfg.connector_timeout_seconds,
-                transport=transport,
+                cfg.shared_core_base_url, timeout_seconds=cfg.connector_timeout_seconds, transport=transport
             ),
             crms=HttpCrmsAdapter(
-                cfg.crms_base_url,
-                timeout_seconds=cfg.connector_timeout_seconds,
-                transport=transport,
+                cfg.crms_base_url, timeout_seconds=cfg.connector_timeout_seconds, transport=transport
             ),
             fms=HttpFmsAdapter(
-                cfg.fms_base_url,
-                timeout_seconds=cfg.connector_timeout_seconds,
-                transport=transport,
+                cfg.fms_base_url, timeout_seconds=cfg.connector_timeout_seconds, transport=transport
             ),
             sales_notify=HttpSalesNotificationAdapter(
-                cfg.sales_notify_base_url,
-                timeout_seconds=cfg.connector_timeout_seconds,
-                transport=transport,
+                cfg.sales_notify_base_url, timeout_seconds=cfg.connector_timeout_seconds, transport=transport
             ),
-            event_bus=LiveEventBusStubAdapter(cfg.service_bus_connection_string),
+            event_bus=AzureServiceBusEventAdapter(cfg.service_bus_connection_string),
+            ai_model=_build_live_ai_model(cfg, transport),
         )
 
     state = mock_state or _MOCK_STATE
@@ -72,6 +80,7 @@ def build_connector_bundle(
         fms=MockFmsAdapter(state),
         sales_notify=MockSalesNotificationAdapter(state),
         event_bus=MockEventBusAdapter(state),
+        ai_model=MockAiModelAdapter(),
     )
 
 

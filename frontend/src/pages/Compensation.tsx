@@ -1,223 +1,291 @@
-import { useState } from 'react';
-import { Async, Card, Confirm, FormModal, KV, Modal, PageHead, Pill, Table, Tabs } from '../components/ui';
-import { Breakdown } from '../features/compensation/SalaryBreakdown';
+import { useQueryClient } from '@tanstack/react-query';
+import { useState, type FormEvent } from 'react';
+import { Card, PageHead, Pill, Table, Tabs, useToast } from '../components/ui';
+import { SalaryBreakdown } from '../features/compensation/SalaryBreakdown';
 import { useMe } from '../hooks/auth';
-import { useAction, useDialog, useGet } from '../hooks/data';
-import { useEmployeeOptions } from '../hooks/options';
-import { del, patch, post } from '../services/api';
-import { fdate, inr, todayIST } from '../services/format';
+import { useGet } from '../hooks/data';
+import { useI18n } from '../hooks/i18n';
+import { ApiError } from '../services/api';
+import type { EmployeeOptionOut } from '../services/api/employees';
+import {
+  assignEmployeeSalary,
+  createSalaryComponent,
+  createSalaryStructure,
+  type CalculationType,
+  type ComponentType,
+  type EmployeeSalaryOut,
+  type SalaryComponentOut,
+  type SalaryStructureOut,
+} from '../services/api/payroll';
+import { fdate, todayIST } from '../services/format';
 
-const STATES = ['Karnataka', 'Tamil Nadu', 'Maharashtra', 'Telangana', 'West Bengal', 'Gujarat', 'Kerala', 'Andhra Pradesh', 'Delhi', 'Haryana', 'Uttar Pradesh'];
+type CompTab = 'calculator' | 'structures';
+const STATES = ['Tamil Nadu', 'Karnataka', 'Maharashtra', 'Telangana', 'Delhi', 'Kerala'];
 
-function Calculator() {
-  const [ctc, setCtc] = useState('1200000');
-  const [state, setState] = useState('Karnataka');
-  const valid = Number(ctc) > 0;
-  const q = useGet<any>(valid ? `/compensation/calculator?ctc=${encodeURIComponent(ctc)}&state=${encodeURIComponent(state)}` : null);
-  return (
-    <Card title="Salary calculator">
-      <div className="grid-form">
-        <div className="fld"><label htmlFor="calc-ctc">Annual CTC (₹)</label><input id="calc-ctc" type="number" min={1} value={ctc} onChange={(e) => setCtc(e.target.value)} /></div>
-        <div className="fld"><label htmlFor="calc-state">Work state</label><select id="calc-state" value={state} onChange={(e) => setState(e.target.value)}>{STATES.map((s) => <option key={s}>{s}</option>)}</select></div>
-      </div>
-      {valid ? <Async q={q}>{(d) => <Breakdown b={d} />}</Async> : <p className="muted">Enter a CTC above zero.</p>}
-    </Card>
-  );
-}
-
-function MyPay({ id }: { id: string }) {
-  const q = useGet<any>(`/compensation/employee/${id}`);
-  const act = useAction();
-  const [dlg, open, close] = useDialog<boolean>();
-  return (
-    <Async q={q}>
-      {(d) => (
-        <div className="grid">
-          <Card title="Current pay"><Breakdown b={d.breakdown} /></Card>
-          <Card
-            title="Tax Regime & Declarations (FY 2026–27)"
-            actions={<button type="button" className="btn sm" onClick={() => open(true)}>Edit Declaration</button>}
-          >
-            <KV
-              rows={[
-                ['Tax Regime', <Pill key="r">{d.taxProfile?.regime || 'New'} Regime</Pill>],
-                ['Declared Deductions (Old Regime)', inr(d.taxProfile?.declaredDeductionsPaise || 0)],
-                ['Notes', d.taxProfile?.notes || '—'],
-              ]}
-            />
-          </Card>
-          <Card title="Revision history">
-            <Table rows={d.revisions} empty="No revisions yet." cols={[{ h: 'Effective', f: (r: any) => fdate(r.effectiveFrom) }, { h: 'From', f: (r: any) => inr(r.previousCtcPaise), num: true }, { h: 'To', f: (r: any) => inr(r.ctcPaise), num: true }, { h: 'Reason', k: 'reason' }, { h: '', f: (r: any) => r.effectiveFrom > todayIST() && <Pill kind="info">Upcoming</Pill> }]} />
-          </Card>
-          {dlg && (
-            <FormModal
-              title="Update Tax Regime & Declarations"
-              onClose={close}
-              initial={{
-                regime: d.taxProfile?.regime || 'New',
-                declaredDeductionsRupees: Math.round((d.taxProfile?.declaredDeductionsPaise || 0) / 100),
-                notes: d.taxProfile?.notes || '',
-              }}
-              fields={[
-                { n: 'regime', l: 'Tax regime', t: 'select', o: [['New', 'New Regime (Default)'], ['Old', 'Old Regime']] },
-                { n: 'declaredDeductionsRupees', l: 'Declared deductions (₹, Old Regime e.g. 80C/80D/HRA)', t: 'number', min: 0 },
-                { n: 'notes', l: 'Declaration notes', t: 'textarea' },
-              ]}
-              onSubmit={(v) =>
-                act(
-                  () =>
-                    patch(`/employees/${id}/tax-profile`, {
-                      regime: v.regime,
-                      declaredDeductionsRupees: Number(v.declaredDeductionsRupees || 0),
-                      notes: v.notes || '',
-                    }),
-                  'Tax declaration updated',
-                )
-              }
-            />
-          )}
-        </div>
-      )}
-    </Async>
-  );
-}
-
-function Benefits() {
-  const me = useMe();
-  const hr = me.user.role === 'hr';
-  const q = useGet<any>('/compensation/benefits');
-  const act = useAction();
-  const [dlg, open, close] = useDialog<any>();
-  const planFields = [
-    { n: 'name', l: 'Name', req: true },
-    { n: 'kind', l: 'Type', t: 'select' as const, o: ['Insurance', 'Wellness', 'Retirement', 'Allowance', 'Other'] },
-    { n: 'employerCost', l: 'Employer cost per employee per year (₹)', t: 'number' as const, min: 0 },
-    { n: 'auto', l: 'Automatic', t: 'checkbox' as const, help: 'Enrol every current and future employee automatically' },
-    { n: 'description', l: 'Description', t: 'textarea' as const },
-  ];
-  return (
-    <Card title="Benefits" actions={hr && <button type="button" className="btn sm" onClick={() => open({ kind: 'new' })}>Add plan</button>}>
-      <Async q={q}>
-        {(d) => (
-          <Table rows={d.plans} empty="No benefit plans yet." cols={[
-            { h: 'Plan', f: (r: any) => <><b>{r.name}</b><div className="sm muted">{r.description}</div></> },
-            { h: 'Type', k: 'kind' },
-            { h: 'Employer cost / yr', f: (r: any) => inr(r.employerCostPaise), num: true },
-            { h: 'Enrolment', f: (r: any) => (r.auto ? <Pill kind="info">Automatic</Pill> : 'Optional') },
-            ...(hr ? [{ h: 'Enrolled', f: (r: any) => r.enrolledCount ?? 0, num: true }] : []),
-            {
-              h: '',
-              f: (r: any) => (
-                <div className="inline">
-                  <button type="button" className="btn sm" onClick={() => open({ kind: 'view', r })}>View</button>
-                  {me.employee && (r.enrolled ? (!r.auto && <button type="button" className="btn sm ghost" onClick={() => act(() => post(`/compensation/benefits/${r._id}/leave`), 'Opted out')}>Opt out</button>) || <Pill kind="good">Enrolled</Pill> : <button type="button" className="btn sm" onClick={() => act(() => post(`/compensation/benefits/${r._id}/enroll`), 'Enrolled')}>Enrol</button>)}
-                  {hr && (
-                    <>
-                      <button type="button" className="btn sm" onClick={() => open({ kind: 'edit', r })}>Edit</button>
-                      <button type="button" className="btn sm danger" onClick={() => open({ kind: 'delete', r })}>Delete</button>
-                    </>
-                  )}
-                </div>
-              ),
-            },
-          ]} />
-        )}
-      </Async>
-      {dlg?.kind === 'view' && (
-        <Modal title={`Benefit plan · ${dlg.r.name}`} onClose={close}>
-          <KV
-            rows={[
-              ['Plan name', dlg.r.name],
-              ['Type', dlg.r.kind],
-              ['Employer cost / yr', inr(dlg.r.employerCostPaise || 0)],
-              ['Enrolment', dlg.r.auto ? 'Automatic' : 'Optional'],
-              ...(hr ? [['Enrolled employees', String(dlg.r.enrolledCount ?? 0)] as [string, string]] : []),
-              ['Description', dlg.r.description || '—'],
-            ]}
-          />
-        </Modal>
-      )}
-      {dlg?.kind === 'new' && (
-        <FormModal
-          title="Add benefit plan"
-          onClose={close}
-          fields={planFields}
-          onSubmit={(v) => act(() => post('/compensation/benefits', { ...v, employerCost: Number(v.employerCost || 0), auto: !!v.auto }), 'Plan added')}
-        />
-      )}
-      {dlg?.kind === 'edit' && (
-        <FormModal
-          title={`Edit benefit plan · ${dlg.r.name}`}
-          onClose={close}
-          initial={{
-            name: dlg.r.name,
-            kind: dlg.r.kind,
-            employerCost: Math.round((dlg.r.employerCostPaise || 0) / 100),
-            auto: !!dlg.r.auto,
-            description: dlg.r.description || '',
-          }}
-          fields={planFields}
-          onSubmit={(v) => act(() => patch(`/compensation/benefits/${dlg.r._id}`, { ...v, employerCost: Number(v.employerCost || 0), auto: !!v.auto }), 'Plan updated')}
-        />
-      )}
-      {dlg?.kind === 'delete' && (
-        <Confirm
-          title={`Delete benefit plan "${dlg.r.name}"?`}
-          danger
-          ok="Delete plan"
-          onClose={close}
-          message="This removes the benefit plan and any associated enrolments."
-          onConfirm={() => act(() => del(`/compensation/benefits/${dlg.r._id}`), 'Plan deleted')}
-        />
-      )}
-    </Card>
-  );
-}
-
-function Revisions() {
-  const q = useGet<any>('/compensation/revisions');
-  const emps = useEmployeeOptions();
-  const act = useAction();
-  const [dlg, open, close] = useDialog<any>();
-  const [view, setView] = useState('');
-  return (
-    <>
-      <Card title="Salary revisions" actions={<button className="btn sm primary" onClick={() => open({})}>Add revision</button>}>
-
-        <Async q={q}>
-          {(d) => <Table rows={d.items} empty="No revisions yet." cols={[{ h: 'Employee', f: (r: any) => <button className="link" onClick={() => setView(r.employeeId?._id)}>{r.employeeId?.name} <span className="muted sm">{r.employeeId?.code}</span></button> }, { h: 'Effective', f: (r: any) => fdate(r.effectiveFrom) }, { h: 'Previous CTC', f: (r: any) => inr(r.previousCtcPaise), num: true }, { h: 'New CTC', f: (r: any) => inr(r.ctcPaise), num: true }, { h: 'Change', f: (r: any) => (r.previousCtcPaise ? `${(((r.ctcPaise - r.previousCtcPaise) / r.previousCtcPaise) * 100).toFixed(1)}%` : '—'), num: true }, { h: 'Reason', k: 'reason' }]} />}
-        </Async>
-      </Card>
-      <Card title="Employee pay lookup">
-        <div className="fld"><label htmlFor="pay-emp">Employee</label><select id="pay-emp" value={view} onChange={(e) => setView(e.target.value)}>{emps.opts('Choose…').map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
-        {view && <MyPay id={view} />}
-      </Card>
-      {dlg && (
-        <FormModal title="Add salary revision" onClose={close}
-          fields={[{ n: 'employeeId', l: 'Employee', t: 'select', o: emps.opts('Choose…'), req: true }, { n: 'ctc', l: 'New annual CTC (₹)', t: 'number', min: 1, req: true }, { n: 'effectiveFrom', l: 'Effective from', t: 'date', req: true }, { n: 'reason', l: 'Reason', t: 'textarea', req: true }]}
-          onSubmit={(v) => act(() => post('/compensation/revisions', { ...v, ctc: Number(v.ctc) }), 'Revision added')} />
-      )}
-    </>
-  );
-}
-
-type Tab = 'mine' | 'revisions' | 'benefits' | 'calculator';
 export function Compensation() {
   const me = useMe();
-  const hr = me.user.role === 'hr';
-  const tabs: [Tab, string][] = [];
-  if (me.employee) tabs.push(['mine', 'My pay']);
-  if (hr) tabs.push(['revisions', 'Revisions']);
-  tabs.push(['benefits', 'Benefits'], ['calculator', 'Calculator']);
-  const [tab, setTab] = useState<Tab>(tabs[0][0]);
+  const { t } = useI18n();
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const canConfigure = me.user.role === 'hr' || me.user.permissions.includes('payroll.configure');
+  const canReadPayroll = me.user.permissions.includes('payroll.configure') || me.user.permissions.includes('payroll.view');
+
+  const [tab, setTab] = useState<CompTab>('calculator');
+  const [ctcInput, setCtcInput] = useState('1200000');
+  const [stateName, setStateName] = useState('Tamil Nadu');
+
+  const employeesQ = useGet<EmployeeOptionOut[]>(canConfigure ? '/employees?view=options' : null);
+  const fetchPayrollMaster = tab === 'structures' && canReadPayroll;
+  const componentsQ = useGet<SalaryComponentOut[]>(fetchPayrollMaster ? '/payroll/components' : null);
+  const structuresQ = useGet<SalaryStructureOut[]>(fetchPayrollMaster ? '/payroll/structures' : null);
+  const salariesQ = useGet<EmployeeSalaryOut[]>(fetchPayrollMaster ? '/payroll/salaries' : null, {
+    headers: { 'X-Access-Purpose': 'Compensation structure & CTC review' },
+  });
+
+  const [compCode, setCompCode] = useState('');
+  const [compType, setCompType] = useState<ComponentType>('EARNING');
+  const [calcType, setCalcType] = useState<CalculationType>('FIXED');
+  const [createdComponentId, setCreatedComponentId] = useState('');
+
+  const [structName, setStructName] = useState('');
+  const [structCompId, setStructCompId] = useState('');
+  const [createdStructId, setCreatedStructId] = useState('');
+
+  const [salEmpId, setSalEmpId] = useState('');
+  const [salStructId, setSalStructId] = useState('');
+  const [salCtc, setSalCtc] = useState('1200000');
+  const [approverId, setApproverId] = useState('');
+  const [assignedId, setAssignedId] = useState('');
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleCreateComponent = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!compCode.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      const comp = await createSalaryComponent({
+        component_code: compCode.trim().toUpperCase(),
+        component_type: compType,
+        calculation_type: calcType,
+        payslip_order: 1,
+      });
+      setCreatedComponentId(comp.component_id);
+      setStructCompId(comp.component_id);
+      void queryClient.invalidateQueries({ queryKey: ['api', '/payroll/components'] });
+      toast('Salary component created');
+      setCompCode('');
+    } catch (ex: unknown) {
+      setError(ex instanceof ApiError ? ex.message : 'Could not create salary component.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateStructure = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!structName.trim() || !structCompId.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      const st = await createSalaryStructure({
+        structure_name: structName.trim(),
+        valid_from: todayIST(),
+        components: [{ component_id: structCompId.trim() }],
+      });
+      setCreatedStructId(st.salary_structure_id);
+      setSalStructId(st.salary_structure_id);
+      void queryClient.invalidateQueries({ queryKey: ['api', '/payroll/structures'] });
+      toast('Salary structure created');
+    } catch (ex: unknown) {
+      setError(ex instanceof ApiError ? ex.message : 'Could not create salary structure.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAssignSalary = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!salEmpId || !salStructId.trim() || !approverId.trim()) {
+      setError('Employee, structure UUID, and approver UUID (SoD) are required.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const sal = await assignEmployeeSalary({
+        employee_id: salEmpId,
+        salary_structure_id: salStructId.trim(),
+        annual_ctc: Number(salCtc) || 0,
+        currency_code: 'INR',
+        valid_from: todayIST(),
+        approved_by_user_id: approverId.trim(),
+      });
+      setAssignedId(sal.employee_salary_id);
+      void queryClient.invalidateQueries({ queryKey: ['api', '/payroll/salaries'] });
+      toast('Employee salary assigned');
+    } catch (ex: unknown) {
+      setError(ex instanceof ApiError ? ex.message : 'Could not assign salary.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <>
-      <PageHead title="Compensation & benefits" />
-      <Tabs tabs={tabs} value={tab} onChange={setTab} />
-      {tab === 'mine' && me.employee && <MyPay id={me.employee.id} />}
-      {tab === 'revisions' && <Revisions />}
-      {tab === 'benefits' && <Benefits />}
-      {tab === 'calculator' && <Calculator />}
+      <PageHead
+        title={t('comp.title', 'Compensation & benefits')}
+        desc={t('comp.desc', 'HR-FSD-023 · Salary components, effective-dated structures, CTC assignments, and Indian statutory preview.')}
+      />
+
+      <Tabs<CompTab>
+        tabs={[
+          ['calculator', 'CTC Breakdown Preview'],
+          ...(canConfigure ? ([['structures', 'Components & Structures']] as [CompTab, string][]) : []),
+        ]}
+        value={tab}
+        onChange={setTab}
+      />
+
+      {tab === 'calculator' && (
+        <Card title="Monthly Statutory Preview (Client Estimate)">
+          <div className="grid-form" style={{ marginBottom: 14 }}>
+            <div className="fld">
+              <label htmlFor="comp-ctc">Annual CTC (INR)</label>
+              <input id="comp-ctc" type="number" min={0} value={ctcInput} onChange={(e) => setCtcInput(e.target.value)} />
+            </div>
+            <div className="fld">
+              <label htmlFor="comp-state">Work state</label>
+              <select id="comp-state" value={stateName} onChange={(e) => setStateName(e.target.value)}>
+                {STATES.map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <SalaryBreakdown estimate={{ annualCtc: Number(ctcInput) || 0, state: stateName }} />
+        </Card>
+      )}
+
+      {tab === 'structures' && canConfigure && (
+        <div className="stack">
+          {error && <div className="alert bad" role="alert">{error}</div>}
+
+          <Card title="1. Create Salary Component">
+            <form className="filters" onSubmit={(e) => void handleCreateComponent(e)}>
+              <input
+                aria-label="Component code"
+                placeholder="Component code (e.g. BASIC)"
+                value={compCode}
+                onChange={(e) => setCompCode(e.target.value)}
+                required
+              />
+              <select aria-label="Component type" value={compType} onChange={(e) => setCompType(e.target.value as ComponentType)}>
+                <option value="EARNING">EARNING</option>
+                <option value="DEDUCTION">DEDUCTION</option>
+                <option value="EMPLOYER_CONTRIBUTION">EMPLOYER_CONTRIBUTION</option>
+                <option value="REIMBURSEMENT">REIMBURSEMENT</option>
+              </select>
+              <select aria-label="Calculation type" value={calcType} onChange={(e) => setCalcType(e.target.value as CalculationType)}>
+                <option value="FIXED">FIXED</option>
+                <option value="PERCENT_OF">PERCENT_OF</option>
+                <option value="FORMULA">FORMULA</option>
+                <option value="STATUTORY">STATUTORY</option>
+              </select>
+              <button type="submit" className="btn sm primary" disabled={busy}>Create component</button>
+            </form>
+            {createdComponentId && (
+              <div className="sm muted" style={{ marginTop: 8 }}>
+                Created component: <span className="mono">{createdComponentId}</span>
+              </div>
+            )}
+            {(componentsQ.data ?? []).length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <Table<SalaryComponentOut>
+                  rows={componentsQ.data ?? []}
+                  keyOf={(c) => c.component_id}
+                  cols={[
+                    { h: 'Code', f: (c) => <b>{c.component_code}</b> },
+                    { h: 'Type', f: (c) => <Pill>{c.component_type}</Pill> },
+                    { h: 'Calc', f: (c) => c.calculation_type },
+                    { h: 'Order', f: (c) => c.payslip_order, num: true },
+                  ]}
+                />
+              </div>
+            )}
+          </Card>
+
+          <Card title="2. Create Effective-Dated Salary Structure">
+            <form className="filters" onSubmit={(e) => void handleCreateStructure(e)}>
+              <input aria-label="Structure name" placeholder="Structure name" value={structName} onChange={(e) => setStructName(e.target.value)} required />
+              <input aria-label="Component UUID" placeholder="Component UUID" value={structCompId} onChange={(e) => setStructCompId(e.target.value)} required />
+              <button type="submit" className="btn sm" disabled={busy}>Create structure</button>
+            </form>
+            {createdStructId && (
+              <div className="sm muted" style={{ marginTop: 8 }}>
+                Created structure: <span className="mono">{createdStructId}</span>
+              </div>
+            )}
+            {(structuresQ.data ?? []).length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <Table<SalaryStructureOut>
+                  rows={structuresQ.data ?? []}
+                  keyOf={(st) => st.salary_structure_id}
+                  cols={[
+                    { h: 'Structure', f: (st) => <b>{st.structure_name}</b> },
+                    { h: 'Valid From', f: (st) => fdate(st.valid_from) },
+                    { h: 'Valid Until', f: (st) => (st.valid_until ? fdate(st.valid_until) : 'Active') },
+                  ]}
+                />
+              </div>
+            )}
+          </Card>
+
+          <Card title="3. Assign Employee CTC (Dual-Control SoD)">
+            <form className="filters" onSubmit={(e) => void handleAssignSalary(e)}>
+              <select aria-label="Salary employee" value={salEmpId} onChange={(e) => setSalEmpId(e.target.value)}>
+                <option value="">Select employee…</option>
+                {(employeesQ.data ?? []).map((emp) => (
+                  <option key={emp.employee_id} value={emp.employee_id}>
+                    {emp.display_name} ({emp.employee_number})
+                  </option>
+                ))}
+              </select>
+              <input aria-label="Salary structure UUID" placeholder="Structure UUID" value={salStructId} onChange={(e) => setSalStructId(e.target.value)} />
+              <input aria-label="Assigned Annual CTC" type="number" min={0} value={salCtc} onChange={(e) => setSalCtc(e.target.value)} />
+              <input aria-label="Approver User UUID" placeholder="Approver User UUID (SoD)" value={approverId} onChange={(e) => setApproverId(e.target.value)} />
+              <button type="submit" className="btn sm primary" disabled={busy}>Assign salary</button>
+            </form>
+            {assignedId && (
+              <div className="sm muted" style={{ marginTop: 8 }}>
+                Assigned salary ID: <span className="mono">{assignedId}</span>
+              </div>
+            )}
+            {(salariesQ.data ?? []).length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <Table<EmployeeSalaryOut>
+                  rows={salariesQ.data ?? []}
+                  keyOf={(sal) => sal.employee_salary_id}
+                  cols={[
+                    {
+                      h: 'Employee',
+                      f: (sal) => {
+                        const match = (employeesQ.data ?? []).find((emp) => emp.employee_id === sal.employee_id);
+                        return <b>{match ? `${match.display_name} (${match.employee_number})` : sal.employee_id}</b>;
+                      },
+                    },
+                    { h: 'Annual CTC', f: (sal) => `${sal.currency_code} ${sal.annual_ctc}`, num: true },
+                    { h: 'Valid From', f: (sal) => fdate(sal.valid_from) },
+                    { h: 'Approved By', f: (sal) => <span className="mono sm">{sal.approved_by_user_id}</span> },
+                  ]}
+                />
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
     </>
   );
 }

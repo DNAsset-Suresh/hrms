@@ -21,10 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import CallerIdentity
 from app.core.errors import AppError, ForbiddenError, UnauthorizedError, ValidationAppError
 from app.core.logging import get_correlation_id, get_logger, redact_text
-from app.db.session import apply_rls_context, get_session_maker
+from app.db.session import get_session_maker
 from app.models.h10_governance import HrAiInteractions
 from app.pdp.catalogue import HIGH_IMPACT_ACTIONS
 from app.pdp.engine import PdpDecisionResult, ResourceContext, evaluate_policy, record_policy_decision
+from app.pdp.rls import apply_caller_rls_context
 
 _mcp_caller_var: ContextVar[CallerIdentity | None] = ContextVar("mcp_caller", default=None)
 _mcp_session_ref_var: ContextVar[str] = ContextVar("mcp_session_ref", default="mcp-stateless")
@@ -291,11 +292,7 @@ async def _execute_permitted_handler(
     handler: Callable[[AsyncSession, CallerIdentity], Awaitable[dict[str, Any]]],
     commit: bool,
 ) -> dict[str, Any]:
-    await apply_rls_context(
-        db,
-        company_id=caller.company_id,
-        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
-    )
+    await apply_caller_rls_context(db, caller)
     try:
         data = await handler(db, caller)
     except Exception as exc:

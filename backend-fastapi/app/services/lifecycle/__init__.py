@@ -16,6 +16,7 @@ from app.services.lifecycle.separations import (
     execute_leaver_exit,
     get_separation,
     initiate_separation,
+    list_separations,
     update_fnf_status,
 )
 from app.services.lifecycle.transfers import apply_lifecycle_event
@@ -35,5 +36,6 @@ __all__ = [
     "get_separation",
     "initiate_separation",
     "list_lifecycle_events",
+    "list_separations",
     "update_fnf_status",
 ]

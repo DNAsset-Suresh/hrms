@@ -10,7 +10,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
-from app.db.session import apply_rls_context
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h5_attendance import (
     HrAttendanceExceptions,
@@ -20,6 +19,7 @@ from app.models.h5_attendance import (
     HrAttendanceRegularisations,
 )
 from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.time import (
     AttendancePunchRequest,
     DevicePunchImportRequest,
@@ -286,11 +286,7 @@ async def _authorize_exception_review(
     if verdict.decision != "ALLOW":
         await session.commit()
         raise ForbiddenError(verdict.detail, code=verdict.reason_code)
-    await apply_rls_context(
-        session,
-        company_id=caller.company_id,
-        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
-    )
+    await apply_caller_rls_context(session, caller)
 
 
 # @nist ac-3 "Enforce ABAC branch scope and PostgreSQL RLS on attendance exception review"
@@ -302,6 +298,7 @@ async def review_attendance_exception(
     payload: ExceptionReviewRequest,
 ) -> HrAttendanceExceptions:
     """Review an OPEN attendance exception inside caller company & ABAC branch scope."""
+    await apply_caller_rls_context(session, caller)
     exc = (
         await session.execute(
             select(HrAttendanceExceptions)
@@ -434,7 +431,7 @@ async def list_open_attendance_exceptions(
     session: AsyncSession, company_id: UUID, branch_id: UUID, *, limit: int = 100
 ) -> list[HrAttendanceExceptions]:
     """List bounded OPEN attendance exceptions in a verified company branch."""
-    await load_branch_in_company(session, company_id, branch_id)
+    await load_branch_in_company(session, branch_id, company_id)
     capped_limit = min(max(limit, 1), 200)
     stmt = (
         select(HrAttendanceExceptions)

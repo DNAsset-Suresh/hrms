@@ -31,6 +31,9 @@ ENV PATH="/app/.venv/bin:${PATH}" \
 
 COPY --from=builder --chown=hrms:hrms /app/.venv /app/.venv
 COPY --from=builder --chown=hrms:hrms /app/app /app/app
+COPY --chown=hrms:hrms alembic.ini /app/alembic.ini
+COPY --chown=hrms:hrms alembic /app/alembic
+COPY --chown=hrms:hrms sql /app/sql
 COPY --chown=hrms:hrms docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod 0755 /app/docker-entrypoint.sh
 
@@ -38,6 +41,6 @@ USER hrms
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import os, urllib.request; p = os.getenv('PORT', '8000'); s = os.getenv('SERVICE_NAME', 'all'); path = '/health' if s == 'worker' else '/api/v1/health'; urllib.request.urlopen(f'http://127.0.0.1:{p}{path}', timeout=3)"
+  CMD python -c "import os, subprocess, sys, urllib.request; s = os.getenv('SERVICE_NAME', 'all'); p = os.getenv('PORT', '8000'); sys.exit(subprocess.call([sys.executable, '-m', 'app.worker.runner', '--healthcheck'])) if s == 'worker' else urllib.request.urlopen(f'http://127.0.0.1:{p}/api/v1/health', timeout=3)"
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]

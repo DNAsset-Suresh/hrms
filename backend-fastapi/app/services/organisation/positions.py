@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
@@ -12,27 +11,38 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, NotFoundError, ValidationAppError
 from app.models.h1_org import (
-    HrBranches,
-    HrDepartments,
     HrDesignations,
     HrGrades,
     HrPositions,
     HrReportingLines,
 )
-from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
+from app.models.h2_employees import HrEmployees
 from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.org import (
     DesignationCreate,
     GradeCreate,
     GradeOut,
-    OrgChartEdge,
-    OrgChartNode,
-    OrgChartResponse,
     PositionCreate,
     ReportingLineCloseRequest,
     ReportingLineCreate,
 )
+from app.services.organisation.chart import export_org_chart, get_org_chart
 from app.services.outbox import enqueue_outbox_event
+
+__all__ = [
+    "assert_position_open_for_requisition",
+    "close_reporting_line",
+    "create_designation",
+    "create_grade",
+    "create_position",
+    "create_reporting_line",
+    "export_org_chart",
+    "get_org_chart",
+    "list_designations",
+    "list_grades",
+    "list_positions",
+    "validate_solid_reporting_cycle",
+]
 
 
 def validate_solid_reporting_cycle(
@@ -204,6 +214,31 @@ async def create_position(
     return position
 
 
+async def list_positions(
+    session: AsyncSession,
+    *,
+    company_id: UUID,
+    branch_id: UUID | None = None,
+    department_id: UUID | None = None,
+    position_status: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[HrPositions]:
+    """List company positions with optional branch, department, and status filters."""
+    stmt = (
+        select(HrPositions)
+        .where(HrPositions.company_id == company_id)
+        .order_by(HrPositions.position_code.asc())
+    )
+    if branch_id is not None:
+        stmt = stmt.where(HrPositions.branch_id == branch_id)
+    if department_id is not None:
+        stmt = stmt.where(HrPositions.department_id == department_id)
+    if position_status is not None:
+        stmt = stmt.where(HrPositions.position_status == position_status.upper())
+    return list((await session.execute(stmt.limit(limit).offset(offset))).scalars().all())
+
+
 def _handle_existing_solid_line(open_lines: Sequence[HrReportingLines], payload: ReportingLineCreate) -> None:
     active_solid = {line.employee_id: line.manager_employee_id for line in open_lines if line.line_type == "SOLID"}
     existing_solid = next(
@@ -308,73 +343,3 @@ async def close_reporting_line(
     await session.commit()
     await session.refresh(line)
     return line
-
-
-async def _fetch_org_chart_rows(session: AsyncSession, caller: CallerIdentity) -> Sequence[Any]:
-    stmt = (
-        select(
-            HrEmployees.employee_id,
-            HrEmployees.employee_number,
-            HrEmployees.first_name,
-            HrEmployees.last_name,
-            HrDesignations.title,
-            HrBranches.branch_id,
-            HrBranches.branch_name,
-            HrDepartments.department_name,
-        )
-        .join(
-            HrEmployeeAssignments,
-            (HrEmployeeAssignments.employee_id == HrEmployees.employee_id)
-            & (HrEmployeeAssignments.is_primary.is_(True))
-            & (HrEmployeeAssignments.valid_until.is_(None)),
-        )
-        .join(HrDesignations, HrDesignations.designation_id == HrEmployeeAssignments.designation_id)
-        .join(HrBranches, HrBranches.branch_id == HrEmployeeAssignments.branch_id)
-        .outerjoin(HrDepartments, HrDepartments.department_id == HrEmployeeAssignments.department_id)
-        .where(HrEmployees.company_id == caller.company_id, HrEmployees.employee_status != "SEPARATED")
-        .order_by(HrEmployees.employee_number.asc())
-    )
-    if "BRANCH_MANAGER" in caller.roles and caller.assigned_branch_ids and "HR_ADMIN" not in caller.roles:
-        stmt = stmt.where(HrBranches.branch_id.in_(caller.assigned_branch_ids))
-    return (await session.execute(stmt)).all()
-
-
-# @nist ac-3 "Enforce caller branch ABAC scope on directory org-chart projection"
-async def get_org_chart(session: AsyncSession, caller: CallerIdentity) -> OrgChartResponse:
-    """Build directory-only org chart filtered by caller ABAC scope (HR-FSD-005)."""
-    rows = await _fetch_org_chart_rows(session, caller)
-    visible_ids = {r.employee_id for r in rows}
-    nodes = [
-        OrgChartNode(
-            employee_id=r.employee_id,
-            employee_number=r.employee_number,
-            display_name=f"{r.first_name} {r.last_name}".strip(),
-            designation_title=r.title,
-            branch_id=r.branch_id,
-            branch_name=r.branch_name,
-            department_name=r.department_name,
-        )
-        for r in rows
-    ]
-    if not visible_ids:
-        return OrgChartResponse(nodes=nodes, edges=[])
-
-    edges_raw = (
-        await session.execute(
-            select(HrReportingLines).where(
-                HrReportingLines.valid_until.is_(None),
-                HrReportingLines.employee_id.in_(visible_ids),
-                HrReportingLines.manager_employee_id.in_(visible_ids),
-            )
-        )
-    ).scalars().all()
-    edges = [
-        OrgChartEdge(
-            employee_id=e.employee_id,
-            manager_employee_id=e.manager_employee_id,
-            line_type=e.line_type,  # type: ignore[arg-type]
-            purpose_code=e.purpose_code,
-        )
-        for e in edges_raw
-    ]
-    return OrgChartResponse(nodes=nodes, edges=edges)

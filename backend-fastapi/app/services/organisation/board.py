@@ -90,6 +90,34 @@ async def publish_board_document(
     return doc
 
 
+async def list_board_members(
+    session: AsyncSession, *, company_id: UUID, limit: int = 100, offset: int = 0
+) -> list[HrBoardMembers]:
+    """List board directors for a company ordered by latest term start."""
+    stmt = (
+        select(HrBoardMembers)
+        .where(HrBoardMembers.company_id == company_id)
+        .order_by(HrBoardMembers.term_start.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def list_board_meetings(
+    session: AsyncSession, *, company_id: UUID, limit: int = 100, offset: int = 0
+) -> list[HrBoardMeetings]:
+    """List board and committee meetings for a company ordered newest first."""
+    stmt = (
+        select(HrBoardMeetings)
+        .where(HrBoardMeetings.company_id == company_id)
+        .order_by(HrBoardMeetings.meeting_date.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
 # @nist ac-3 "Scope board document listing to caller company"
 async def list_board_documents(
     session: AsyncSession,

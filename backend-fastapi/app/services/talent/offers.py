@@ -7,9 +7,13 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import ConnectorBundle, NotificationMessage
+from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, NotFoundError
+from app.core.logging import get_correlation_id, get_logger
 from app.models.h1_org import HrBranches, HrDesignations
+from app.models.h2_employees import HrEmployees
 from app.models.h3_talent import (
     HrApplications,
     HrCandidates,
@@ -17,7 +21,6 @@ from app.models.h3_talent import (
     HrOffers,
     HrRequisitions,
 )
-from app.pdp.engine import ResourceContext, evaluate_policy
 from app.schemas.talent import (
     ApplicationCreate,
     CandidateCreate,
@@ -26,8 +29,58 @@ from app.schemas.talent import (
     OfferCreate,
     OfferOut,
 )
+from app.services.talent.offer_queries import serialize_offer_for_caller
 from app.services.talent.onboarding import create_prejoining_from_offer
 from app.services.talent.requisitions import load_requisition_in_company
+
+logger = get_logger(__name__)
+
+
+async def _dispatch_talent_notification(
+    session: AsyncSession,
+    *,
+    connectors: ConnectorBundle | None,
+    recipient_user_id: UUID | None,
+    hiring_manager_employee_id: UUID | None = None,
+    requisition_id: UUID | None = None,
+    template_code: str,
+    reference_id: UUID,
+    status_label: str,
+) -> None:
+    hm_emp_id = hiring_manager_employee_id
+    if hm_emp_id is None and requisition_id is not None and isinstance(session, AsyncSession):
+        hm_emp_id = (
+            await session.execute(
+                select(HrRequisitions.hiring_manager_employee_id).where(
+                    HrRequisitions.requisition_id == requisition_id
+                )
+            )
+        ).scalar_one_or_none()
+    target_uid = recipient_user_id
+    if target_uid is None and hm_emp_id is not None and isinstance(session, AsyncSession):
+        target_uid = (
+            await session.execute(
+                select(HrEmployees.user_id).where(HrEmployees.employee_id == hm_emp_id)
+            )
+        ).scalar_one_or_none()
+    if target_uid is None:
+        return
+    conn = connectors or get_connectors()
+    try:
+        await conn.sales_notify.send_notification(
+            NotificationMessage(
+                recipient_user_id=target_uid,
+                template_code=template_code,
+                reference_type="OFFER",
+                reference_id=str(reference_id),
+                metadata={"offer_status": status_label},
+                correlation_id=get_correlation_id(),
+            )
+        )
+    except Exception:
+        logger.warning(
+            "Talent notification dispatch failed for %s (%s).", template_code, reference_id, exc_info=True
+        )
 
 
 async def create_candidate(
@@ -141,37 +194,6 @@ async def record_interview(
     return interview
 
 
-# @nist ac-6 "Redact RESTRICTED_PAYROLL annual_ctc for non-payroll callers"
-def serialize_offer_for_caller(offer: HrOffers, caller: CallerIdentity) -> OfferOut:
-    """Redact annual_ctc (RESTRICTED_PAYROLL) unless caller passes payroll PDP check."""
-    can_view_ctc = (
-        evaluate_policy(
-            caller,
-            ResourceContext(
-                resource_type="OFFER",
-                company_id=caller.company_id,
-                sensitivity_class="RESTRICTED_PAYROLL",
-                resource_id=offer.offer_id,
-            ),
-            "payroll.view",
-            channel="API",
-            purpose="View offer CTC",
-        ).decision
-        == "ALLOW"
-    )
-    return OfferOut(
-        offer_id=offer.offer_id,
-        application_id=offer.application_id,
-        designation_id=offer.designation_id,
-        grade_id=offer.grade_id,
-        annual_ctc=offer.annual_ctc if can_view_ctc else None,
-        currency_code=offer.currency_code,
-        proposed_joining_date=offer.proposed_joining_date,
-        offer_document_id=offer.offer_document_id,
-        offer_status=offer.offer_status,
-    )
-
-
 async def _validate_offer_creation(
     session: AsyncSession, caller: CallerIdentity, payload: OfferCreate
 ) -> HrApplications:
@@ -204,7 +226,11 @@ async def _validate_offer_creation(
 
 
 async def create_offer(
-    session: AsyncSession, caller: CallerIdentity, payload: OfferCreate
+    session: AsyncSession,
+    caller: CallerIdentity,
+    payload: OfferCreate,
+    *,
+    connectors: ConnectorBundle | None = None,
 ) -> OfferOut:
     """Issue a SENT offer on an active company application and mask CTC per caller PDP."""
     app_row = await _validate_offer_creation(session, caller, payload)
@@ -223,13 +249,21 @@ async def create_offer(
     session.add(offer)
     await session.commit()
     await session.refresh(offer)
+    await _dispatch_talent_notification(
+        session,
+        connectors=connectors,
+        recipient_user_id=None,
+        requisition_id=app_row.requisition_id,
+        template_code="OFFER_ISSUED",
+        reference_id=offer.offer_id,
+        status_label=offer.offer_status,
+    )
     return serialize_offer_for_caller(offer, caller)
 
 
-async def accept_offer(
-    session: AsyncSession, caller: CallerIdentity, offer_id: UUID, payload: OfferAcceptRequest
-) -> dict[str, str]:
-    """Accept a SENT offer inside caller's company, provisioning PRE_JOINING employee & checklist."""
+async def _load_offer_for_acceptance(
+    session: AsyncSession, caller: CallerIdentity, offer_id: UUID
+) -> HrOffers:
     offer = (
         await session.execute(
             select(HrOffers)
@@ -244,7 +278,19 @@ async def accept_offer(
         raise NotFoundError("Offer")
     if offer.offer_status != "SENT":
         raise ConflictError("Only SENT offers can transition to ACCEPTED.")
+    return offer
 
+
+async def accept_offer(
+    session: AsyncSession,
+    caller: CallerIdentity,
+    offer_id: UUID,
+    payload: OfferAcceptRequest,
+    *,
+    connectors: ConnectorBundle | None = None,
+) -> dict[str, str]:
+    """Accept a SENT offer inside caller's company, provisioning PRE_JOINING employee & checklist."""
+    offer = await _load_offer_for_acceptance(session, caller, offer_id)
     app_row = await _load_application_in_company(
         session, offer.application_id, caller.company_id, for_update=True
     )
@@ -269,6 +315,15 @@ async def accept_offer(
         probation_months=payload.probation_months,
     )
     await session.commit()
+    await _dispatch_talent_notification(
+        session,
+        connectors=connectors,
+        recipient_user_id=payload.user_id,
+        hiring_manager_employee_id=req.hiring_manager_employee_id,
+        template_code="OFFER_ACCEPTED",
+        reference_id=offer.offer_id,
+        status_label=offer.offer_status,
+    )
     return {
         "offer_id": str(offer.offer_id),
         "offer_status": offer.offer_status,

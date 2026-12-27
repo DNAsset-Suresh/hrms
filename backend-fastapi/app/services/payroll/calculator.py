@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID
 
@@ -24,7 +24,7 @@ from app.models.h7_payroll import (
     HrSalaryComponents,
     HrStatutoryRules,
 )
-from app.models.outbox import HrInboxEvent
+from app.services.payroll.fms_reimbursements import consume_pending_fms_reimbursements
 from app.services.statutory import (
     TWO_DP,
     ZERO,
@@ -151,21 +151,17 @@ async def _sum_approved_lop_days(
     return sum((req.days_requested for req in leaves), ZERO)
 
 
-async def _sum_pending_fms_reimbursements(session: AsyncSession, employee_id: UUID) -> Decimal:
-    inbox_rows = (
-        await session.execute(select(HrInboxEvent).where(HrInboxEvent.event_type == "ExpenseApproved"))
-    ).scalars().all()
-    total = ZERO
-    target_emp = str(employee_id)
-    for row in inbox_rows:
-        data = row.payload or {}
-        if data.get("employee_id") != target_emp or data.get("reimbursement_route") != "PAYROLL":
-            continue
-        try:
-            total += Decimal(str(data.get("approved_amount", "0.00")))
-        except InvalidOperation as exc:
-            raise ValidationAppError("Malformed approved_amount in FMS reimbursement event.") from exc
-    return total.quantize(TWO_DP, rounding=ROUND_HALF_UP)
+async def _sum_pending_fms_reimbursements(
+    session: AsyncSession,
+    employee_id: UUID,
+    *,
+    company_id: UUID | None = None,
+    payroll_run_id: UUID | None = None,
+) -> Decimal:
+    total, _ = await consume_pending_fms_reimbursements(
+        session, employee_id, company_id=company_id, payroll_run_id=payroll_run_id
+    )
+    return total
 
 
 async def _ensure_stat_component(
@@ -275,6 +271,7 @@ def _compute_statutory_lines(
     prorated_gross: Decimal,
     reimb: Decimal,
     ctx: EmployeeCalcContext,
+    reimb_message_ids: list[str] | None = None,
 ) -> tuple[Decimal, Decimal, Decimal, list[tuple[str, str, int, Decimal, dict[str, Any]]]]:
     basic = (prorated_gross * BASIC_SHARE_OF_CTC).quantize(TWO_DP, rounding=ROUND_HALF_UP)
     pf_amt, pf_b = calculate_pf(basic, ctx.statutory_rules.get("PF"))
@@ -299,7 +296,15 @@ def _compute_statutory_lines(
         ("LWF", "DEDUCTION", 14, lwf_amt, lwf_b),
     ]
     if reimb > ZERO:
-        lines.append(("FMS_REIMB", "REIMBURSEMENT", 5, reimb, {"source": "ExpenseApproved"}))
+        lines.append(
+            (
+                "FMS_REIMB",
+                "REIMBURSEMENT",
+                5,
+                reimb,
+                {"source": "ExpenseApproved", "message_ids": reimb_message_ids or []},
+            )
+        )
     return emp_gross, deductions, net_pay, lines
 
 
@@ -313,7 +318,12 @@ async def calculate_single_employee_result(
     lop_days = await _sum_approved_lop_days(
         session, emp.employee_id, ctx.period.period_start, ctx.period.period_end
     )
-    reimb = await _sum_pending_fms_reimbursements(session, emp.employee_id)
+    reimb, reimb_message_ids = await consume_pending_fms_reimbursements(
+        session,
+        emp.employee_id,
+        company_id=ctx.caller.company_id,
+        payroll_run_id=ctx.run.payroll_run_id,
+    )
     full_gross, prorated_gross, paid_days = compute_prorated_gross(
         annual_ctc=salary.annual_ctc, total_period_days=ctx.total_days, lop_days=lop_days
     )
@@ -323,6 +333,7 @@ async def calculate_single_employee_result(
         prorated_gross=prorated_gross,
         reimb=reimb,
         ctx=ctx,
+        reimb_message_ids=reimb_message_ids,
     )
     res_row = HrPayrollResults(
         payroll_run_id=ctx.run.payroll_run_id,

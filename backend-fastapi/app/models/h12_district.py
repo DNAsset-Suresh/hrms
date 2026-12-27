@@ -6,7 +6,6 @@ from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
-from geoalchemy2 import Geography
 from sqlalchemy import (
     Boolean,
     Date,
@@ -20,6 +19,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import AuditColumnsMixin, Base, new_uuid
+from app.db.spatial import SpatialPoint
 
 
 class HrBranchDistricts(Base, AuditColumnsMixin):
@@ -52,7 +52,7 @@ class HrWorkerLocations(Base, AuditColumnsMixin):
         PG_UUID(as_uuid=True), ForeignKey("hr_employees.employee_id"), unique=True, nullable=False, comment="Employee",
     )
     base_location: Mapped[Any] = mapped_column(
-        Geography(geometry_type="POINT", srid=4326), nullable=False, comment="Base location [To confirm]",
+        SpatialPoint(), nullable=False, comment="Base location [To confirm]",
     )
     updated_by_user_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), nullable=False, comment="Updated by",

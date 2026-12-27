@@ -1,82 +1,139 @@
-import { useState } from 'react';
-import { useAction, useDialog, useGet } from '../hooks/data';
-import { Async, Card, FormModal, Kpi, PageHead, Pill, Table } from '../components/ui';
-import { download, post } from '../services/api';
-import { fdate, fmonth, inr, shiftMonth, thisMonth, todayIST } from '../services/format';
+import { useQueryClient } from '@tanstack/react-query';
+import { useState, type FormEvent } from 'react';
+import { Card, KV, PageHead, Pill, Table, useToast } from '../components/ui';
+import { useMe } from '../hooks/auth';
+import { useGet } from '../hooks/data';
+import { useI18n } from '../hooks/i18n';
+import { ApiError } from '../services/api';
+import { createStatutoryRule, type SchemeCode, type StatutoryRuleOut } from '../services/api/payroll';
+import { fdate, todayIST } from '../services/format';
 
 export function Compliance() {
-  const [period, setPeriod] = useState(shiftMonth(thisMonth(), -1));
-  const q = useGet<any>(`/payroll/compliance?period=${period}`);
-  const act = useAction();
-  const [dlg, open, close] = useDialog<any>();
+  const { t } = useI18n();
+  const me = useMe();
+  const toast = useToast();
+  const queryClient = useQueryClient();
+
+  const canReadRules = me.user.permissions.some(
+    (p) => p === 'payroll.configure' || p === 'payroll.view' || p === 'payroll.prepare' || p === 'payroll.finalize',
+  );
+  const rulesQ = useGet<StatutoryRuleOut[]>(canReadRules ? '/payroll/statutory-rules' : null);
+
+  const [schemeCode, setSchemeCode] = useState<SchemeCode>('PF');
+  const [stateCode, setStateCode] = useState('TN');
+  const [reviewedBy, setReviewedBy] = useState('');
+  const [ruleRate, setRuleRate] = useState('0.12');
+  const [validFrom, setValidFrom] = useState(todayIST());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [savedRule, setSavedRule] = useState<StatutoryRuleOut | null>(null);
+
+  const handleSaveRule = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (reviewedBy.trim().length < 2) {
+      setError('Adviser / reviewer name is required per HR-FR-032.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const created = await createStatutoryRule({
+        scheme_code: schemeCode,
+        state_code: stateCode.trim().toUpperCase() || null,
+        rule_json: { rate: Number(ruleRate) || 0.12 },
+        valid_from: validFrom,
+        reviewed_by: reviewedBy.trim(),
+      });
+      setSavedRule(created);
+      void queryClient.invalidateQueries({ queryKey: ['api', '/payroll/statutory-rules'] });
+      toast('Statutory rule recorded');
+    } catch (ex: unknown) {
+      setError(ex instanceof ApiError ? ex.message : 'Could not save statutory rule.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rules = [
+    ...(savedRule ? [savedRule] : []),
+    ...(rulesQ.data ?? []).filter((r) => r.statutory_rule_id !== savedRule?.statutory_rule_id),
+  ];
+
   return (
     <>
       <PageHead
-        title="Statutory compliance"
-
-        actions={<div className="inline"><button className="btn sm" onClick={() => setPeriod(shiftMonth(period, -1))} aria-label="Previous month">‹</button><b>{fmonth(period)}</b><button className="btn sm" onClick={() => setPeriod(shiftMonth(period, 1))} aria-label="Next month">›</button></div>}
+        title={t('stat.title', 'Statutory compliance')}
+        desc={t('stat.desc', 'HR-FR-032 · Adviser-reviewed PF, ESI, PT, TDS, and LWF statutory rules & return exports.')}
       />
-      <Async q={q}>
-        {(d) => (
-          <>
-            {!d.rules.verified && (
-              <div className="alert warn" role="note">
-                <b>Statutory rules not verified.</b> The rule set effective from {fdate(d.rules.effectiveFrom)} has not been confirmed against current law. Source: {d.rules.source || 'not recorded'}. Have a qualified payroll or tax professional verify rates before filing.
-              </div>
-            )}
-            <Card title="Filing calendar">
-              <Table rows={d.calendar} cols={[
-                { h: 'Return', k: 'label' },
-                { h: 'Due', f: (r: any) => <>{fdate(r.dueDate)}{r.overdue && <Pill kind="bad">Overdue</Pill>}</> },
-                { h: 'Status', f: (r: any) => <Pill>{r.status}</Pill> },
-                { h: 'Reference', f: (r: any) => (r.reference ? <>{r.reference}<div className="sm muted">{fdate(r.filedOn)}</div></> : '—') },
-                { h: '', f: (r: any) => d.locked && r.status !== 'Filed' && <button className="btn sm" onClick={() => open(r)}>Record filing</button> },
-              ]} />
-            </Card>
-            {!d.locked ? (
-              <div className="alert info">{d.message}</div>
-            ) : (
-              <>
-                <div className="kpis">
-                  <Kpi label="Employee PF" value={inr(d.totals?.pf)} />
-                  <Kpi label="Employee ESI" value={inr(d.totals?.esi)} />
-                  <Kpi label="Professional tax" value={inr(d.totals?.pt)} />
-                  <Kpi label="TDS" value={inr(d.totals?.tds)} />
-                </div>
-                <Card title="Exports" actions={<span className="sm muted">Contain full identifiers. Downloads are audited.</span>}>
-                  <div className="inline">
-                    {[['pf', 'PF (ECR data)'], ['esi', 'ESI contribution'], ['tds', 'TDS deductees'], ['register', 'Payroll register']].map(([k, l]) => (
-                      <button key={k} className="btn" onClick={() => act(() => download(`/payroll/compliance/${period}/export/${k}`, `${k}-${period}.csv`))}>{l} CSV</button>
-                    ))}
-                  </div>
-                </Card>
-                {d.checks.length > 0 && (
-                  <Card title="Data checks before filing">
-                    <Table rows={d.checks} cols={[{ h: 'Code', k: 'code' }, { h: 'Employee', k: 'name' }, { h: 'Issue', k: 'issue' }]} />
-                  </Card>
-                )}
-                <Card title="Provident fund">
-                  <Table rows={d.pf} empty="No PF deductions this period." cols={[{ h: 'Code', k: 'code' }, { h: 'Name', k: 'name' }, { h: 'UAN', f: (r: any) => r.uan || <span className="warn-text">Missing</span> }, { h: 'PF wage', f: (r: any) => inr(r.pfWage), num: true }, { h: 'Employee 12%', f: (r: any) => inr(r.employee), num: true }, { h: 'EPS', f: (r: any) => inr(r.eps), num: true }, { h: 'ER EPF', f: (r: any) => inr(r.epf), num: true }]} />
-                </Card>
-                <Card title="ESI">
-                  <Table rows={d.esi} empty="No ESI-covered employees this period." cols={[{ h: 'Code', k: 'code' }, { h: 'Name', k: 'name' }, { h: 'IP number', f: (r: any) => r.esic || <span className="warn-text">Missing</span> }, { h: 'Paid days', k: 'paidDays', num: true }, { h: 'Gross', f: (r: any) => inr(r.gross), num: true }, { h: 'Employee', f: (r: any) => inr(r.employee), num: true }, { h: 'Employer', f: (r: any) => inr(r.employer), num: true }]} />
-                </Card>
-                <Card title="Professional tax by state">
-                  <Table rows={Object.entries(d.pt)} empty="No professional tax this period." cols={[{ h: 'State', f: (r: any) => r[0] }, { h: 'Employees', f: (r: any) => r[1].count, num: true }, { h: 'Amount', f: (r: any) => inr(r[1].amount), num: true }]} />
-                </Card>
-                <Card title="TDS on salary">
-                  <Table rows={d.tds} empty="No TDS deducted this period." cols={[{ h: 'Code', k: 'code' }, { h: 'Name', k: 'name' }, { h: 'PAN', f: (r: any) => r.pan || <span className="warn-text">Missing</span> }, { h: 'Gross', f: (r: any) => inr(r.gross), num: true }, { h: 'TDS', f: (r: any) => inr(r.tds), num: true }]} />
-                </Card>
-              </>
-            )}
-          </>
-        )}
-      </Async>
-      {dlg && (
-        <FormModal title={`Record filing: ${dlg.label}`} ok="Record" onClose={close} initial={{ filedOn: todayIST() }}
-          intro={<p className="muted">This records that you filed or paid on the government portal. It does not submit anything.</p>}
-          fields={[{ n: 'reference', l: 'Acknowledgement / challan reference', req: true }, { n: 'filedOn', l: 'Filed on', t: 'date', req: true, max: todayIST() }]}
-          onSubmit={(v) => act(() => post(`/payroll/compliance/${period}/${dlg.kind}/filed`, v), 'Filing recorded')} />
+
+      <div className="alert info" role="note">
+        <b>Qualified Adviser Verification (HR-FR-032):</b> Effective-dated statutory scheme rules must record the qualified payroll or tax adviser who verified current rates prior to payroll finalisation.
+      </div>
+
+      <Card title="Register Effective-Dated Statutory Scheme Rule">
+        <form className="grid-form" noValidate onSubmit={(e) => void handleSaveRule(e)}>
+          <div className="fld">
+            <label htmlFor="st-scheme">Scheme</label>
+            <select id="st-scheme" value={schemeCode} onChange={(e) => setSchemeCode(e.target.value as SchemeCode)}>
+              <option value="PF">PF</option>
+              <option value="ESI">ESI</option>
+              <option value="PT">PT</option>
+              <option value="TDS">TDS</option>
+              <option value="LWF">LWF</option>
+            </select>
+          </div>
+          <div className="fld">
+            <label htmlFor="st-state">State code</label>
+            <input id="st-state" value={stateCode} onChange={(e) => setStateCode(e.target.value)} maxLength={10} />
+          </div>
+          <div className="fld">
+            <label htmlFor="st-rate">Rate factor</label>
+            <input id="st-rate" type="number" step="0.001" value={ruleRate} onChange={(e) => setRuleRate(e.target.value)} />
+          </div>
+          <div className="fld">
+            <label htmlFor="st-valid">Valid from</label>
+            <input id="st-valid" type="date" value={validFrom} onChange={(e) => setValidFrom(e.target.value)} required />
+          </div>
+          <div className="fld full">
+            <label htmlFor="st-reviewer">Reviewed by (Adviser) <span className="req">*</span></label>
+            <input id="st-reviewer" value={reviewedBy} onChange={(e) => setReviewedBy(e.target.value)} required />
+          </div>
+          {error && <div className="form-err full" role="alert">{error}</div>}
+          <div className="dlg-actions full">
+            <button type="submit" className="btn primary" disabled={busy}>
+              {busy ? 'Saving…' : 'Save statutory rule'}
+            </button>
+          </div>
+        </form>
+      </Card>
+
+      {savedRule && (
+        <Card title="Recorded Statutory Rule">
+          <KV
+            rows={[
+              ['Rule ID', <span key="id" className="mono sm">{savedRule.statutory_rule_id}</span>],
+              ['Scheme', <Pill key="sc">{savedRule.scheme_code}</Pill>],
+              ['State', savedRule.state_code ?? 'All India'],
+              ['Effective From', fdate(savedRule.valid_from)],
+              ['Reviewed By', savedRule.reviewed_by ?? '—'],
+            ]}
+          />
+        </Card>
+      )}
+
+      {rules.length > 0 && (
+        <Card title="Registered Statutory Rules">
+          <Table<StatutoryRuleOut>
+            rows={rules}
+            keyOf={(r) => r.statutory_rule_id}
+            cols={[
+              { h: 'Scheme', f: (r) => <Pill>{r.scheme_code}</Pill> },
+              { h: 'State', f: (r) => r.state_code ?? 'All India' },
+              { h: 'Effective From', f: (r) => fdate(r.valid_from) },
+              { h: 'Reviewed By', f: (r) => r.reviewed_by ?? '—' },
+            ]}
+          />
+        </Card>
       )}
     </>
   );

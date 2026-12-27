@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import CallerIdentity
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, ValidationAppError
-from app.db.session import apply_rls_context
 from app.models.h2_employees import HrEmployeeAssignments, HrEmployees
 from app.models.h5_attendance import HrHolidayCalendars, HrHolidays
 from app.models.h6_leave import (
@@ -23,6 +22,7 @@ from app.models.h6_leave import (
 )
 from app.pdp.catalogue import SensitivityClass
 from app.pdp.engine import ResourceContext, evaluate_policy, record_policy_decision
+from app.pdp.rls import apply_caller_rls_context
 from app.schemas.time import (
     LeaveApplyRequest,
     LeaveDecideRequest,
@@ -36,6 +36,8 @@ from app.services.time.leave_policies import (
     compute_working_days,
     load_leave_request_in_company,
 )
+
+MAX_NON_HR_LEAVE_DAYS = Decimal("3.00")
 
 
 async def _resolve_requested_days_and_lop(
@@ -199,7 +201,7 @@ def _record_approved_leave_effects(
     )
 
 
-# @nist ac-6 "Enforce SoD: employees cannot approve their own leave request"
+# @nist ac-6 "Enforce SoD and >3 days HR Admin approval threshold on leave decisions"
 async def decide_leave(
     session: AsyncSession,
     caller: CallerIdentity,
@@ -214,6 +216,11 @@ async def decide_leave(
         raise ForbiddenError("Segregation of duties: cannot approve own leave.", code="SOD_VIOLATION")
     if req.request_status not in {"PENDING", "RECOMMENDED"}:
         raise ConflictError("Leave request has already been finalised.")
+    if payload.decision == "APPROVED" and req.days_requested > MAX_NON_HR_LEAVE_DAYS and "HR_ADMIN" not in caller.roles:
+        raise ForbiddenError(
+            "Leave requests exceeding 3 days require HR Admin approval.",
+            code="MISSING_PERMISSION",
+        )
 
     req.request_status = payload.decision
     session.add(
@@ -326,6 +333,7 @@ async def read_leave_document(
     purpose: str | None,
 ) -> HrLeaveDocuments:
     """Authorize and retrieve a leave document respecting RESTRICTED_MEDICAL privacy."""
+    await apply_caller_rls_context(session, caller)
     doc = (
         await session.execute(
             select(HrLeaveDocuments)
@@ -360,10 +368,6 @@ async def read_leave_document(
         await session.commit()
         raise ForbiddenError(verdict.detail, code=verdict.reason_code)
 
-    await apply_rls_context(
-        session,
-        company_id=caller.company_id,
-        branch_ids=list(caller.assigned_branch_ids) if caller.assigned_branch_ids else None,
-    )
+    await apply_caller_rls_context(session, caller)
     await session.commit()
     return doc

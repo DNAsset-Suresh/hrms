@@ -22,6 +22,7 @@ RECRUITMENT_IMPLEMENTATION.md
 !backend-fastapi/docs/
 !backend-fastapi/docs/**/*.md
 !docs/adr/*.md
+!docs/PROJECT_CONTEXT.md
 DNAsset-HRMS-Workflow.html
 
 # Reference specification artifacts (local only)
@@ -49,6 +50,7 @@ logs/
 *.log
 npm-debug.log*
 uploads/
+.dev_uploads/
 .DS_Store
 Thumbs.db
 .vscode/

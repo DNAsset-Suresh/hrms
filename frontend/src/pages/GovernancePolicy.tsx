@@ -1,31 +1,31 @@
 import { useState, type FormEvent } from 'react';
 import { Async, Card, PageHead, Pill, Table } from '../components/ui';
+import { RoleMappingsAndRecertPanel } from '../features/governance/RoleMappingsAndRecertPanel';
 import { useGet } from '../hooks/data';
 import { useI18n } from '../hooks/i18n';
 import {
-  fetchRolePolicies,
-  fetchSensitivityClasses,
-  runPolicySimulation,
-  type PolicyTestResult,
-  type RolePolicySummary,
-  type SensitivityClassSummary,
-} from '../services/hrmsApi';
+  runPolicyTest,
+  type PolicyTestResponse,
+  type RolePolicySummaryOut,
+  type SensitivityClass,
+  type SensitivityClassOut,
+} from '../services/api/governance';
 
 const DEFAULT_UUID = '00000000-0000-0000-0000-000000000001';
 
 export function GovernancePolicy() {
   const { t } = useI18n();
-  const classesQ = useGet<SensitivityClassSummary[]>('/governance/sensitivity-classes');
-  const rolesQ = useGet<RolePolicySummary[]>('/governance/roles');
+  const classesQ = useGet<SensitivityClassOut[]>('/governance/sensitivity-classes');
+  const rolesQ = useGet<RolePolicySummaryOut[]>('/governance/roles');
 
   const [roleCode, setRoleCode] = useState('BRANCH_MANAGER');
   const [action, setAction] = useState('payroll.view');
   const [resourceType, setResourceType] = useState('PAYROLL_RESULT');
-  const [sensitivityClass, setSensitivityClass] = useState('RESTRICTED_PAYROLL');
+  const [sensitivityClass, setSensitivityClass] = useState<SensitivityClass>('RESTRICTED_PAYROLL');
   const [channel, setChannel] = useState<'TEST' | 'AI'>('TEST');
   const [purpose, setPurpose] = useState('');
   const [mfaVerified, setMfaVerified] = useState(true);
-  const [result, setResult] = useState<PolicyTestResult | null>(null);
+  const [result, setResult] = useState<PolicyTestResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -34,7 +34,7 @@ export function GovernancePolicy() {
     setErrorMsg('');
     setBusy(true);
     try {
-      const res = await runPolicySimulation({
+      const res = await runPolicyTest({
         subject_user_id: DEFAULT_UUID,
         company_id: DEFAULT_UUID,
         roles: [roleCode],
@@ -50,7 +50,7 @@ export function GovernancePolicy() {
         domain: 'hr',
       });
       setResult(res);
-    } catch (err) {
+    } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Policy test failed.');
     } finally {
       setBusy(false);
@@ -62,7 +62,7 @@ export function GovernancePolicy() {
       <PageHead title={t('gov.title')} desc={t('gov.desc')} />
 
       <Card title="Interactive 6-Step PDP Policy Tester (HR-SCR-14)">
-        <form onSubmit={onSimulate}>
+        <form onSubmit={(e) => void onSimulate(e)}>
           <div className="row" style={{ gap: 12, flexWrap: 'wrap' }}>
             <div className="fld">
               <label htmlFor="pdp-role">Role</label>
@@ -87,7 +87,11 @@ export function GovernancePolicy() {
             </div>
             <div className="fld">
               <label htmlFor="pdp-class">Sensitivity Class</label>
-              <select id="pdp-class" value={sensitivityClass} onChange={(e) => setSensitivityClass(e.target.value)}>
+              <select
+                id="pdp-class"
+                value={sensitivityClass}
+                onChange={(e) => setSensitivityClass(e.target.value as SensitivityClass)}
+              >
                 <option value="PUBLIC_DIRECTORY">PUBLIC_DIRECTORY</option>
                 <option value="INTERNAL">INTERNAL</option>
                 <option value="CONFIDENTIAL">CONFIDENTIAL</option>
@@ -106,7 +110,12 @@ export function GovernancePolicy() {
             </div>
             <div className="fld">
               <label htmlFor="pdp-purpose">Purpose</label>
-              <input id="pdp-purpose" value={purpose} onChange={(e) => setPurpose(e.target.value)} placeholder="Optional stated purpose" />
+              <input
+                id="pdp-purpose"
+                value={purpose}
+                onChange={(e) => setPurpose(e.target.value)}
+                placeholder="Optional stated purpose"
+              />
             </div>
             <div className="fld" style={{ justifyContent: 'flex-end' }}>
               <label>
@@ -121,7 +130,11 @@ export function GovernancePolicy() {
           </div>
         </form>
 
-        {errorMsg && <div className="alert bad" role="alert" style={{ marginTop: 12 }}>{errorMsg}</div>}
+        {errorMsg && (
+          <div className="alert bad" role="alert" style={{ marginTop: 12 }}>
+            {errorMsg}
+          </div>
+        )}
         {result && (
           <div className={`alert ${result.decision === 'ALLOW' ? 'good' : 'warn'}`} role="status" style={{ marginTop: 12 }}>
             <div>
@@ -133,10 +146,19 @@ export function GovernancePolicy() {
         )}
       </Card>
 
-      <Card title="Sensitivity Classes" actions={<button type="button" className="btn sm" onClick={() => fetchSensitivityClasses()}>Refresh</button>}>
+      <RoleMappingsAndRecertPanel />
+
+      <Card
+        title="Sensitivity Classes"
+        actions={
+          <button type="button" className="btn sm" onClick={() => void classesQ.refetch()}>
+            Refresh
+          </button>
+        }
+      >
         <Async q={classesQ}>
           {(rows) => (
-            <Table<SensitivityClassSummary>
+            <Table<SensitivityClassOut>
               rows={rows}
               keyOf={(r) => r.class_code}
               cols={[
@@ -149,10 +171,17 @@ export function GovernancePolicy() {
         </Async>
       </Card>
 
-      <Card title="Role Boundary Matrix" actions={<button type="button" className="btn sm" onClick={() => fetchRolePolicies()}>Refresh</button>}>
+      <Card
+        title="Role Boundary Matrix"
+        actions={
+          <button type="button" className="btn sm" onClick={() => void rolesQ.refetch()}>
+            Refresh
+          </button>
+        }
+      >
         <Async q={rolesQ}>
           {(rows) => (
-            <Table<RolePolicySummary>
+            <Table<RolePolicySummaryOut>
               rows={rows}
               keyOf={(r) => r.role_code}
               cols={[

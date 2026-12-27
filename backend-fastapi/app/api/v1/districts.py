@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.connectors.protocols import ConnectorBundle
+from app.connectors.registry import get_connectors
 from app.core.auth import CallerIdentity, get_caller_identity
 from app.db.session import get_db
 from app.pdp.dependencies import require_any_pdp
@@ -75,11 +77,14 @@ async def upsert_worker_location_route(
     payload: WorkerLocationUpsert,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("employee.lifecycle.manage", "employee.view"), resource_type="WORKER_LOCATION")
     ),
 ) -> WorkerLocationOut:
-    loc = await dist_service.upsert_worker_base_location(session, caller, employee_id, payload)
+    loc = await dist_service.upsert_worker_base_location(
+        session, caller, employee_id, payload, connectors=connectors
+    )
     return WorkerLocationOut(
         worker_location_id=loc.worker_location_id,
         employee_id=loc.employee_id,
@@ -272,16 +277,42 @@ async def list_crms_personas_route(
     return await dist_service.list_personas(session, limit=limit, offset=offset)  # type: ignore[return-value]
 
 
-@router.post("/crms-access/grants", response_model=AccessGrantOut, status_code=status.HTTP_201_CREATED)
-async def grant_crms_persona_route(
-    payload: PersonaGrantCreate,
+@router.get("/crms-access/grants", response_model=list[AccessGrantOut])
+async def list_crms_access_grants_route(
+    employee_id: UUID | None = None,
+    active_only: bool = False,
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("user.administer", "role.mapping.manage", "employee.view"), resource_type="CRMS_ACCESS_GRANT", domain="governance")
     ),
+) -> list[AccessGrantOut]:
+    return await dist_service.list_access_grants(
+        session,
+        company_id=caller.company_id,
+        employee_id=employee_id,
+        active_only=active_only,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.post("/crms-access/grants", response_model=AccessGrantOut, status_code=status.HTTP_201_CREATED)
+async def grant_crms_persona_route(
+    payload: PersonaGrantCreate,
+    response: Response,
+    caller: CallerIdentity = Depends(get_caller_identity),
+    session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
+    _pdp: PdpDecisionResult = Depends(
+        require_any_pdp(("user.administer", "role.mapping.manage", "employee.view"), resource_type="CRMS_ACCESS_GRANT", domain="governance")
+    ),
 ) -> AccessGrantOut:
-    return await dist_service.grant_crms_persona(session, caller, payload)
+    created = await dist_service.grant_crms_persona(session, caller, payload, connectors=connectors)
+    response.headers["Location"] = "/api/v1/crms-access/grants"
+    return created
 
 
 @router.post("/crms-access/grants/{grant_id}/revoke", response_model=AccessGrantOut)
@@ -290,8 +321,11 @@ async def revoke_crms_persona_route(
     payload: PersonaRevokeRequest,
     caller: CallerIdentity = Depends(get_caller_identity),
     session: AsyncSession = Depends(get_db),
+    connectors: ConnectorBundle = Depends(get_connectors),
     _pdp: PdpDecisionResult = Depends(
         require_any_pdp(("user.administer", "role.mapping.manage", "employee.lifecycle.manage"), resource_type="CRMS_ACCESS_GRANT", domain="governance")
     ),
 ) -> AccessGrantOut:
-    return await dist_service.revoke_crms_persona(session, caller, grant_id, payload.reason)
+    return await dist_service.revoke_crms_persona(
+        session, caller, grant_id, payload.reason, connectors=connectors
+    )

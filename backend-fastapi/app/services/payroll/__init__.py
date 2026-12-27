@@ -16,6 +16,14 @@ from app.services.payroll.fms_handoff import (
     list_branch_payroll_results,
     list_my_payslips,
 )
+from app.services.payroll.queries import (
+    list_employee_salaries,
+    list_payroll_periods,
+    list_payroll_runs,
+    list_salary_components,
+    list_salary_structures,
+    list_statutory_rules,
+)
 from app.services.payroll.runs import (
     FINALISE_ALLOWED_ROLES,
     FINALISE_DISALLOWED_ROLES,
@@ -54,6 +62,12 @@ __all__ = [
     "get_run_results_for_fms",
     "ingest_fms_event",
     "list_branch_payroll_results",
+    "list_employee_salaries",
     "list_my_payslips",
+    "list_payroll_periods",
+    "list_payroll_runs",
+    "list_salary_components",
+    "list_salary_structures",
+    "list_statutory_rules",
     "submit_payroll_run",
 ]

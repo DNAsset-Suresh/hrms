@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, SmallInteger, String, Text, text
+from sqlalchemy import DateTime, ForeignKey, Index, SmallInteger, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -43,3 +43,31 @@ class HrInboxEvent(Base):
     correlation_id: Mapped[str] = mapped_column(String(80), nullable=False)
     payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
     processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
+
+
+class HrInboxEventConsumption(Base):
+    """Per-consumer idempotent consumption ledger preserving original inbox events."""
+
+    __tablename__ = "hr_inbox_event_consumptions"
+    __table_args__ = (
+        UniqueConstraint("message_id", "consumer_name", name="uq_hr_inbox_event_consumptions_msg_consumer"),
+        Index("ix_hr_inbox_event_consumptions_run", "payroll_run_id"),
+        Index("ix_hr_inbox_event_consumptions_company", "company_id", "consumed_at"),
+    )
+
+    consumption_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=new_uuid, server_default=text("gen_random_uuid()")
+    )
+    message_id: Mapped[str] = mapped_column(
+        String(120), ForeignKey("hr_inbox_events.message_id"), nullable=False
+    )
+    consumer_name: Mapped[str] = mapped_column(String(40), nullable=False)
+    company_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("hr_companies.company_id"), nullable=False
+    )
+    payroll_run_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("hr_payroll_runs.payroll_run_id"), nullable=False
+    )
+    consumed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("now()")
+    )

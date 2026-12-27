@@ -4,6 +4,8 @@ from app.services.organisation.board import (
     create_board_meeting,
     create_board_member,
     list_board_documents,
+    list_board_meetings,
+    list_board_members,
     publish_board_document,
 )
 from app.services.organisation.districts import (
@@ -23,6 +25,7 @@ from app.services.organisation.entities import (
     list_branches,
     list_companies,
     list_departments,
+    list_teams,
     load_branch_in_company,
     validate_department_tree_link,
 )
@@ -41,6 +44,7 @@ from app.services.organisation.franchises import (
 from app.services.organisation.personas import (
     assert_persona_grant_authorized,
     grant_crms_persona,
+    list_access_grants,
     list_personas,
     revoke_crms_persona,
 )
@@ -51,9 +55,11 @@ from app.services.organisation.positions import (
     create_grade,
     create_position,
     create_reporting_line,
+    export_org_chart,
     get_org_chart,
     list_designations,
     list_grades,
+    list_positions,
     validate_solid_reporting_cycle,
 )
 
@@ -81,10 +87,14 @@ __all__ = [
     "create_reporting_line",
     "create_team",
     "end_franchise_agreement",
+    "export_org_chart",
     "get_org_chart",
     "grant_crms_persona",
+    "list_access_grants",
     "list_available_field_officers",
     "list_board_documents",
+    "list_board_meetings",
+    "list_board_members",
     "list_branches",
     "list_companies",
     "list_crms_district_offices",
@@ -94,6 +104,8 @@ __all__ = [
     "list_franchises",
     "list_grades",
     "list_personas",
+    "list_positions",
+    "list_teams",
     "load_branch_in_company",
     "map_branch_district",
     "publish_board_document",

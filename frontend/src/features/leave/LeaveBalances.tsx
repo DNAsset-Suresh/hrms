@@ -1,27 +1,52 @@
-import { Async } from '../../components/ui';
+import { Async, Empty } from '../../components/ui';
 import { useGet } from '../../hooks/data';
+import { toQueryString } from '../../services/api/queryString';
+import type { LeaveBalanceSummaryOut } from '../../services/api/time';
 
-export function Balances({ employeeId, compact }: { employeeId?: string; compact?: boolean }) {
-  const q = useGet<any>(`/leave/balances${employeeId ? `?employeeId=${employeeId}` : ''}`);
+export const LEAVE_TYPES: Record<string, string> = {
+  CL: 'Casual Leave',
+  SL: 'Sick Leave',
+  EL: 'Earned Leave',
+  LOP: 'Loss of Pay',
+};
+
+export function Balances({
+  employeeId,
+  compact,
+}: {
+  readonly employeeId?: string;
+  readonly compact?: boolean;
+}) {
+  const balancesQ = useGet<LeaveBalanceSummaryOut[]>(
+    `/leave/balances${toQueryString({ employee_id: employeeId })}`,
+  );
+
   return (
-    <Async q={q}>
-      {(d) => (
-        <div
-          className="bal"
-          style={compact ? { gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8 } : undefined}
-        >
-          {Object.entries(d.balances).map(([k, b]: any) => (
-            <div key={k} style={compact ? { padding: '8px 10px' } : undefined}>
-              <span style={compact ? { fontSize: '.72rem' } : undefined}>{LEAVE_TYPES[k]}</span>
-              <b style={compact ? { fontSize: '1.15rem', margin: '2px 0' } : undefined}>{b.balance ?? '∞'}</b>
-              <span style={compact ? { fontSize: '.7rem' } : undefined}>
-                {b.entitlement != null ? `of ${b.entitlement} · ` : ''}used {b.used} · pend {b.pending}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
+    <Async q={balancesQ}>
+      {(items) =>
+        items.length === 0 ? (
+          <Empty>No leave balances accrued yet.</Empty>
+        ) : (
+          <div
+            className="bal"
+            style={compact ? { gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8 } : undefined}
+          >
+            {items.map((item) => (
+              <div key={item.leave_type_id} style={compact ? { padding: '8px 10px' } : undefined}>
+                <span style={compact ? { fontSize: '.72rem' } : undefined}>
+                  {item.leave_name || LEAVE_TYPES[item.leave_code] || item.leave_code}
+                </span>
+                <b style={compact ? { fontSize: '1.15rem', margin: '2px 0' } : undefined}>
+                  {String(item.balance_days)}
+                </b>
+                <span className="mono sm" style={compact ? { fontSize: '.7rem' } : undefined}>
+                  {item.leave_code} Ledger
+                </span>
+              </div>
+            ))}
+          </div>
+        )
+      }
     </Async>
   );
 }
-export const LEAVE_TYPES: Record<string, string> = { CL: 'Casual leave', SL: 'Sick leave', EL: 'Earned leave', LOP: 'Loss of pay' };
